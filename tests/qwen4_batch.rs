@@ -1865,3 +1865,206 @@ fn qwen4_sparse_qsa_matches_host_oracle_across_decode_and_batched_prefill() {
     assert_sequence(&evs2, "seq_a", &oracle_tokens);
     assert_sequence(&evs2, "seq_b", &oracle_tokens);
 }
+
+#[test]
+fn qwen4_wy_nax_deltanet_128_and_qsa_dk256_match_oracle() {
+    // 2-layer Qwen4 fixture with REAL Qwen4-35B-A3B head dimensions:
+    // Layer 0: GatedDeltaNet (nk=2, nv=4, dk=128, dv=128) -> exercises Chunked WY-Form Metal 4.1 NAX!
+    // Layer 1: QSA indexed_attention (heads=8, nk=1 -> G=8, dk=256, budget=16, R=4) -> exercises
+    //          prefill_qsa_score_nax, prefill_gqa_qsa_sparse_nax, gqa_qsa_sparse_kv, and gqa_qsa_sparse_split!
+    let f = Fixture::build(false, true);
+    let mut cfg: Value = serde_json::from_slice(&fs::read(f.0.join("config.json")).unwrap()).unwrap();
+    let t = &mut cfg["text_config"];
+    t["hidden_size"] = json!(2048);
+    t["num_attention_heads"] = json!(8);
+    t["num_key_value_heads"] = json!(1);
+    t["head_dim"] = json!(256);
+    t["linear_num_key_heads"] = json!(2);
+    t["linear_num_value_heads"] = json!(4);
+    t["linear_key_head_dim"] = json!(128);
+    t["linear_value_head_dim"] = json!(128);
+    t["linear_conv_kernel_dim"] = json!(4);
+    t["num_experts"] = json!(256);
+    t["num_experts_per_tok"] = json!(2);
+    t["num_hidden_layers"] = json!(2);
+    t["indexer_n_heads"] = json!(4);
+    t["indexer_kv_heads"] = json!(1);
+    t["indexer_head_dim"] = json!(128);
+    t["indexer_budget"] = json!(16);
+    t["indexer_compress_ratio"] = json!(4);
+    t["max_position_embeddings"] = json!(256);
+    t["layer_types"] = json!(["linear_attention", "indexed_attention"]);
+    t["rope_parameters"] = json!({"rope_theta": 10000.0, "partial_rotary_factor": 0.25});
+    cfg["quantization"] = json!({"bits": 4, "group_size": 64, "mode": "affine"});
+    fs::write(f.0.join("config.json"), cfg.to_string()).unwrap();
+
+    let mut header = serde_json::Map::new();
+    let mut data = Vec::new();
+    let mut add = |name: &str, dtype: &str, shape: &[usize], bytes: &[u8]| {
+        let start = data.len();
+        data.extend_from_slice(bytes);
+        header.insert(
+            format!("language_model.{name}"),
+            json!({"dtype": dtype, "shape": shape, "data_offsets": [start, data.len()]}),
+        );
+    };
+    let add_f32 = |add: &mut dyn FnMut(&str, &str, &[usize], &[u8]), name: &str, shape: &[usize], vals: &[f32]| {
+        assert_eq!(shape.iter().product::<usize>(), vals.len(), "{name}");
+        let bytes: Vec<u8> = vals.iter().flat_map(|x| x.to_le_bytes()).collect();
+        add(name, "F32", shape, &bytes);
+    };
+
+    let mut emb = Vec::with_capacity(4 * 2048);
+    for tok in 0..4usize {
+        for c in 0..2048usize {
+            let sgn = if ((tok * 5 + c) % 3) == 0 { -1.0 } else { 1.0 };
+            emb.push(sgn * (((tok * 19 + c * 7) % 13 + 1) as f32) * 0.04);
+        }
+    }
+    add_f32(&mut add, "model.embed_tokens.weight", &[4, 2048], &emb);
+    add_f32(&mut add, "lm_head.weight", &[4, 2048], &emb);
+    add_f32(&mut add, "model.hyper_connection_mixer.hc_norm.weight", &[8192], &[0.0; 8192]);
+    let down: Vec<f32> = (0..64 * 8192).map(|i| (((i * 7) % 11) as f32 - 5.0) * 0.0002).collect();
+    let up: Vec<f32> = (0..8192 * 64).map(|i| (((i * 5) % 9) as f32 - 4.0) * 0.0005).collect();
+    add_f32(&mut add, "model.hyper_connection_mixer.input_mix_weight_down.weight", &[64, 8192], &down);
+    add_f32(&mut add, "model.hyper_connection_mixer.input_mix_weight_up.weight", &[8192, 64], &up);
+
+    let add_u4 = |add: &mut dyn FnMut(&str, &str, &[usize], &[u8]), base: &str, rows: usize, cols: usize, seed: usize| {
+        let codes: Vec<u8> = (0..rows * (cols / 2))
+            .map(|i| ((i.wrapping_mul(17 + seed) ^ (i / 29) ^ (seed * 31)) & 0xff) as u8)
+            .collect();
+        let groups = cols / 64;
+        let scales: Vec<u8> = (0..rows * groups)
+            .flat_map(|g| ((0x3900u16 + ((g + seed) % 7) as u16 * 8) as u16).to_le_bytes())
+            .collect();
+        let biases: Vec<u8> = (0..rows * groups)
+            .flat_map(|g| ((0xbb00u16 + ((g + seed) % 5) as u16 * 8) as u16).to_le_bytes())
+            .collect();
+        add(&format!("{base}.weight"), "U32", &[rows, cols / 8], &codes);
+        add(&format!("{base}.scales"), "BF16", &[rows, groups], &scales);
+        add(&format!("{base}.biases"), "BF16", &[rows, groups], &biases);
+    };
+
+    for li in 0..2usize {
+        let layer = format!("model.layers.{li}");
+        for (si, suffix) in ["attn_hyper_connection", "mlp_hyper_connection"].into_iter().enumerate() {
+            let base = format!("{layer}.{suffix}");
+            add_f32(&mut add, &format!("{base}.hc_norm.weight"), &[8192], &[0.0; 8192]);
+            add_u4(&mut add, &format!("{base}.input_mix_weight_down"), 64, 8192, 1 + li * 6 + si * 3);
+            add_u4(&mut add, &format!("{base}.input_mix_weight_up"), 8192, 64, 2 + li * 6 + si * 3);
+            add_u4(&mut add, &format!("{base}.block_inject_weight"), 4, 8192, 3 + li * 6 + si * 3);
+        }
+        if li == 0 {
+            // Linear attention: qkv=(2*2*128 + 4*128)=1024, z=512, b=4, a=4, out=2048x512
+            let qkv_w: Vec<f32> = (0..1024 * 2048).map(|i| (((i * 13 + i / 31) % 19) as f32 - 9.0) * 0.002).collect();
+            let z_w: Vec<f32> = (0..512 * 2048).map(|i| (((i * 11 + i / 23) % 17) as f32 - 8.0) * 0.002).collect();
+            let b_w: Vec<f32> = (0..4 * 2048).map(|i| (((i * 7 + i / 13) % 15) as f32 - 7.0) * 0.003).collect();
+            let a_w: Vec<f32> = (0..4 * 2048).map(|i| (((i * 5 + i / 19) % 13) as f32 - 6.0) * 0.003).collect();
+            let o_w: Vec<f32> = (0..2048 * 512).map(|i| (((i * 17 + i / 29) % 17) as f32 - 8.0) * 0.002).collect();
+            add_f32(&mut add, &format!("{layer}.linear_attn.in_proj_qkv.weight"), &[1024, 2048], &qkv_w);
+            add_f32(&mut add, &format!("{layer}.linear_attn.in_proj_z.weight"), &[512, 2048], &z_w);
+            add_f32(&mut add, &format!("{layer}.linear_attn.in_proj_b.weight"), &[4, 2048], &b_w);
+            add_f32(&mut add, &format!("{layer}.linear_attn.in_proj_a.weight"), &[4, 2048], &a_w);
+            add_f32(&mut add, &format!("{layer}.linear_attn.out_proj.weight"), &[2048, 512], &o_w);
+            let conv_w: Vec<f32> = (0..1024 * 4).map(|i| (((i * 3) % 7) as f32 - 3.0) * 0.08).collect();
+            add_f32(&mut add, &format!("{layer}.linear_attn.conv1d.weight"), &[1024, 4, 1], &conv_w);
+            add_f32(&mut add, &format!("{layer}.linear_attn.dt_bias"), &[4], &[-0.5, -0.2, 0.1, 0.4]);
+            add_f32(&mut add, &format!("{layer}.linear_attn.A_log"), &[4], &[-1.2, -0.8, -0.4, 0.2]);
+            add_f32(&mut add, &format!("{layer}.linear_attn.norm.weight"), &[128], &[1.0; 128]);
+        } else {
+            // QSA indexed_attention: heads=8, nk=1 (G=8), dk=256
+            for name in ["q", "k"] {
+                add_f32(&mut add, &format!("{layer}.self_attn.{name}_norm.weight"), &[256], &[0.0; 256]);
+            }
+            for (name, rows, cols) in [("q", 4096, 2048), ("k", 256, 2048), ("v", 256, 2048), ("o", 2048, 2048)] {
+                let vals: Vec<f32> = (0..rows * cols).map(|i| (((i * 13 + i / 37) % 17) as f32 - 8.0) * 0.0015).collect();
+                add_f32(&mut add, &format!("{layer}.self_attn.{name}_proj.weight"), &[rows, cols], &vals);
+            }
+            let idx_w: Vec<f32> = (0..640 * 2048).map(|i| ((((i * 29 + i / 17) % 23) as f32) - 11.0) * 0.003).collect();
+            add_f32(&mut add, &format!("{layer}.self_attn.indexer.index_qk_proj.weight"), &[640, 2048], &idx_w);
+            let qnw: Vec<f32> = (0..128).map(|i| (i as f32 - 64.0) * 0.002).collect();
+            let knw: Vec<f32> = (0..128).map(|i| (64.0 - i as f32) * 0.002).collect();
+            add_f32(&mut add, &format!("{layer}.self_attn.indexer.q_layernorm.weight"), &[128], &qnw);
+            add_f32(&mut add, &format!("{layer}.self_attn.indexer.k_layernorm.weight"), &[128], &knw);
+        }
+        let router: Vec<f32> = (0..256 * 2048).map(|i| ((((i / 2048 * 31 + (i % 2048) * 7 + li) % 19) as f32) - 9.0) * 0.002).collect();
+        add_f32(&mut add, &format!("{layer}.mlp.gate.weight"), &[256, 2048], &router);
+        add_f32(&mut add, &format!("{layer}.mlp.shared_expert_gate.weight"), &[1, 2048], &[0.002; 2048]);
+        let hidden = 128usize;
+        for (pi, (name, rows, cols)) in [("gate", hidden, 2048usize), ("up", hidden, 2048), ("down", 2048, hidden)].into_iter().enumerate() {
+            let base = format!("{layer}.mlp.shared_expert.{name}_proj");
+            let codes: Vec<u8> = (0..rows * (cols / 8) * 4).map(|i| (i * 17 + i / 29 + pi * 31 + li) as u8).collect();
+            let groups = cols / 64;
+            let scales = 0x3a80_u16.to_le_bytes().repeat(rows * groups);
+            let biases = 0xbc40_u16.to_le_bytes().repeat(rows * groups);
+            add(&format!("{base}.weight"), "U32", &[rows, cols / 8], &codes);
+            add(&format!("{base}.scales"), "BF16", &[rows, groups], &scales);
+            add(&format!("{base}.biases"), "BF16", &[rows, groups], &biases);
+        }
+        for (pi, (name, rows, cols)) in [("gate", hidden, 2048usize), ("up", hidden, 2048), ("down", 2048, hidden)].into_iter().enumerate() {
+            let base = format!("{layer}.mlp.switch_mlp.{name}_proj");
+            let row_bytes = (cols / 8) * 4;
+            let groups = cols / 64;
+            let mut codes = vec![0u8; 256 * rows * row_bytes];
+            for e in 0..256usize {
+                let seed = (e * 29 + pi * 41 + li * 7 + 3) as u8;
+                for (j, b) in codes[e * rows * row_bytes..(e + 1) * rows * row_bytes].iter_mut().enumerate() {
+                    *b = seed.wrapping_add((j * 11 + j / 23) as u8);
+                }
+            }
+            let scales = 0x3a80_u16.to_le_bytes().repeat(256 * rows * groups);
+            let biases = 0xbc40_u16.to_le_bytes().repeat(256 * rows * groups);
+            add(&format!("{base}.weight"), "U32", &[256, rows, cols / 8], &codes);
+            add(&format!("{base}.scales"), "BF16", &[256, rows, groups], &scales);
+            add(&format!("{base}.biases"), "BF16", &[256, rows, groups], &biases);
+        }
+    }
+    let mut hdr = Value::Object(header).to_string();
+    while !hdr.len().is_multiple_of(8) { hdr.push(' '); }
+    let mut st_bytes = (hdr.len() as u64).to_le_bytes().to_vec();
+    st_bytes.extend_from_slice(hdr.as_bytes());
+    st_bytes.extend_from_slice(&data);
+    fs::write(f.0.join("model.safetensors"), &st_bytes).unwrap();
+
+    // 131 tokens: 2 full 64-token WY chunks + 3-token tail, AND 8x past the 16-token QSA sparse boundary!
+    let prompt: Vec<u32> = (0..131).map(|i| ((i * 5 + i / 3 + (i % 7)) % 4) as u32).collect();
+
+    // 1) Serial token-by-token reference (never enters try_prefill; uses exact serial delta + decode QSA).
+    let mut ref_ckpt = f.open();
+    ref_ckpt.set_kv_fp16(true);
+    let mut ref_dec = ref_ckpt.decoder().unwrap();
+    let ref_logits_prompt = serial_prompt(&mut ref_dec, &prompt);
+    let mut ref_tokens = Vec::new();
+    let mut ref_logits = vec![ref_logits_prompt];
+    for step in 0..8 {
+        let tok = greedy_token(ref_logits.last().unwrap()).unwrap();
+        ref_tokens.push(tok);
+        if step + 1 < 8 {
+            ref_logits.push(ref_dec.step(tok).unwrap());
+        }
+    }
+
+    // 2) Batched GPU prefill (WY-NAX DeltaNet + QSA-NAX dk=256 G=8) + Split-K QSA decode continuation!
+    let mut warm = f.open();
+    warm.set_kv_fp16(true);
+    warm.set_shared_cache_bytes(256 << 20);
+    warm.set_expert_cache_bytes(256 << 20).unwrap();
+    let mut dec = warm.decoder().unwrap();
+    let got_prompt = dec.prefill(&prompt).unwrap();
+    let max_err = got_prompt.iter().zip(&ref_logits[0]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(
+        max_err < 3e-2,
+        "WY-NAX DeltaNet / QSA-NAX dk=256 prompt logit mismatch: max_err={max_err}, got={got_prompt:?}, want={:?}",
+        ref_logits[0]
+    );
+    let mut cur = got_prompt;
+    for step in 0..8 {
+        let tok = greedy_token(&cur).unwrap();
+        assert_eq!(tok, ref_tokens[step], "WY-NAX / QSA-NAX decode token mismatch at step {step}");
+        if step + 1 < 8 {
+            cur = dec.step(tok).unwrap();
+            let err = cur.iter().zip(&ref_logits[step + 1]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(err < 3e-2, "WY-NAX / QSA-NAX decode step {step} logit mismatch: err={err}, got={cur:?}, want={:?}", ref_logits[step + 1]);
+        }
+    }
+}

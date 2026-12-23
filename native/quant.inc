@@ -257,10 +257,9 @@ static bool encode_quant_matmul_ex(EmlxLinear *linear, id<MTLComputeCommandEncod
     //    with zero partial writes and zero inter-kernel barriers.
     //  - M >= 4..8: Metal 4.1 NAX (with Split-K on small N, BM=128 hybrid for NVFP4/g64 at M>=128,
     //    120-TOPS INT8xINT8->INT32 and 90-TOPS INT8xINT4->INT32 at M>=64).
-    bool is_hybrid = (fmt == QuantFmtNvFp4 || fmt == QuantFmtInt4Affine || fmt == QuantFmtInt8Affine);
     bool is_fp8 = (fmt == QuantFmtMxFp8 || fmt == QuantFmtNvFp8);
     uint32_t nax_min_m = 8u;
-    uint32_t nax_min_rows = is_fp8 ? 512u : 1024u;
+    uint32_t nax_min_rows = (inputs >= 64u) ? 64u : (is_fp8 ? 512u : 1024u);
     bool simt_wide_k_win = !is_fp8 && cols >= 8192u && rows <= 2048u && inputs <= 6u;
     bool want_nax = (force_mode == 2) ||
                     (force_mode == 0 && !out_f16 && !simt_wide_k_win && rows >= nax_min_rows && inputs >= nax_min_m);
@@ -356,7 +355,7 @@ static bool encode_quant_matmul_ex(EmlxLinear *linear, id<MTLComputeCommandEncod
             }
         }
         // 1c) Dynamic MXFP4xMXFP4 W4A4 NAX when --act-quant mxfp4
-        if (aq == ActQuantMxFp4 && inputs >= 16u && work_buf && fmt == QuantFmtMxFp4) {
+        if (aq == ActQuantMxFp4 && inputs >= 16u && (cols % 256u) == 0u && work_buf && fmt == QuantFmtMxFp4) {
             size_t aq_bytes = quant_align256((size_t)inputs * (cols >> 1));
             size_t as_bytes = quant_align256((size_t)inputs * (cols >> 5));
             if (work_bytes >= aq_bytes + as_bytes) {
@@ -426,7 +425,7 @@ static bool encode_quant_matmul_ex(EmlxLinear *linear, id<MTLComputeCommandEncod
             used_work = cast_bytes;
         }
 
-        uint32_t BM = (is_hybrid && inputs >= 128u) ? 128u : ((inputs >= 64u) ? 64u : 16u);
+        uint32_t BM = (inputs >= 64u && rows >= 256u) ? 64u : 16u;
         uint32_t BN = 64u;
         size_t part_off = work_off + used_work;
         size_t avail_part = (work_buf && work_bytes > used_work) ? (work_bytes - used_work) : 0;
@@ -447,10 +446,10 @@ static bool encode_quant_matmul_ex(EmlxLinear *linear, id<MTLComputeCommandEncod
             case QuantFmtMxFp8:      kname = BM == 64 ? @"quant_nax_mxfp8_64x64"       : @"quant_nax_mxfp8_16x64"; break;
             case QuantFmtMxFp4:      kname = BM == 64 ? @"quant_nax_mxfp4_64x64"       : @"quant_nax_mxfp4_16x64"; break;
             case QuantFmtNvFp8:      kname = BM == 64 ? @"quant_nax_nvfp8_64x64"       : @"quant_nax_nvfp8_16x64"; break;
-            case QuantFmtNvFp4:      kname = BM == 128 ? @"quant_nax_nvfp4_hyb_128x64"   : (BM == 64 ? @"quant_nax_nvfp4_hyb_64x64"    : @"quant_nax_nvfp4_hyb_16x64"); break;
+            case QuantFmtNvFp4:      kname = BM == 64 ? @"quant_nax_nvfp4_hyb_64x64"   : @"quant_nax_nvfp4_hyb_16x64"; break;
             case QuantFmtInt4Row:    kname = BM == 64 ? @"quant_nax_int4_row_64x64"    : @"quant_nax_int4_row_16x64"; break;
-            case QuantFmtInt4Affine: kname = BM == 128 ? @"quant_nax_int4_g64_hyb_128x64": (BM == 64 ? @"quant_nax_int4_g64_hyb_64x64" : @"quant_nax_int4_g64_hyb_16x64"); break;
-            case QuantFmtInt8Affine: kname = BM == 128 ? @"quant_nax_int8_g64_hyb_128x64": (BM == 64 ? @"quant_nax_int8_g64_hyb_64x64" : @"quant_nax_int8_g64_hyb_16x64"); break;
+            case QuantFmtInt4Affine: kname = BM == 64 ? @"quant_nax_int4_g64_hyb_64x64": @"quant_nax_int4_g64_hyb_16x64"; break;
+            case QuantFmtInt8Affine: kname = BM == 64 ? @"quant_nax_int8_g64_hyb_64x64": @"quant_nax_int8_g64_hyb_16x64"; break;
             default: break;
         }
         id<MTLComputePipelineState> p_nax = kname ? quant_get_pso(linear, kname, 0, false) : nil;

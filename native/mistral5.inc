@@ -2853,7 +2853,14 @@ typedef struct {
     id<MTLBuffer> idx_q;             // S * idx_heads * idx_dim * 4 (private)
     id<MTLBuffer> idx_sc;            // dynamic S * score_stride * 4 (private)
     id<MTLBuffer> idx_ind;           // S * idx_topk * 4 (private)
-    id<MTLBuffer> mqa_q_h;           // S * heads * dim * 2 (private, repacked for dense NAX FlashAttn)
+    id<MTLBuffer> mqa_q_h;           // S * heads * dim * 2 (private, repacked for NAX FlashAttn)
+    id<MTLBuffer> gdp_conv_out;      // dynamic S * channels * 4 (private, parallel conv-4 output)
+    id<MTLBuffer> gdp_wy_u;          // dynamic H * C * 64 * 64 * 2 (private, WY U FP16)
+    id<MTLBuffer> gdp_wy_w;          // dynamic H * C * 64 * 128 * 2 (private, WY W FP16)
+    id<MTLBuffer> gdp_wy_q;          // dynamic H * C * 32 * 128 * 2 (private, WY Q FP16)
+    id<MTLBuffer> gdp_wy_k;          // dynamic H * C * 64 * 128 * 2 (private, WY K_end FP16)
+    id<MTLBuffer> gdp_wy_m;          // dynamic H * C * 32 * 64 * 2 (private, WY M FP16)
+    id<MTLBuffer> gdp_wy_scales;     // dynamic H * C * 16 (private, float4 scales)
     // MoE wave buffers (up to M5PrefillMaxSlots)
     id<MTLBuffer> moe_x_h;           // M5PrefillMaxSlots * latent * 2 (private)
     id<MTLBuffer> moe_h;             // M5PrefillMaxSlots * moe_inter * 2 (private)
@@ -2891,6 +2898,12 @@ typedef struct {
     id<MTLComputePipelineState> pso_mqa_repack_q;
     id<MTLComputePipelineState> pso_mqa_dense_nax;
     id<MTLComputePipelineState> pso_mqa_sparse_nax;
+    id<MTLComputePipelineState> pso_idx_score_nax;
+    id<MTLComputePipelineState> pso_gdp_conv_par;
+    id<MTLComputePipelineState> pso_gdp_conv_commit;
+    id<MTLComputePipelineState> pso_gdp_wy_prep;
+    id<MTLComputePipelineState> pso_gdp_wy_recur;
+    id<MTLComputePipelineState> pso_gdp_gate_norm;
     __unsafe_unretained EmlxLinear *linear;
     bool psos_ready;
 }
@@ -2933,6 +2946,12 @@ static EmlxM5PrefillArena *m5_prefill_ensure_psos(EmlxLinear *linear, EmlxM5Stat
     a->pso_mqa_repack_q      = prefill_pso(dev, safe, @"m5_prefill_mqa_repack_q");
     a->pso_mqa_dense_nax     = prefill_pso(dev, fast, @"prefill_gqa_flash_nax");
     a->pso_mqa_sparse_nax    = prefill_pso(dev, fast, @"m5_prefill_mqa_sparse_nax");
+    a->pso_idx_score_nax     = prefill_pso(dev, fast, @"m5_prefill_idx_score_nax");
+    a->pso_gdp_conv_par      = prefill_pso(dev, safe, @"m5_prefill_gdp_conv_par");
+    a->pso_gdp_conv_commit   = prefill_pso(dev, safe, @"m5_prefill_gdp_conv_commit");
+    a->pso_gdp_wy_prep       = prefill_pso(dev, fast, @"m5_prefill_gdp_wy_prep");
+    a->pso_gdp_wy_recur      = prefill_pso(dev, fast, @"m5_prefill_gdp_wy_recur");
+    a->pso_gdp_gate_norm     = prefill_pso(dev, safe, @"m5_prefill_gdp_gate_norm");
     a->psos_ready = (a->pso_f32_to_half && a->pso_q8_nax && a->pso_q8_nax_act &&
                      a->pso_bf16_nax &&
                      a->pso_moe_w1_nax_m16 && a->pso_moe_w1_nax_m32 && a->pso_moe_w1_nax &&
@@ -3261,6 +3280,24 @@ bool emlx_m5_prefill_layer_pre(void *handle, const M5RunConfig *cfg, const M5Lay
             return false;
         }
 
+        bool m5_sp = (getenv("EMLX_M5_STAGE_PROF") != NULL);
+        static bool m5_sp_gdp = false, m5_sp_mqa = false;
+        bool do_sp = false;
+        if (m5_sp && P >= 4096 && do_attn) {
+            if (L->attn_kind == 0 && !m5_sp_gdp) { do_sp = true; m5_sp_gdp = true; }
+            else if (L->attn_kind == 1 && !m5_sp_mqa) { do_sp = true; m5_sp_mqa = true; }
+        }
+        double sp_ms[9] = {0};
+        #define M5_SP(slot) do { \
+            if (do_sp) { \
+                [enc endEncoding]; \
+                [cmd commit]; \
+                [cmd waitUntilCompleted]; \
+                sp_ms[slot] += (cmd.GPUEndTime - cmd.GPUStartTime) * 1000.0; \
+                cmd = sync_command_buffer(linear->queue); \
+                enc = [cmd computeCommandEncoder]; \
+            } \
+        } while (0)
         for (size_t off = 0; off < P; off += M5PrefillSlabMax) {
             uint32_t m = (uint32_t)MIN((size_t)M5PrefillSlabMax, P - off);
             uint32_t slab_pos = cfg->base_pos + (uint32_t)off;
@@ -3303,6 +3340,7 @@ bool emlx_m5_prefill_layer_pre(void *handle, const M5RunConfig *cfg, const M5Lay
                 m5_pf_cast_f16(enc, a, a->y_f32, 0, a->moe_latent_h_all,
                                off * latent * sizeof(uint16_t), (size_t)m * latent);
             }
+            M5_SP(0); // shortcut (rtr + moe_down)
             if (!do_attn) continue;
 
             // 2. Attention read+norm + input projections
@@ -3323,6 +3361,7 @@ bool emlx_m5_prefill_layer_pre(void *handle, const M5RunConfig *cfg, const M5Lay
                 [enc endEncoding];
                 return false;
             }
+            M5_SP(1); // attn_norm + attn_in_proj
 
             // 3. Attention core (GDP or MQA + optional DSA Indexer)
             if (L->attn_kind == 0) {
@@ -3330,35 +3369,122 @@ bool emlx_m5_prefill_layer_pre(void *handle, const M5RunConfig *cfg, const M5Lay
                     [enc endEncoding];
                     return false;
                 }
+                M5_SP(2); // beta_proj
                 M5GdpShape gs = {
                     cfg->linear_heads, cfg->dk, cfg->dv, cfg->steps, cfg->kernel_size,
                     cfg->channels, (uint32_t)packed_stride, m, 0u,
                     L->conv_off, L->a_log_off, L->dt_bias_off, L->o_norm_off,
                     cfg->linear_heads * cfg->dv * cfg->dk, cfg->eps, 0u
                 };
-                [enc setComputePipelineState:p->gdp_conv];
-                [enc setBytes:&gs length:sizeof(gs) atIndex:0];
-                [enc setBuffer:a->qkv offset:0 atIndex:1];
-                [enc setBuffer:auxBuf offset:0 atIndex:2];
-                [enc setBuffer:mem offset:0 atIndex:3];
-                [enc setBuffer:a->invalid_flag offset:0 atIndex:4];
-                [enc setBuffer:a->stop_zero offset:0 atIndex:5];
-                [enc setBuffer:mem offset:0 atIndex:6];
-                [enc dispatchThreads:MTLSizeMake(cfg->channels, 1, 1)
-               threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                const char *wy_env = getenv("EMLX_M5_GDP_WY");
+                bool wy_allowed = (!wy_env || wy_env[0] != '0');
+                bool use_wy_nax = (wy_allowed && cfg->dk == 128u && cfg->dv == 64u && cfg->steps == 3u &&
+                                   cfg->kernel_size == 4u && m >= 16u &&
+                                   a->pso_gdp_conv_par != nil && a->pso_gdp_conv_commit != nil &&
+                                   a->pso_gdp_wy_prep != nil && a->pso_gdp_wy_recur != nil &&
+                                   a->pso_gdp_gate_norm != nil);
+                if (use_wy_nax) {
+                    id<MTLDevice> dev = linear->queue.device;
+                    uint32_t num_chunks = (m + 20u) / 21u;
+                    size_t total_chunks = (size_t)cfg->linear_heads * (size_t)num_chunks;
+                    a->gdp_conv_out  = prefill_alloc(dev, a->gdp_conv_out,  (size_t)m * cfg->channels * sizeof(float),        MTLResourceStorageModePrivate);
+                    a->gdp_wy_u      = prefill_alloc(dev, a->gdp_wy_u,      total_chunks * 64u * 64u * sizeof(uint16_t),      MTLResourceStorageModePrivate);
+                    a->gdp_wy_w      = prefill_alloc(dev, a->gdp_wy_w,      total_chunks * 64u * 128u * sizeof(uint16_t),     MTLResourceStorageModePrivate);
+                    a->gdp_wy_q      = prefill_alloc(dev, a->gdp_wy_q,      total_chunks * 32u * 128u * sizeof(uint16_t),     MTLResourceStorageModePrivate);
+                    a->gdp_wy_k      = prefill_alloc(dev, a->gdp_wy_k,      total_chunks * 64u * 128u * sizeof(uint16_t),     MTLResourceStorageModePrivate);
+                    a->gdp_wy_m      = prefill_alloc(dev, a->gdp_wy_m,      total_chunks * 32u * 64u * sizeof(uint16_t),      MTLResourceStorageModePrivate);
+                    a->gdp_wy_scales = prefill_alloc(dev, a->gdp_wy_scales, total_chunks * 4u * sizeof(float),                MTLResourceStorageModePrivate);
+                    if (a->gdp_conv_out && a->gdp_wy_u && a->gdp_wy_w && a->gdp_wy_q &&
+                        a->gdp_wy_k && a->gdp_wy_m && a->gdp_wy_scales) {
+                        [enc setComputePipelineState:a->pso_gdp_conv_par];
+                        [enc setBytes:&gs length:sizeof(gs) atIndex:0];
+                        [enc setBuffer:a->qkv offset:0 atIndex:1];
+                        [enc setBuffer:auxBuf offset:0 atIndex:2];
+                        [enc setBuffer:mem offset:0 atIndex:3];
+                        [enc setBuffer:a->gdp_conv_out offset:0 atIndex:4];
+                        [enc setBuffer:a->invalid_flag offset:0 atIndex:5];
+                        [enc setBuffer:a->stop_zero offset:0 atIndex:6];
+                        [enc dispatchThreadgroups:MTLSizeMake((cfg->channels + 127u) / 128u, (m + 15u) / 16u, 1)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-                [enc setComputePipelineState:p->gdp_delta_gate];
-                [enc setBytes:&gs length:sizeof(gs) atIndex:0];
-                [enc setBuffer:a->qkv offset:0 atIndex:1];
-                [enc setBuffer:a->params offset:0 atIndex:2];
-                [enc setBuffer:auxBuf offset:0 atIndex:3];
-                [enc setBuffer:mem offset:0 atIndex:4];
-                [enc setBuffer:a->mixed offset:0 atIndex:5];
-                [enc setBuffer:a->invalid_flag offset:0 atIndex:6];
-                [enc setBuffer:a->stop_zero offset:0 atIndex:7];
-                [enc setBuffer:mem offset:0 atIndex:8];
-                [enc dispatchThreadgroups:MTLSizeMake(cfg->linear_heads, 1, 1)
-                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        [enc setComputePipelineState:a->pso_gdp_conv_commit];
+                        [enc setBytes:&gs length:sizeof(gs) atIndex:0];
+                        [enc setBuffer:a->qkv offset:0 atIndex:1];
+                        [enc setBuffer:mem offset:0 atIndex:2];
+                        [enc setBuffer:a->stop_zero offset:0 atIndex:3];
+                        [enc dispatchThreads:MTLSizeMake(cfg->channels, 1, 1)
+                       threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        M5_SP(3); // conv_par + commit
+
+                        [enc setComputePipelineState:a->pso_gdp_wy_prep];
+                        [enc setBytes:&gs length:sizeof(gs) atIndex:0];
+                        [enc setBuffer:a->gdp_conv_out offset:0 atIndex:1];
+                        [enc setBuffer:a->params offset:0 atIndex:2];
+                        [enc setBuffer:auxBuf offset:0 atIndex:3];
+                        [enc setBuffer:a->gdp_wy_u offset:0 atIndex:4];
+                        [enc setBuffer:a->gdp_wy_w offset:0 atIndex:5];
+                        [enc setBuffer:a->gdp_wy_q offset:0 atIndex:6];
+                        [enc setBuffer:a->gdp_wy_k offset:0 atIndex:7];
+                        [enc setBuffer:a->gdp_wy_m offset:0 atIndex:8];
+                        [enc setBuffer:a->gdp_wy_scales offset:0 atIndex:9];
+                        [enc setBuffer:a->stop_zero offset:0 atIndex:10];
+                        [enc dispatchThreadgroups:MTLSizeMake(num_chunks, cfg->linear_heads, 1)
+                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        M5_SP(4); // gdp_wy_prep
+
+                        [enc setComputePipelineState:a->pso_gdp_wy_recur];
+                        [enc setBytes:&gs length:sizeof(gs) atIndex:0];
+                        [enc setBuffer:mem offset:0 atIndex:1];
+                        [enc setBuffer:a->qkv offset:0 atIndex:2];
+                        [enc setBuffer:a->mixed offset:0 atIndex:3];
+                        [enc setBuffer:a->gdp_wy_u offset:0 atIndex:4];
+                        [enc setBuffer:a->gdp_wy_w offset:0 atIndex:5];
+                        [enc setBuffer:a->gdp_wy_q offset:0 atIndex:6];
+                        [enc setBuffer:a->gdp_wy_k offset:0 atIndex:7];
+                        [enc setBuffer:a->gdp_wy_m offset:0 atIndex:8];
+                        [enc setBuffer:a->gdp_wy_scales offset:0 atIndex:9];
+                        [enc setBuffer:a->stop_zero offset:0 atIndex:10];
+                        [enc dispatchThreadgroups:MTLSizeMake(2, cfg->linear_heads, 1)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                        [enc setComputePipelineState:a->pso_gdp_gate_norm];
+                        [enc setBytes:&gs length:sizeof(gs) atIndex:0];
+                        [enc setBuffer:auxBuf offset:0 atIndex:1];
+                        [enc setBuffer:a->mixed offset:0 atIndex:2];
+                        [enc setBuffer:a->invalid_flag offset:0 atIndex:3];
+                        [enc setBuffer:a->stop_zero offset:0 atIndex:4];
+                        [enc dispatchThreadgroups:MTLSizeMake(cfg->linear_heads, m, 1)
+                            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                        M5_SP(5); // gdp_wy_recur + gate_norm
+                    } else {
+                        use_wy_nax = false;
+                    }
+                }
+                if (!use_wy_nax) {
+                    [enc setComputePipelineState:p->gdp_conv];
+                    [enc setBytes:&gs length:sizeof(gs) atIndex:0];
+                    [enc setBuffer:a->qkv offset:0 atIndex:1];
+                    [enc setBuffer:auxBuf offset:0 atIndex:2];
+                    [enc setBuffer:mem offset:0 atIndex:3];
+                    [enc setBuffer:a->invalid_flag offset:0 atIndex:4];
+                    [enc setBuffer:a->stop_zero offset:0 atIndex:5];
+                    [enc setBuffer:mem offset:0 atIndex:6];
+                    [enc dispatchThreads:MTLSizeMake(cfg->channels, 1, 1)
+                   threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                    [enc setComputePipelineState:p->gdp_delta_gate];
+                    [enc setBytes:&gs length:sizeof(gs) atIndex:0];
+                    [enc setBuffer:a->qkv offset:0 atIndex:1];
+                    [enc setBuffer:a->params offset:0 atIndex:2];
+                    [enc setBuffer:auxBuf offset:0 atIndex:3];
+                    [enc setBuffer:mem offset:0 atIndex:4];
+                    [enc setBuffer:a->mixed offset:0 atIndex:5];
+                    [enc setBuffer:a->invalid_flag offset:0 atIndex:6];
+                    [enc setBuffer:a->stop_zero offset:0 atIndex:7];
+                    [enc setBuffer:mem offset:0 atIndex:8];
+                    [enc dispatchThreadgroups:MTLSizeMake(cfg->linear_heads, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
             } else {
                 bool slab_sparse = (L->has_indexer != 0u) && (slab_pos + m > cfg->idx_topk);
                 uint32_t score_stride = ((slab_pos + m + 3u) / 4u) * 4u;
@@ -3414,15 +3540,27 @@ bool emlx_m5_prefill_layer_pre(void *handle, const M5RunConfig *cfg, const M5Lay
                             [enc endEncoding];
                             return false;
                         }
-                        [enc setComputePipelineState:p->idx_score];
-                        [enc setBytes:&is_k length:sizeof(is_k) atIndex:0];
-                        [enc setBuffer:a->idx_q offset:0 atIndex:1];
-                        [enc setBuffer:a->idx_w offset:0 atIndex:2];
-                        [enc setBuffer:ik_mem offset:0 atIndex:3];
-                        [enc setBuffer:a->idx_sc offset:0 atIndex:4];
-                        [enc setBuffer:a->stop_zero offset:0 atIndex:5];
-                        [enc dispatchThreadgroups:MTLSizeMake(score_stride / 4u, m, 1)
-                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        if (cfg->kv_fp16 && cfg->idx_dim == 128u && a->pso_idx_score_nax) {
+                            [enc setComputePipelineState:a->pso_idx_score_nax];
+                            [enc setBytes:&is_k length:sizeof(is_k) atIndex:0];
+                            [enc setBuffer:a->idx_q offset:0 atIndex:1];
+                            [enc setBuffer:a->idx_w offset:0 atIndex:2];
+                            [enc setBuffer:ik_mem offset:0 atIndex:3];
+                            [enc setBuffer:a->idx_sc offset:0 atIndex:4];
+                            [enc setBuffer:a->stop_zero offset:0 atIndex:5];
+                            [enc dispatchThreadgroups:MTLSizeMake((score_stride + 63u) / 64u, (m + 63u) / 64u, 1)
+                                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        } else {
+                            [enc setComputePipelineState:p->idx_score];
+                            [enc setBytes:&is_k length:sizeof(is_k) atIndex:0];
+                            [enc setBuffer:a->idx_q offset:0 atIndex:1];
+                            [enc setBuffer:a->idx_w offset:0 atIndex:2];
+                            [enc setBuffer:ik_mem offset:0 atIndex:3];
+                            [enc setBuffer:a->idx_sc offset:0 atIndex:4];
+                            [enc setBuffer:a->stop_zero offset:0 atIndex:5];
+                            [enc dispatchThreadgroups:MTLSizeMake(score_stride / 4u, m, 1)
+                                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        }
 
                         [enc setComputePipelineState:p->idx_topk];
                         [enc setBytes:&is_k length:sizeof(is_k) atIndex:0];
@@ -3433,13 +3571,14 @@ bool emlx_m5_prefill_layer_pre(void *handle, const M5RunConfig *cfg, const M5Lay
                             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     }
                 }
+                M5_SP(3); // mqa_kv + idx (proj+score+topk)
 
                 if (cfg->kv_fp16 && cfg->heads == 16u && cfg->dim == 256u &&
                     !slab_sparse && a->pso_mqa_repack_q && a->pso_mqa_dense_nax) {
                     // Dense prefix (<= 2048): 8-Q-head x 8-token hardware Metal 4.1 NAX FlashAttention (64x KV reuse!)
                     uint32_t q_blocks = (m + 7u) / 8u;
                     uint32_t prep_rows = q_blocks * 8u;
-                    uint32_t rdims[3] = {m, (uint32_t)qkv_stride, cfg->heads};
+                    uint32_t rdims[4] = {m, (uint32_t)qkv_stride, cfg->heads, 0u};
                     [enc setComputePipelineState:a->pso_mqa_repack_q];
                     [enc setBuffer:a->qkv offset:0 atIndex:0];
                     [enc setBuffer:a->mqa_q_h offset:0 atIndex:1];
@@ -3456,8 +3595,17 @@ bool emlx_m5_prefill_layer_pre(void *handle, const M5RunConfig *cfg, const M5Lay
                     [enc setBuffer:a->mixed offset:0 atIndex:4];
                     [enc dispatchThreadgroups:MTLSizeMake(cfg->heads / 8u, q_blocks, 1)
                         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                } else if (cfg->kv_fp16 && cfg->heads == 16u && cfg->dim == 256u && a->pso_mqa_sparse_nax) {
-                    // Sparse DSA (> 2048): 16-Q-head-shared hardware Metal 4.1 NAX FlashAttention (16x less KV!)
+                } else if (cfg->kv_fp16 && cfg->heads == 16u && cfg->dim == 256u &&
+                           a->pso_mqa_repack_q && a->pso_mqa_sparse_nax) {
+                    // Sparse DSA (> 2048): 16-Q-head-shared 10.5 KB SRAM (2-3 TGs/core!) hardware NAX FlashAttention!
+                    uint32_t rdims[4] = {m, (uint32_t)qkv_stride, cfg->heads, 1u};
+                    [enc setComputePipelineState:a->pso_mqa_repack_q];
+                    [enc setBuffer:a->qkv offset:0 atIndex:0];
+                    [enc setBuffer:a->mqa_q_h offset:0 atIndex:1];
+                    [enc setBytes:rdims length:sizeof(rdims) atIndex:2];
+                    [enc dispatchThreadgroups:MTLSizeMake(cfg->heads, m, 1)
+                        threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
                     [enc setComputePipelineState:a->pso_mqa_sparse_nax];
                     [enc setBytes:&ms_q length:sizeof(ms_q) atIndex:0];
                     [enc setBuffer:a->qkv offset:0 atIndex:1];
@@ -3465,6 +3613,7 @@ bool emlx_m5_prefill_layer_pre(void *handle, const M5RunConfig *cfg, const M5Lay
                     [enc setBuffer:(slab_sparse ? a->idx_ind : a->stop_zero) offset:0 atIndex:3];
                     [enc setBuffer:a->mixed offset:0 atIndex:4];
                     [enc setBuffer:a->invalid_flag offset:0 atIndex:5];
+                    [enc setBuffer:a->mqa_q_h offset:0 atIndex:6];
                     [enc dispatchThreadgroups:MTLSizeMake(m, 1, 1)
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 } else {
@@ -3479,6 +3628,7 @@ bool emlx_m5_prefill_layer_pre(void *handle, const M5RunConfig *cfg, const M5Lay
                     [enc dispatchThreadgroups:MTLSizeMake(cfg->heads, m, 1)
                         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 }
+                M5_SP(5); // mqa_attn
             }
 
             // 4. Attention output projection -> y_f32 (attn_out)
@@ -3488,6 +3638,7 @@ bool emlx_m5_prefill_layer_pre(void *handle, const M5RunConfig *cfg, const M5Lay
                 [enc endEncoding];
                 return false;
             }
+            M5_SP(6); // o_proj
 
             // 5. Post-attention residual write + Dense / Shared FFN
             if (L->ffn_kind == 0) {
@@ -3549,6 +3700,17 @@ bool emlx_m5_prefill_layer_pre(void *handle, const M5RunConfig *cfg, const M5Lay
                     [enc endEncoding];
                     return false;
                 }
+            }
+            M5_SP(7); // post_norm + ffn (w1+w2)
+        }
+        #undef M5_SP
+        if (do_sp) {
+            if (L->attn_kind == 0) {
+                fprintf(stderr, "M5_STAGE_PROF GDP P=%zu: shortcut=%.2f in_proj=%.2f beta=%.2f conv=%.2f wy_prep=%.2f recur_gn=%.2f oproj=%.2f ffn=%.2f\n",
+                        P, sp_ms[0], sp_ms[1], sp_ms[2], sp_ms[3], sp_ms[4], sp_ms[5], sp_ms[6], sp_ms[7]);
+            } else {
+                fprintf(stderr, "M5_STAGE_PROF MQA P=%zu: shortcut=%.2f in_proj=%.2f idx=%.2f attn=%.2f oproj=%.2f ffn=%.2f\n",
+                        P, sp_ms[0], sp_ms[1], sp_ms[3], sp_ms[5], sp_ms[6], sp_ms[7]);
             }
         }
 

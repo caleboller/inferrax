@@ -947,3 +947,204 @@ fn mistral5_gpu_2bit_and_3bit_moe_match_host_oracle_across_decode_and_prefill() 
         assert!(err_pfs1 < 2e-2, "Mistral 5 {expert_bits}-bit GPU prefill continuation mismatch: err={err_pfs1}");
     }
 }
+
+#[test]
+fn mistral5_wy_nax_gdp_and_sparse_mqa_match_serial_decode() {
+    let f = Fixture::new();
+    let hidden = 512usize;
+    let vocab = 8usize;
+    let heads = 16usize;
+    let dim = 256usize;
+    let lin_heads = 4usize;
+    let dk = 128usize;
+    let dv = 64usize;
+    let steps = 3usize;
+    let kernel = 4usize;
+    let channels = lin_heads * (dk + steps * dk + steps * dv);
+    let idx_heads = 4usize;
+    let idx_dim = 128usize;
+    let idx_topk = 16usize;
+    let dense_inter = 512usize;
+
+    let mut qcfg = serde_json::Map::new();
+    qcfg.insert("bits".into(), json!(8));
+    qcfg.insert("group_size".into(), json!(64));
+    qcfg.insert("mode".into(), json!("affine"));
+    f.json("config.json", json!({
+        "quantization": Value::Object(qcfg),
+        "text_config": {
+            "model_type": "mistral_large5",
+            "hidden_size": hidden,
+            "vocab_size": vocab,
+            "num_hidden_layers": 2,
+            "layer_types": ["linear_attention", "full_attention"],
+            "ffn_layer_types": ["dense", "dense"],
+            "head_dim": dim,
+            "v_head_dim": dim,
+            "num_attention_heads": heads,
+            "num_key_value_heads": 1,
+            "tie_word_embeddings": false,
+            "num_residual_streams": 3,
+            "wide_residual_max_forget": 0.5,
+            "rms_norm_eps": 1e-6,
+            "index_topk": idx_topk,
+            "index_n_heads": idx_heads,
+            "index_head_dim": idx_dim,
+            "linear_num_key_heads": lin_heads,
+            "linear_num_value_heads": lin_heads,
+            "linear_key_head_dim": dk,
+            "linear_value_head_dim": dv,
+            "linear_num_householder": steps,
+            "linear_conv_kernel_dim": kernel,
+            "scoring_func": "sigmoid",
+            "router_bias_space": "score",
+            "norm_topk_prob": true,
+            "use_load_balancing_bias": true,
+            "n_shared_experts": 1,
+            "activation_tanh_clamp_scale": 16.0,
+            "n_routed_experts": 8,
+            "num_experts_per_tok": 2,
+            "moe_latent_size": 256,
+            "moe_intermediate_size": 512,
+            "intermediate_size": dense_inter,
+            "routed_scaling_factor": 1.25
+        }
+    }));
+
+    struct Builder {
+        header: serde_json::Map<String, Value>,
+        bytes: Vec<u8>,
+    }
+    impl Builder {
+        fn add_raw(&mut self, name: &str, dtype: &str, shape: &[usize], raw: &[u8]) {
+            let start = self.bytes.len();
+            self.bytes.extend_from_slice(raw);
+            self.header.insert(
+                format!("language_model.{name}"),
+                json!({"dtype": dtype, "shape": shape, "data_offsets": [start, self.bytes.len()]}),
+            );
+        }
+        fn add_f32(&mut self, name: &str, shape: &[usize], vals: &[f32]) {
+            let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+            self.add_raw(name, "F32", shape, &raw);
+        }
+        fn add_bf16(&mut self, name: &str, shape: &[usize], vals: &[f32]) {
+            let raw: Vec<u8> = vals
+                .iter()
+                .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
+                .collect();
+            self.add_raw(name, "BF16", shape, &raw);
+        }
+        fn add_q8(&mut self, base: &str, rows: usize, cols: usize, seed: usize) {
+            let groups = cols / 64;
+            let codes: Vec<u8> = (0..rows * cols)
+                .map(|i| ((i.wrapping_mul(17 + seed) ^ (i / 31) ^ (seed * 29)) & 0xff) as u8)
+                .collect();
+            let scales: Vec<u8> = (0..rows * groups)
+                .flat_map(|g| ((0x3900u16 + ((g + seed) % 7) as u16 * 8) as u16).to_le_bytes())
+                .collect();
+            let biases: Vec<u8> = (0..rows * groups)
+                .flat_map(|g| ((0xbb00u16 + ((g + seed) % 5) as u16 * 8) as u16).to_le_bytes())
+                .collect();
+            self.add_raw(&format!("{base}.weight"), "U32", &[rows, cols / 4], &codes);
+            self.add_raw(&format!("{base}.scales"), "BF16", &[rows, groups], &scales);
+            self.add_raw(&format!("{base}.biases"), "BF16", &[rows, groups], &biases);
+        }
+    }
+    let mut b = Builder { header: serde_json::Map::new(), bytes: Vec::new() };
+    let emb: Vec<f32> = (0..vocab * hidden)
+        .map(|i| {
+            let tok = i / hidden;
+            let c = i % hidden;
+            let sgn = if (tok * 5 + c) % 3 == 0 { -1.0 } else { 1.0 };
+            sgn * (((tok * 13 + c * 7) % 11 + 1) as f32) * 0.05
+        })
+        .collect();
+    b.add_f32("model.embed_tokens.weight", &[vocab, hidden], &emb);
+    b.add_q8("lm_head", vocab, hidden, 1);
+    b.add_f32("model.norm.weight", &[hidden], &vec![1.0; hidden]);
+    b.add_f32("model.wide_residual_readout.read_logit", &[3], &[0.1, -0.2, 0.3]);
+
+    for li in 0..2usize {
+        let l = format!("model.layers.{li}");
+        for r in ["attention", "ffn"] {
+            for op in ["read", "write", "retention"] {
+                b.add_f32(&format!("{l}.{r}_wide_residual.{op}_logit"), &[3], &[0.05, -0.1, 0.15]);
+            }
+        }
+        b.add_f32(&format!("{l}.input_layernorm.weight"), &[hidden], &vec![1.0; hidden]);
+        b.add_f32(&format!("{l}.post_attention_layernorm.weight"), &[hidden], &vec![1.0; hidden]);
+        b.add_q8(&format!("{l}.mlp.w1"), dense_inter, hidden, 10 + li * 5);
+        b.add_q8(&format!("{l}.mlp.w2"), hidden, dense_inter, 11 + li * 5);
+
+        if li == 0 {
+            let conv_w: Vec<f32> = (0..channels * kernel)
+                .map(|i| ((((i * 19) % 13) as f32) - 6.0) * 0.03)
+                .collect();
+            b.add_f32(&format!("{l}.self_attn.conv1d.weight"), &[channels, kernel, 1], &conv_w);
+            b.add_f32(&format!("{l}.self_attn.A_log"), &[lin_heads], &[-2.2, -1.7, -2.5, -1.9]);
+            b.add_f32(&format!("{l}.self_attn.dt_bias"), &[lin_heads], &[0.1, -0.2, 0.05, 0.15]);
+            b.add_f32(&format!("{l}.self_attn.o_norm.weight"), &[lin_heads * dv], &vec![1.0; lin_heads * dv]);
+            b.add_q8(&format!("{l}.self_attn.wqkv_gate"), channels + lin_heads * dv, hidden, 2);
+            let beta_w: Vec<f32> = (0..lin_heads * (1 + steps) * hidden)
+                .map(|i| ((((i * 23) % 17) as f32) - 8.0) * 0.01)
+                .collect();
+            b.add_bf16(&format!("{l}.self_attn.w_decay_beta.weight"), &[lin_heads * (1 + steps), hidden], &beta_w);
+            b.add_q8(&format!("{l}.self_attn.o_proj"), hidden, lin_heads * dv, 3);
+        } else {
+            b.add_q8(&format!("{l}.self_attn.qkv_proj"), (heads + 2) * dim, hidden, 4);
+            b.add_q8(&format!("{l}.self_attn.o_proj"), hidden, heads * dim, 5);
+            b.add_q8(&format!("{l}.self_attn.indexer.wq_b"), idx_heads * idx_dim, hidden, 6);
+            let wk: Vec<f32> = (0..idx_dim * hidden)
+                .map(|i| ((((i * 29) % 19) as f32) - 9.0) * 0.01)
+                .collect();
+            let wp: Vec<f32> = (0..idx_heads * hidden)
+                .map(|i| ((((i * 31) % 15) as f32) - 7.0) * 0.01)
+                .collect();
+            b.add_bf16(&format!("{l}.self_attn.indexer.wk.weight"), &[idx_dim, hidden], &wk);
+            b.add_bf16(&format!("{l}.self_attn.indexer.weights_proj.weight"), &[idx_heads, hidden], &wp);
+            b.add_f32(&format!("{l}.self_attn.indexer.q_input_norm.weight"), &[hidden], &vec![1.0; hidden]);
+            b.add_f32(&format!("{l}.self_attn.indexer.q_input_norm.bias"), &[hidden], &vec![0.0; hidden]);
+            b.add_f32(&format!("{l}.self_attn.indexer.k_norm.weight"), &[idx_dim], &vec![1.0; idx_dim]);
+            b.add_f32(&format!("{l}.self_attn.indexer.k_norm.bias"), &[idx_dim], &vec![0.0; idx_dim]);
+        }
+    }
+
+    f.shard("model.safetensors", Value::Object(b.header), &b.bytes);
+
+    // 67 tokens: > 3 GDP WY chunks (21*3=63 + tail=4), > idx_topk=16, non-multiple of 4 & 21!
+    let prompt: Vec<u32> = (0..67).map(|i| ((i * 5 + i / 3 + 1) % vocab) as u32).collect();
+
+    let mut gpu_ckpt = f.open().unwrap();
+    gpu_ckpt.set_shared_cache_bytes(128 << 20);
+    gpu_ckpt.set_expert_cache_bytes(64 << 20).unwrap();
+
+    // 1) Serial single-token GPU reference (m5_gdp_conv + m5_gdp_delta_gate + m5_mqa_flash).
+    let mut dec_ser = gpu_ckpt.decoder().unwrap();
+    let mut ser_logits = Vec::new();
+    for &tok in &prompt {
+        ser_logits = dec_ser.step(tok).unwrap();
+    }
+    let mut ser_cont = Vec::new();
+    let mut tok = inferrax::greedy_token(&ser_logits).unwrap();
+    for _ in 0..5 {
+        let l = dec_ser.step(tok).unwrap();
+        tok = inferrax::greedy_token(&l).unwrap();
+        ser_cont.push(l);
+    }
+
+    // 2) Batched Metal 4.1 WY-NAX GDP + 10.5 KB NAX Sparse MQA prefill + continuation!
+    let mut dec_pf = gpu_ckpt.decoder().unwrap();
+    dec_pf.advance(&prompt[..66]).unwrap();
+    let pf_logits = dec_pf.step(prompt[66]).unwrap();
+    let err_pf = pf_logits.iter().zip(&ser_logits).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(err_pf < 3e-2, "Mistral 5 WY-GDP + Sparse-MQA prefill logits mismatch: err={err_pf}");
+
+    let mut tok_pf = inferrax::greedy_token(&pf_logits).unwrap();
+    for (step, ref_l) in ser_cont.iter().enumerate() {
+        let l = dec_pf.step(tok_pf).unwrap();
+        let err = l.iter().zip(ref_l).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(err < 3e-2, "Mistral 5 WY-GDP + Sparse-MQA continuation step {step} mismatch: err={err}");
+        tok_pf = inferrax::greedy_token(&l).unwrap();
+    }
+}

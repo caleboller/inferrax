@@ -3109,3 +3109,207 @@ kernel void gqa_qsa_sparse_attn(constant AttentionShape &s [[buffer(0)]],
         ot[h * dk + tid] = (acc / l_sum) * logistic(qt[(2u * h + 1u) * dk + tid]);
     }
 }
+
+// Zero-barrier KV-shared 4-token-block vectorized FP16-KV QSA sparse attention for prefill.
+// Grid: (p.span, s.nk, 1) (adjacent tokens share L2/SLC KV blocks on the same kv_h!),
+// threads: (G * 32, 1, 1) where G = s.heads / s.nk <= 8, dk == 256, compress_ratio == 4.
+kernel void gqa_qsa_sparse_kv(constant AttentionShape &s [[buffer(0)]],
+                              constant QsaShape &qsa [[buffer(1)]],
+                              constant QsaRunParams &p [[buffer(2)]],
+                              device const float *kv [[buffer(3)]],
+                              device const float *q [[buffer(4)]],
+                              device const uint *sel_blocks [[buffer(5)]],
+                              device float *out [[buffer(6)]],
+                              device const uint *stop [[buffer(7)]],
+                              uint2 group [[threadgroup_position_in_grid]],
+                              uint lane [[thread_index_in_simdgroup]],
+                              uint sg [[simdgroup_index_in_threadgroup]]) {
+    if (*stop) return;
+    uint t = group.x;
+    uint kv_h = group.y;
+    uint G = s.heads / s.nk;
+    if (t >= p.span || kv_h >= s.nk || sg >= G) return;
+    uint h = kv_h * G + sg;
+
+    uint length = p.pos0 + t + 1u;
+    uint complete_blocks = length >> 2;
+    bool use_sparse = (complete_blocks > qsa.block_topk);
+    uint n_blks = use_sparse ? qsa.block_topk : complete_blocks;
+    uint tail_start = complete_blocks << 2;
+
+    device const float *qt = q + ulong(t) * 2u * s.heads * 256u;
+    device const float4 *q4 = reinterpret_cast<device const float4 *>(qt + 2u * h * 256u);
+    float4 qa = q4[lane];
+    float4 qb = q4[lane + 32u];
+
+    device const half4 *kvh4 = reinterpret_cast<device const half4 *>(kv);
+    ulong kv_stride4 = ulong(2u * s.nk * 64u);
+    ulong k_base4 = ulong(kv_h * 64u);
+    ulong v_base4 = ulong((s.nk + kv_h) * 64u);
+    device const uint *sb = sel_blocks + ulong(t) * qsa.block_topk;
+    float inv_sqrt_dk = rsqrt(256.0f);
+
+    float4 acc_a = float4(0.0f);
+    float4 acc_b = float4(0.0f);
+    float m = -INFINITY;
+    float l = 0.0f;
+
+    for (uint bk = 0u; bk < n_blks; ++bk) {
+        uint bpos = (use_sparse ? sb[bk] : bk) << 2;
+        ulong k0 = ulong(bpos + 0u) * kv_stride4 + k_base4;
+        ulong k1 = ulong(bpos + 1u) * kv_stride4 + k_base4;
+        ulong k2 = ulong(bpos + 2u) * kv_stride4 + k_base4;
+        ulong k3 = ulong(bpos + 3u) * kv_stride4 + k_base4;
+        float sc0 = simd_sum(dot(qa, float4(kvh4[k0 + lane])) + dot(qb, float4(kvh4[k0 + 32u + lane]))) * inv_sqrt_dk;
+        float sc1 = simd_sum(dot(qa, float4(kvh4[k1 + lane])) + dot(qb, float4(kvh4[k1 + 32u + lane]))) * inv_sqrt_dk;
+        float sc2 = simd_sum(dot(qa, float4(kvh4[k2 + lane])) + dot(qb, float4(kvh4[k2 + 32u + lane]))) * inv_sqrt_dk;
+        float sc3 = simd_sum(dot(qa, float4(kvh4[k3 + lane])) + dot(qb, float4(kvh4[k3 + 32u + lane]))) * inv_sqrt_dk;
+        float mt = max(max(sc0, sc1), max(sc2, sc3));
+        float mn = max(m, mt);
+        float alpha = (m == -INFINITY) ? 0.0f : exp(m - mn);
+        float p0 = isfinite(mn) ? exp(sc0 - mn) : 0.0f;
+        float p1 = isfinite(mn) ? exp(sc1 - mn) : 0.0f;
+        float p2 = isfinite(mn) ? exp(sc2 - mn) : 0.0f;
+        float p3 = isfinite(mn) ? exp(sc3 - mn) : 0.0f;
+        m = mn;
+        l = l * alpha + (p0 + p1 + p2 + p3);
+        ulong v0 = ulong(bpos + 0u) * kv_stride4 + v_base4;
+        ulong v1 = ulong(bpos + 1u) * kv_stride4 + v_base4;
+        ulong v2 = ulong(bpos + 2u) * kv_stride4 + v_base4;
+        ulong v3 = ulong(bpos + 3u) * kv_stride4 + v_base4;
+        acc_a = fma(p3, float4(kvh4[v3 + lane]),       fma(p2, float4(kvh4[v2 + lane]),       fma(p1, float4(kvh4[v1 + lane]),       fma(p0, float4(kvh4[v0 + lane]),       acc_a * alpha))));
+        acc_b = fma(p3, float4(kvh4[v3 + 32u + lane]), fma(p2, float4(kvh4[v2 + 32u + lane]), fma(p1, float4(kvh4[v1 + 32u + lane]), fma(p0, float4(kvh4[v0 + 32u + lane]), acc_b * alpha))));
+    }
+
+    for (uint tpos = tail_start; tpos < length; ++tpos) {
+        ulong kb = ulong(tpos) * kv_stride4 + k_base4;
+        float sc = simd_sum(dot(qa, float4(kvh4[kb + lane])) + dot(qb, float4(kvh4[kb + 32u + lane]))) * inv_sqrt_dk;
+        float mn = max(m, sc);
+        float alpha = (m == -INFINITY) ? 0.0f : exp(m - mn);
+        float pv = isfinite(mn) ? exp(sc - mn) : 0.0f;
+        m = mn;
+        l = l * alpha + pv;
+        ulong vb = ulong(tpos) * kv_stride4 + v_base4;
+        acc_a = fma(pv, float4(kvh4[vb + lane]),       acc_a * alpha);
+        acc_b = fma(pv, float4(kvh4[vb + 32u + lane]), acc_b * alpha);
+    }
+
+    float inv_l = 1.0f / l;
+    device const float4 *g4 = reinterpret_cast<device const float4 *>(qt + (2u * h + 1u) * 256u);
+    float4 ga = g4[lane];
+    float4 gb = g4[lane + 32u];
+    float4 siga = float4(logistic(ga.x), logistic(ga.y), logistic(ga.z), logistic(ga.w));
+    float4 sigb = float4(logistic(gb.x), logistic(gb.y), logistic(gb.z), logistic(gb.w));
+    device float4 *out4 = reinterpret_cast<device float4 *>(out + (ulong(t) * s.heads + h) * 256u);
+    out4[lane] = (acc_a * inv_l) * siga;
+    out4[lane + 32u] = (acc_b * inv_l) * sigb;
+}
+
+// Zero-barrier Split-K KV-shared 4-token-block FP16-KV QSA sparse attention for decode.
+// Grid: (s.nk, splits, p.span), threads: (G * 32, 1, 1). Feeds directly into `gqa_flash_reduce`.
+kernel void gqa_qsa_sparse_split(constant AttentionShape &s [[buffer(0)]],
+                                 constant QsaShape &qsa [[buffer(1)]],
+                                 constant QsaRunParams &p [[buffer(2)]],
+                                 device const float *kv [[buffer(3)]],
+                                 device const float *q [[buffer(4)]],
+                                 device const uint *sel_blocks [[buffer(5)]],
+                                 device float *partials [[buffer(6)]],
+                                 device const uint *stop [[buffer(7)]],
+                                 uint3 group [[threadgroup_position_in_grid]],
+                                 uint lane [[thread_index_in_simdgroup]],
+                                 uint sg [[simdgroup_index_in_threadgroup]]) {
+    if (*stop) return;
+    uint kv_h = group.x;
+    uint sp = group.y;
+    uint t = group.z;
+    uint splits = p.pad0;
+    uint G = s.heads / s.nk;
+    if (kv_h >= s.nk || sp >= splits || t >= p.span || sg >= G) return;
+    uint h = kv_h * G + sg;
+
+    uint length = p.pos0 + t + 1u;
+    uint complete_blocks = length >> 2;
+    bool use_sparse = (complete_blocks > qsa.block_topk);
+    uint n_blks = use_sparse ? qsa.block_topk : complete_blocks;
+    uint tail_start = complete_blocks << 2;
+    uint bk0 = (n_blks * sp) / splits;
+    uint bk1 = (n_blks * (sp + 1u)) / splits;
+    bool do_tail = (sp + 1u == splits) && (tail_start < length);
+
+    ulong p_stride = 260ul; // dk(256) + 4
+    device float *dst = partials + ((ulong(t) * s.heads + h) * splits + sp) * p_stride;
+    if (bk0 >= bk1 && !do_tail) {
+        if (lane == 0) {
+            dst[256u] = -INFINITY;
+            dst[257u] = 0.0f;
+        }
+        return;
+    }
+
+    device const float *qt = q + ulong(t) * 2u * s.heads * 256u;
+    device const float4 *q4 = reinterpret_cast<device const float4 *>(qt + 2u * h * 256u);
+    float4 qa = q4[lane];
+    float4 qb = q4[lane + 32u];
+
+    device const half4 *kvh4 = reinterpret_cast<device const half4 *>(kv);
+    ulong kv_stride4 = ulong(2u * s.nk * 64u);
+    ulong k_base4 = ulong(kv_h * 64u);
+    ulong v_base4 = ulong((s.nk + kv_h) * 64u);
+    device const uint *sb = sel_blocks + ulong(t) * qsa.block_topk;
+    float inv_sqrt_dk = rsqrt(256.0f);
+
+    float4 acc_a = float4(0.0f);
+    float4 acc_b = float4(0.0f);
+    float m = -INFINITY;
+    float l = 0.0f;
+
+    for (uint bk = bk0; bk < bk1; ++bk) {
+        uint bpos = (use_sparse ? sb[bk] : bk) << 2;
+        ulong k0 = ulong(bpos + 0u) * kv_stride4 + k_base4;
+        ulong k1 = ulong(bpos + 1u) * kv_stride4 + k_base4;
+        ulong k2 = ulong(bpos + 2u) * kv_stride4 + k_base4;
+        ulong k3 = ulong(bpos + 3u) * kv_stride4 + k_base4;
+        float sc0 = simd_sum(dot(qa, float4(kvh4[k0 + lane])) + dot(qb, float4(kvh4[k0 + 32u + lane]))) * inv_sqrt_dk;
+        float sc1 = simd_sum(dot(qa, float4(kvh4[k1 + lane])) + dot(qb, float4(kvh4[k1 + 32u + lane]))) * inv_sqrt_dk;
+        float sc2 = simd_sum(dot(qa, float4(kvh4[k2 + lane])) + dot(qb, float4(kvh4[k2 + 32u + lane]))) * inv_sqrt_dk;
+        float sc3 = simd_sum(dot(qa, float4(kvh4[k3 + lane])) + dot(qb, float4(kvh4[k3 + 32u + lane]))) * inv_sqrt_dk;
+        float mt = max(max(sc0, sc1), max(sc2, sc3));
+        float mn = max(m, mt);
+        float alpha = (m == -INFINITY) ? 0.0f : exp(m - mn);
+        float p0 = isfinite(mn) ? exp(sc0 - mn) : 0.0f;
+        float p1 = isfinite(mn) ? exp(sc1 - mn) : 0.0f;
+        float p2 = isfinite(mn) ? exp(sc2 - mn) : 0.0f;
+        float p3 = isfinite(mn) ? exp(sc3 - mn) : 0.0f;
+        m = mn;
+        l = l * alpha + (p0 + p1 + p2 + p3);
+        ulong v0 = ulong(bpos + 0u) * kv_stride4 + v_base4;
+        ulong v1 = ulong(bpos + 1u) * kv_stride4 + v_base4;
+        ulong v2 = ulong(bpos + 2u) * kv_stride4 + v_base4;
+        ulong v3 = ulong(bpos + 3u) * kv_stride4 + v_base4;
+        acc_a = fma(p3, float4(kvh4[v3 + lane]),       fma(p2, float4(kvh4[v2 + lane]),       fma(p1, float4(kvh4[v1 + lane]),       fma(p0, float4(kvh4[v0 + lane]),       acc_a * alpha))));
+        acc_b = fma(p3, float4(kvh4[v3 + 32u + lane]), fma(p2, float4(kvh4[v2 + 32u + lane]), fma(p1, float4(kvh4[v1 + 32u + lane]), fma(p0, float4(kvh4[v0 + 32u + lane]), acc_b * alpha))));
+    }
+
+    if (do_tail) {
+        for (uint tpos = tail_start; tpos < length; ++tpos) {
+            ulong kb = ulong(tpos) * kv_stride4 + k_base4;
+            float sc = simd_sum(dot(qa, float4(kvh4[kb + lane])) + dot(qb, float4(kvh4[kb + 32u + lane]))) * inv_sqrt_dk;
+            float mn = max(m, sc);
+            float alpha = (m == -INFINITY) ? 0.0f : exp(m - mn);
+            float pv = isfinite(mn) ? exp(sc - mn) : 0.0f;
+            m = mn;
+            l = l * alpha + pv;
+            ulong vb = ulong(tpos) * kv_stride4 + v_base4;
+            acc_a = fma(pv, float4(kvh4[vb + lane]),       acc_a * alpha);
+            acc_b = fma(pv, float4(kvh4[vb + 32u + lane]), acc_b * alpha);
+        }
+    }
+
+    device float4 *dst4 = reinterpret_cast<device float4 *>(dst);
+    dst4[lane] = acc_a;
+    dst4[lane + 32u] = acc_b;
+    if (lane == 0) {
+        dst[256u] = m;
+        dst[257u] = l;
+    }
+}
