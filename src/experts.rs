@@ -273,53 +273,83 @@ impl ExpertCache {
     /// sizes (e.g. 3-bit/2-bit routed experts alongside MXFP4 MTP experts) can
     /// always carve slab slices under a full cache budget without unslabbed fallback.
     fn reclaim_slab_for(&mut self, avoid_key: &str, bytes: usize) -> Result<Option<ExpertBuffer>, String> {
+        let avoid_prefix = avoid_key.rsplit_once('.').map_or(avoid_key, |(p, _)| p);
+        let same_layer = |key: &str| {
+            key == avoid_key
+                || key.strip_prefix(avoid_prefix).is_some_and(|rest| rest.starts_with('.'))
+        };
         let mut tried = Vec::new();
-        for pass in 0..2 {
-            let mut candidate: Option<usize> = None;
-            'scan: for seg in 0..2 {
-                let mut cur = self.queues[seg].head;
-                while cur != LRU_NONE {
-                    let slot = cur as usize;
-                    cur = self.lru[slot].next;
-                    let Some(entry) = self.entries[slot].as_ref() else { continue };
-                    let Some(sid) = entry.slab_id else { continue };
-                    if bytes > self.slabs[sid].bytes || tried.contains(&sid) {
-                        continue;
-                    }
-                    if pass == 0 {
-                        let has_avoid = self.entries.iter().any(|e| {
-                            e.as_ref().is_some_and(|e| e.slab_id == Some(sid) && e.key == avoid_key)
-                        });
-                        if has_avoid {
+        for pass in 0..3 {
+            loop {
+                let mut candidate: Option<usize> = None;
+                'scan: for seg in 0..2 {
+                    let mut cur = self.queues[seg].head;
+                    while cur != LRU_NONE {
+                        let slot = cur as usize;
+                        cur = self.lru[slot].next;
+                        let Some(entry) = self.entries[slot].as_ref() else { continue };
+                        let Some(sid) = entry.slab_id else { continue };
+                        if bytes > self.slabs[sid].bytes || tried.contains(&sid) {
                             continue;
                         }
+                        if pass == 0 {
+                            let has_layer = self.entries.iter().any(|e| {
+                                e.as_ref().is_some_and(|e| e.slab_id == Some(sid) && same_layer(&e.key))
+                            });
+                            if has_layer {
+                                continue;
+                            }
+                        } else if pass == 1 {
+                            let has_avoid = self.entries.iter().any(|e| {
+                                e.as_ref().is_some_and(|e| e.slab_id == Some(sid) && e.key == avoid_key)
+                            });
+                            if has_avoid {
+                                continue;
+                            }
+                        }
+                        candidate = Some(sid);
+                        break 'scan;
                     }
-                    candidate = Some(sid);
-                    break 'scan;
                 }
-            }
-            let Some(victim_sid) = candidate else { continue };
-            tried.push(victim_sid);
-            let slots: Vec<usize> = self.entries.iter().enumerate()
-                .filter_map(|(s, e)| e.as_ref().is_some_and(|e| e.slab_id == Some(victim_sid)).then_some(s))
-                .collect();
-            for s in slots {
-                let res = self.resolve(s);
-                let _old = self.remove(s);
-                self.counters.evictions += 1;
-                res?;
-            }
-            self.drain_returned();
-            if self.slab_live[victim_sid] == 0 {
-                self.reset_empty_slab(victim_sid);
-                self.slab_cursors[victim_sid] = bytes;
-                self.slab_live[victim_sid] = 1;
-                return Ok(Some(ExpertBuffer::from_slab(
-                    self.slabs[victim_sid].clone(), victim_sid, 0, bytes, self.free_return.clone(),
-                )));
+                let Some(victim_sid) = candidate else { break };
+                tried.push(victim_sid);
+                let slots: Vec<usize> = self.entries.iter().enumerate()
+                    .filter_map(|(s, e)| e.as_ref().is_some_and(|e| e.slab_id == Some(victim_sid)).then_some(s))
+                    .collect();
+                for s in slots {
+                    let res = self.resolve(s);
+                    let _old = self.remove(s);
+                    self.counters.evictions += 1;
+                    res?;
+                }
+                self.drain_returned();
+                if self.slab_live[victim_sid] == 0 {
+                    self.reset_empty_slab(victim_sid);
+                    self.slab_cursors[victim_sid] = bytes;
+                    self.slab_live[victim_sid] = 1;
+                    return Ok(Some(ExpertBuffer::from_slab(
+                        self.slabs[victim_sid].clone(), victim_sid, 0, bytes, self.free_return.clone(),
+                    )));
+                }
             }
         }
         Ok(None)
+    }
+
+    fn clamp_budget(&mut self, cap: usize) {
+        if self.budget <= cap {
+            return;
+        }
+        self.budget = cap;
+        // Rebalance protected SLRU segment down to 3/4 of the clamped budget so
+        // probationary headroom stays proportional for scan-mode prefill groups.
+        let target = self.budget - self.budget / 4;
+        while self.queues[1].bytes > target && self.queues[1].head != self.queues[1].tail {
+            let demoted = self.queues[1].head as usize;
+            self.unlink(demoted);
+            self.lru[demoted].segment = 0;
+            self.append(demoted);
+        }
     }
 
     pub(crate) fn preflight_slab(&mut self, gpu: &Linear) -> Result<(), String> {
@@ -484,11 +514,17 @@ impl ExpertCache {
         {
             if os_alloc_failed {
                 let slab_cap = self.slabs.len().saturating_mul(self.slab_bytes);
-                if self.budget > slab_cap {
-                    self.budget = slab_cap;
-                }
+                self.clamp_budget(slab_cap);
             }
             storage = self.reclaim_slab_for(key, bytes)?;
+            while self.reserved > self.budget.saturating_sub(bytes) {
+                let victim = if self.queues[0].head != LRU_NONE { self.queues[0].head } else { self.queues[1].head };
+                if victim == LRU_NONE { break; }
+                let result = self.resolve(victim as usize);
+                let _old = self.remove(victim as usize);
+                self.counters.evictions += 1;
+                result?;
+            }
         }
         let storage = storage.or_else(|| direct.and_then(|(gpu, w, p, _, has_bias)| {
             if !has_bias { return None; }
@@ -1296,5 +1332,74 @@ mod tests {
             assert!(p.packed().is_some(), "MTP expert {e} fell back off Metal slab");
         }
         assert!(cache.slab_enabled(), "mixed plane sizes must never poison slab_enabled()");
+    }
+
+    #[test]
+    fn slab_reclamation_protects_same_layer_planes_and_rebalances_clamped_budget() {
+        let gpu = Linear::new().unwrap();
+        let file = input(&vec![5u8; 4 << 20]);
+        // 192 MiB budget => 64 MiB slabs; fill 3 slabs with layer 0 planes and promote to protected.
+        let mut cache = ExpertCache::new(vec![file], 192 << 20).unwrap();
+        cache.preflight_slab(&gpu).unwrap();
+        let w_a = 0..(2 << 20);
+        let s_a = (2 << 20)..((2 << 20) + (512 << 10));
+        let b_a = ((2 << 20) + (512 << 10))..(3 << 20);
+        for e in 0..60 {
+            cache
+                .schedule(
+                    "layers.0.switch_mlp.w1",
+                    e,
+                    vec![(0, w_a.clone()), (0, s_a.clone()), (0, b_a.clone())],
+                    Some((&gpu, false)),
+                )
+                .unwrap();
+            let _ = cache.get("layers.0.switch_mlp.w1", e).unwrap().unwrap();
+            let _ = cache.get("layers.0.switch_mlp.w1", e).unwrap().unwrap();
+        }
+        assert!(cache.queues[1].bytes > (96 << 20));
+        // Simulate OS wired-memory clamp down to 128 MiB: protected queue must rebalance <= 96 MiB
+        // so probationary retains 32 MiB (1/4 budget) headroom for a same-layer w1+w2 group.
+        cache.clamp_budget(128 << 20);
+        assert_eq!(cache.budget(), 128 << 20);
+        assert!(
+            cache.queues[1].bytes <= (96 << 20) + (3 << 20),
+            "protected segment must rebalance after budget clamp: got {}",
+            cache.queues[1].bytes
+        );
+        // Load layer 27 w1 (4 * 3 MiB = 12 MiB) then layer 27 w2 (4 * 1.75 MiB = 7 MiB):
+        // total 19 MiB <= 32 MiB probationary headroom, and slab reclamation for w2 must
+        // prefer evicting a layer-0-only slab over any slab holding layer 27 w1.
+        let w_b = 0..(1536 << 10);
+        let s_b = (1536 << 10)..(1792 << 10);
+        for e in 0..4 {
+            cache
+                .schedule(
+                    "layers.27.switch_mlp.w1",
+                    e,
+                    vec![(0, w_a.clone()), (0, s_a.clone()), (0, b_a.clone())],
+                    Some((&gpu, false)),
+                )
+                .unwrap();
+            let _ = cache.get("layers.27.switch_mlp.w1", e).unwrap().unwrap();
+        }
+        for e in 0..4 {
+            cache
+                .schedule(
+                    "layers.27.switch_mlp.w2",
+                    e,
+                    vec![(0, w_b.clone()), (0, s_b.clone())],
+                    Some((&gpu, false)),
+                )
+                .unwrap();
+            let p = cache.get("layers.27.switch_mlp.w2", e).unwrap().unwrap();
+            assert!(p.packed().is_some());
+        }
+        for e in 0..4 {
+            assert!(
+                cache.contains("layers.27.switch_mlp.w1", e),
+                "reclaiming slab for layer 27 w2 must not evict layer 27 w1[{e}]"
+            );
+        }
+        assert!(cache.slab_enabled());
     }
 }

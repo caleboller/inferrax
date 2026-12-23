@@ -1678,7 +1678,6 @@ impl GpuMistral5 {
                 // Keep each cache group within the 25% SLRU probationary segment so a group
                 // never self-evicts its earlier experts before the GPU wave executes!
                 let max_exp_per_group = ((cache_budget / 4) / bytes_per_expert).clamp(1, cfg.experts);
-                let num_groups = unique_experts.len().div_ceil(max_exp_per_group).max(1);
 
                 if overlap_io {
                     // Kick off ONLY the exact selected missing experts of group 0 on background
@@ -1711,20 +1710,35 @@ impl GpuMistral5 {
                 }
 
                 let layer_bytes = bytes_per_expert.saturating_mul(cfg.experts);
-                let use_scan = p >= 128 && cache_budget >= layer_bytes.saturating_mul(4);
-                for (g_idx, group_exps) in unique_experts.chunks(max_exp_per_group).enumerate() {
+                let mut group_start = 0usize;
+                let mut g_idx = 0usize;
+                while group_start < unique_experts.len() {
+                    let cur_budget = c.expert_cache().map_or(cache_budget, |ec| ec.budget());
+                    let use_scan = p >= 128 && cur_budget >= layer_bytes.saturating_mul(4);
+                    let cur_max = ((cur_budget / 4) / bytes_per_expert).clamp(1, cfg.experts);
+                    let mut group_len = (unique_experts.len() - group_start).min(cur_max);
                     let te0 = prof.then(std::time::Instant::now);
-                    let loaded = if use_scan {
-                        c.ensure_experts_resident_2_scan(&switch_names, group_exps, plane_bytes)?
-                    } else {
-                        c.ensure_experts_resident_2(&switch_names, group_exps, plane_bytes)?
+                    let group_exps = loop {
+                        let slice = &unique_experts[group_start..group_start + group_len];
+                        let loaded = if use_scan {
+                            c.ensure_experts_resident_2_scan(&switch_names, slice, plane_bytes)?
+                        } else {
+                            c.ensure_experts_resident_2(&switch_names, slice, plane_bytes)?
+                        };
+                        if loaded {
+                            break slice;
+                        }
+                        if group_len <= 1 {
+                            return Err(format!(
+                                "Mistral 5 expert cache too small for prefill group ({} experts) at layer {l}",
+                                slice.len()
+                            ));
+                        }
+                        // If OS wired memory clamped the slab pool mid-layer, split the
+                        // prefill group smoothly instead of aborting the engine.
+                        group_len = (group_len / 2).max(1);
                     };
-                    if !loaded {
-                        return Err(format!(
-                            "Mistral 5 expert cache too small for prefill group ({} experts) at layer {l}",
-                            group_exps.len()
-                        ));
-                    }
+                    let is_last_group = group_start + group_exps.len() >= unique_experts.len();
                     let (addrs, slabs) = {
                         let cache = c.expert_cache().ok_or("missing expert cache")?;
                         let slabs = cache.slab_handles().to_vec();
@@ -1822,7 +1836,7 @@ impl GpuMistral5 {
                         .collect();
 
                     let flags = (if g_idx == 0 { 1u32 } else { 0u32 })
-                        | (if g_idx + 1 == num_groups { 2u32 } else { 0u32 });
+                        | (if is_last_group { 2u32 } else { 0u32 });
                     let flat_addrs: &[u64] = unsafe {
                         std::slice::from_raw_parts(addrs.as_ptr().cast::<u64>(), MAX_RESIDENT_EXPERTS * 2)
                     };
@@ -1851,6 +1865,8 @@ impl GpuMistral5 {
                         return Err(metal_error(&error));
                     }
                     if let Some(t) = tm0 { t_moe += t.elapsed().as_secs_f64() * 1000.0; }
+                    group_start += group_exps.len();
+                    g_idx += 1;
                 }
             }
 

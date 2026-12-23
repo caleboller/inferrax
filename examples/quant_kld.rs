@@ -77,12 +77,15 @@ fn eval_format(
     tokens: &[u32],
     fmt_name: &str,
     expert_cache_mib: usize,
+    shared_cache_mib: usize,
     kv_fp16: bool,
-) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>, Vec<usize>, Vec<[usize; 5]>, f64, f64, f64), String> {
+    mut dump_logits: Option<&mut std::io::BufWriter<std::fs::File>>,
+) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>, Vec<usize>, Vec<[usize; 5]>, f64, f64, f64, f64), String> {
+    use std::io::Write;
     let t0 = Instant::now();
     // SAFETY: caller supplies a trusted immutable local checkpoint directory.
     let mut ckpt = unsafe { Checkpoint::open(dir) }?;
-    ckpt.set_shared_cache_bytes(16usize << 30);
+    ckpt.set_shared_cache_bytes(shared_cache_mib << 20);
     ckpt.set_kv_fp16(kv_fp16);
     ckpt.set_expert_cache_bytes(expert_cache_mib << 20)?;
     if fmt_name != "native" {
@@ -98,8 +101,14 @@ fn eval_format(
     let mut all_top5 = Vec::with_capacity(n);
     let mut nll_sum = 0.0f64;
 
+    let t_eval = Instant::now();
     for i in 0..n {
         let logits = dec.step(tokens[i])?;
+        if let Some(w) = dump_logits.as_mut() {
+            for &x in &logits {
+                w.write_all(&x.to_le_bytes()).map_err(|e| e.to_string())?;
+            }
+        }
         let (p, lp, t1, t5) = log_softmax_f64(&logits);
         let target = tokens[i + 1] as usize;
         nll_sum += -(lp[target] as f64);
@@ -108,10 +117,15 @@ fn eval_format(
         all_top1.push(t1);
         all_top5.push(t5);
     }
+    if let Some(w) = dump_logits.as_mut() {
+        w.flush().map_err(|e| e.to_string())?;
+    }
+    let eval_s = t_eval.elapsed().as_secs_f64();
+    let tok_s = (n as f64) / eval_s.max(1e-6);
     let ppl = (nll_sum / (n as f64)).exp();
     let shared_gib = ckpt.shared_cache_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
     let secs = t0.elapsed().as_secs_f64();
-    Ok((all_p, all_lp, all_top1, all_top5, ppl, shared_gib, secs))
+    Ok((all_p, all_lp, all_top1, all_top5, ppl, shared_gib, secs, tok_s))
 }
 
 fn load_ref_logits(
@@ -147,7 +161,9 @@ fn load_ref_logits(
 fn main() -> Result<(), String> {
     let raw: Vec<String> = env::args().skip(1).collect();
     let mut ref_logits_path: Option<String> = None;
+    let mut dump_logits_path: Option<String> = None;
     let mut dump_tokens_path: Option<String> = None;
+    let mut shared_mib: usize = 24576;
     let mut kv_fp16 = true;
     let mut max_steps: Option<usize> = None;
     let mut pos = Vec::new();
@@ -158,9 +174,21 @@ fn main() -> Result<(), String> {
                 i += 1;
                 ref_logits_path = Some(raw.get(i).ok_or("--ref-logits requires a path")?.clone());
             }
+            "--dump-logits" => {
+                i += 1;
+                dump_logits_path = Some(raw.get(i).ok_or("--dump-logits requires a path")?.clone());
+            }
             "--dump-tokens" => {
                 i += 1;
                 dump_tokens_path = Some(raw.get(i).ok_or("--dump-tokens requires a path")?.clone());
+            }
+            "--shared-cache-mib" => {
+                i += 1;
+                shared_mib = raw
+                    .get(i)
+                    .ok_or("--shared-cache-mib requires MiB")?
+                    .parse()
+                    .map_err(|_| "bad --shared-cache-mib")?;
             }
             "--kv-fp32" => kv_fp16 = false,
             "--max-steps" => {
@@ -228,18 +256,24 @@ fn main() -> Result<(), String> {
             if formats.first().copied() != Some("native") {
                 return Err("first format must be 'native' (reference distribution)".into());
             }
-            let (rp, rlp, rt1, _rt5, rppl, ref_shared, ref_s) =
-                eval_format(dir, &tokens, "native", expert_mib, kv_fp16)?;
+            let mut dump_w = match dump_logits_path.as_deref() {
+                Some(p) => Some(std::io::BufWriter::new(
+                    std::fs::File::create(p).map_err(|e| format!("{p}: {e}"))?,
+                )),
+                None => None,
+            };
+            let (rp, rlp, rt1, _rt5, rppl, ref_shared, ref_s, ref_tps) =
+                eval_format(dir, &tokens, "native", expert_mib, shared_mib, kv_fp16, dump_w.as_mut())?;
             println!(
-                "| {:<10} | {:>10.2} | {:>10.5} | {:>10.5} | {:>10.5} | {:>8.1}% | {:>7.1}% | {:>8.3} |  ({:.1}s)",
-                "native", ref_shared, 0.0, 0.0, 0.0, 100.0, 100.0, rppl, ref_s
+                "| {:<10} | {:>10.2} | {:>10.5} | {:>10.5} | {:>10.5} | {:>8.1}% | {:>7.1}% | {:>8.3} |  ({:.1}s, {:.1} tok/s)",
+                "native", ref_shared, 0.0, 0.0, 0.0, 100.0, 100.0, rppl, ref_s, ref_tps
             );
             (rp, rlp, rt1, &formats[1..])
         };
 
     for &fmt in eval_list {
-        let (_q_p, q_lp, q_top1, q_top5, q_ppl, q_shared, q_s) =
-            eval_format(dir, &tokens, fmt, expert_mib, kv_fp16)?;
+        let (_q_p, q_lp, q_top1, q_top5, q_ppl, q_shared, q_s, q_tps) =
+            eval_format(dir, &tokens, fmt, expert_mib, shared_mib, kv_fp16, None)?;
         let mut kls = Vec::with_capacity(n_eval);
         let mut top1_hits = 0usize;
         let mut top5_hits = 0usize;
@@ -273,7 +307,7 @@ fn main() -> Result<(), String> {
         let max_kl = *kls.last().unwrap_or(&0.0);
         eprintln!("  [{fmt}] worst step={} kl={:.6} ref_t1={} got_t1={}", worst.0, worst.1, ref_top1[worst.0], q_top1[worst.0]);
         println!(
-            "| {:<10} | {:>10.2} | {:>10.5} | {:>10.5} | {:>10.5} | {:>8.1}% | {:>7.1}% | {:>8.3} |  ({:.1}s)",
+            "| {:<10} | {:>10.2} | {:>10.5} | {:>10.5} | {:>10.5} | {:>8.1}% | {:>7.1}% | {:>8.3} |  ({:.1}s, {:.1} tok/s)",
             fmt,
             q_shared,
             mean_kl,
@@ -282,7 +316,8 @@ fn main() -> Result<(), String> {
             100.0 * (top1_hits as f64) / (n_eval as f64),
             100.0 * (top5_hits as f64) / (n_eval as f64),
             q_ppl,
-            q_s
+            q_s,
+            q_tps
         );
     }
     Ok(())

@@ -988,15 +988,20 @@ impl Checkpoint {
                 }
                 None => None,
             };
-            let is_tiny_router_or_gate = (matrix.affine.is_none()
-                && ((matrix.rows <= 512
-                    && (base.ends_with(".gate")
-                        || base.contains(".w_decay_beta")
-                        || base.ends_with(".wk")
-                        || base.ends_with(".weights_proj")
-                        || base.contains("mix_weight")))
-                    || base.ends_with(".eagle_linear")))
-                || base.contains(".mtp.");
+            let is_tiny_router_or_gate = base.contains(".mtp.")
+                || base.ends_with(".eagle_linear")
+                || base.ends_with(".gate")
+                || base.ends_with(".shared_expert_gate")
+                || base.contains(".w_decay_beta")
+                || base.ends_with(".in_proj_a")
+                || base.ends_with(".in_proj_b")
+                || base.contains(".indexer.")
+                || base.ends_with(".wk")
+                || base.ends_with(".weights_proj")
+                || base.contains(".ple.")
+                || base.contains("hyper_connection")
+                || base.contains("mix_weight")
+                || base.contains(".block_inject_weight");
             // Qwen4's singular `.shared_expert.` runs through resident_moe's affine indirect table.
             let is_qwen4_resident_shared = base.contains(".shared_expert.");
             let is_lm_head = base.ends_with(".lm_head") || base == "lm_head";
@@ -1038,7 +1043,32 @@ impl Checkpoint {
                 matrix.quant = entry.quant_meta.get().copied();
                 return Ok(matrix);
             }
-            // 3) Default native affine / dense packing.
+            // 3) Fast native dense FP16/BF16 path: upload raw 16-bit weights directly
+            //    as `QuantFormat::{Fp16,Bf16}` (zero repacking, zero extra bytes) so
+            //    dense BF16 checkpoints and native BF16 `lm_head` run on 4-row SIMD
+            //    `quant_simt_q512` and Metal 4.1 NAX kernels (and unlock single-CB GpuQwen35).
+            if matrix.affine.is_none()
+                && !is_tiny_router_or_gate
+                && !is_qwen4_resident_shared
+                && !base.contains(".switch_mlp.")
+                && matrix.rows >= 64
+                && matrix.width >= 256
+                && matrix.width.is_multiple_of(16)
+                && matches!(matrix.dtype, Dtype::F16 | Dtype::BF16)
+                && matrix.data.len() <= remaining
+            {
+                let fmt = if matrix.dtype == Dtype::F16 { QuantFormat::Fp16 } else { QuantFormat::Bf16 };
+                if let Some(buffer) = self.gpu()?.upload_quant_packed(matrix.data, fmt, 1.0) {
+                    let bytes = buffer.bytes;
+                    entry.packed.set(buffer).map_err(|_| "duplicate shared projection")?;
+                    let _ = entry.quant_meta.set((fmt, 1.0));
+                    self.shared_used.set(used + bytes);
+                    matrix.packed = entry.packed.get();
+                    matrix.quant = entry.quant_meta.get().copied();
+                    return Ok(matrix);
+                }
+            }
+            // 4) Default native affine / dense packing.
             if matrix.data.len() <= remaining {
                 if let Some(buffer) = self.gpu()?.pack(matrix.width, matrix.data, matrix.affine, remaining) {
                     let bytes = buffer.bytes;
