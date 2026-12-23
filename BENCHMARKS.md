@@ -83,11 +83,11 @@ Apple MLX is configured with its external PLE loader (`prepare_external_ple_mode
 
 | Prompt Tokens | Apple MLX `pp` (TTFT) | Apple MLX `tg` | Apple MLX `phys` (`mlx_peak`) | **inferrax** `pp` (TTFT) | **inferrax** `tg` | **inferrax** `peak` | **inferrax + DFlash2** `pp` / `tg` (`peak`) |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 3,714 | 1,364 tok/s (2.72 s) | 56.8 tok/s | 20.48 GiB (20.85) | **2,478 tok/s** (1.50 s) | **79.4 tok/s** | **17.97 GiB** | **2,538** / **96.0** tok/s (18.62 GiB) |
-| 15,168 | 1,935 tok/s (7.84 s) | 44.6 tok/s | 20.37 GiB (22.00) | **2,078 tok/s** (7.30 s) | **79.6 tok/s** | 20.45 GiB | 1,928 / **99.0** tok/s (21.25 GiB) |
-| 30,497 | **1,985 tok/s** (15.36 s) | 53.9 tok/s | 21.09 GiB (22.00) | 1,824 tok/s (16.72 s) | **81.1 tok/s** | 23.37 GiB | 1,864 / **119.5** tok/s (24.44 GiB) |
-| 61,347 | 1,550 tok/s (39.59 s) | 20.1 tok/s | 22.00 GiB (23.64) | **1,669 tok/s** (36.76 s) | **90.3 tok/s** *(4.5×)* | 25.26 GiB | **1,752** / **104.5** tok/s *(5.2×)* (25.99 GiB) |
-| 113,245 | *(not run)* | - | - | **1,315 tok/s** (86.13 s) | **61.5 tok/s** | 29.19 GiB *(0 B swap)* | - |
+| 3,714 | 1,364 tok/s (2.72 s) | 56.8 tok/s | 20.48 GiB (20.85) | **2,775 tok/s** (1.34 s) | **84.3 tok/s** | **18.14 GiB** | **3,428** / **112.8** tok/s (18.69 GiB) |
+| 15,168 | 1,935 tok/s (7.84 s) | 44.6 tok/s | 20.37 GiB (22.00) | **2,847 tok/s** (5.33 s) | **99.6 tok/s** | 20.67 GiB | **3,389** / **138.3** tok/s (21.20 GiB) |
+| 30,497 | 1,985 tok/s (15.36 s) | 53.9 tok/s | 21.09 GiB (22.00) | **3,075 tok/s** (9.92 s) | **97.5 tok/s** | 23.53 GiB | **3,275** / **110.3** tok/s (24.24 GiB) |
+| 61,347 | 1,550 tok/s (39.59 s) | 20.1 tok/s | 22.00 GiB (23.64) | **3,075 tok/s** (19.95 s) | **87.2 tok/s** *(4.3×)* | 25.39 GiB | **3,154** / **146.6** tok/s *(7.3×)* (25.89 GiB) |
+| 113,245 | *(not run)* | - | - | **2,766 tok/s** (40.95 s) | **97.9 tok/s** | 27.80 GiB *(0 B swap)* | - |
 
 ### Mistral 5 95B-A7B (`4K` to `120K`, DSA Sparse Attention + MTP, 19 GiB Cap)
 
@@ -95,11 +95,11 @@ Measured with `--quant mxfp4 --expert-cache-mib 19456 --max-model-len 131072 --l
 
 | Prompt Tokens | Prefill `pp` | TTFT | Decode `tg` | MTP Acc | Peak Phys Footprint | macOS Swap Delta |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 3,464 | 1,213.9 tok/s | 2.85 s | 38.3 tok/s | 52.8% | 23.66 GiB | 0.0 MiB |
-| 13,940 | 1,375.3 tok/s | 10.14 s | 66.8 tok/s | 50.5% | 24.30 GiB | 0.0 MiB |
-| 27,936 | 1,372.2 tok/s | 20.36 s | 65.0 tok/s | 51.2% | 24.86 GiB | 0.0 MiB |
-| 56,126 | 1,148.5 tok/s | 48.87 s | 25.2 tok/s | 51.2% | 25.98 GiB | 0.0 MiB |
-| 103,602 | 493.5 tok/s | 209.92 s | 46.0 tok/s | 52.0% | 28.09 GiB | 0.0 MiB |
+| 3,464 | **1,437.2 tok/s** | **2.41 s** | 40.8 tok/s | 52.8% | 23.74 GiB | 0.0 MiB |
+| 13,940 | **1,537.1 tok/s** | **9.07 s** | 66.6 tok/s | 52.8% | 24.38 GiB | 0.0 MiB |
+| 27,936 | **1,557.3 tok/s** | **17.94 s** | 58.2 tok/s | 52.8% | 24.94 GiB | 0.0 MiB |
+| 56,126 | **1,584.7 tok/s** | **35.42 s** | 52.4 tok/s | 52.5% | 26.06 GiB | 0.0 MiB |
+| 103,602 | **1,532.4 tok/s** | **67.61 s** | 59.4 tok/s | 53.5% | 28.14 GiB | 0.0 MiB |
 
 ---
 

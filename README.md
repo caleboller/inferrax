@@ -132,14 +132,14 @@ Measured on an **Apple M5 Max** (40-core GPU, 18-core CPU, 64 GiB unified memory
 
 | Prompt Tokens | Apple MLX `pp` / `tg` (`phys`) | **inferrax** `pp` / `tg` (`peak`) | **inferrax + DFlash2** `pp` / `tg` (`peak`) |
 | ---: | ---: | ---: | ---: |
-| 3,714 | 1,364 / 56.8 tok/s (20.48 GiB) | **2,478** / **79.4** tok/s (**17.97 GiB**) | **2,538** / **96.0** tok/s (18.62 GiB) |
-| 15,168 | 1,935 / 44.6 tok/s (20.37 GiB) | **2,078** / **79.6** tok/s (20.45 GiB) | 1,928 / **99.0** tok/s (21.25 GiB) |
-| 30,497 | **1,985** / 53.9 tok/s (21.09 GiB) | 1,824 / **81.1** tok/s (23.37 GiB) | 1,864 / **119.5** tok/s (24.44 GiB) |
-| 61,347 | 1,550 / 20.1 tok/s (22.00 GiB) | **1,669** / **90.3** tok/s (25.26 GiB) | **1,752** / **104.5** tok/s (25.99 GiB) |
-| 113,245 | *(not run)* | **1,315** / **61.5** tok/s (29.19 GiB, 0 B swap) | - |
+| 3,714 | 1,364 / 56.8 tok/s (20.48 GiB) | **2,775** / **84.3** tok/s (**18.14 GiB**) | **3,428** / **112.8** tok/s (18.69 GiB) |
+| 15,168 | 1,935 / 44.6 tok/s (20.37 GiB) | **2,847** / **99.6** tok/s (20.67 GiB) | **3,389** / **138.3** tok/s (21.20 GiB) |
+| 30,497 | 1,985 / 53.9 tok/s (21.09 GiB) | **3,075** / **97.5** tok/s (23.53 GiB) | **3,275** / **110.3** tok/s (24.24 GiB) |
+| 61,347 | 1,550 / 20.1 tok/s (22.00 GiB) | **3,075** / **87.2** tok/s (25.39 GiB) | **3,154** / **146.6** tok/s (25.89 GiB) |
+| 113,245 | *(not run)* | **2,766** / **97.9** tok/s (27.80 GiB, 0 B swap) | - |
 
 **Mistral 5 95B-A7B** (`--quant mxfp4 --expert-cache-mib 19456 --lookahead 4`, `0 B` swap across the full sweep):
-`3,464` tok (`pp 1,214 / tg 38.3`, `23.66 GiB`) · `13,940` tok (`pp 1,375 / tg 66.8`, `24.30 GiB`) · `27,936` tok (`pp 1,372 / tg 65.0`, `24.86 GiB`) · `56,126` tok (`pp 1,149 / tg 25.2`, `25.98 GiB`) · `103,602` tok (`pp 494 / tg 46.0`, `28.09 GiB`).
+`3,464` tok (`pp 1,437 / tg 40.8`, `23.74 GiB`) · `13,940` tok (`pp 1,537 / tg 66.6`, `24.38 GiB`) · `27,936` tok (`pp 1,557 / tg 58.2`, `24.94 GiB`) · `56,126` tok (`pp 1,585 / tg 52.4`, `26.06 GiB`) · `103,602` tok (`pp 1,532 / tg 59.4`, `28.14 GiB`).
 
 ### On-load quantization quality vs true BF16 (`mlx-community/Qwen3.5-9B-MLX-bf16`)
 
