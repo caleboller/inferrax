@@ -5,51 +5,65 @@
   </picture>
 </p>
 
-# Inferrax: Native Rust & Metal 4.1 LLM Engine for Apple Silicon
+# Inferrax
 
-**Inferrax is an inference-only LLM engine and OpenAI/Anthropic server built from scratch in Rust and Metal 4.1. It reads MLX SafeTensors checkpoints directly via read-only mmap — without Python, the MLX runtime, or `llama.cpp` — and hosts 95B-A7B MoE models in ~23 GiB of unified memory.**
+Native Rust and Metal inference engine and OpenAI/Anthropic server for Apple Silicon. Reads MLX SafeTensors checkpoints directly via read-only `mmap` with no Python, MLX runtime, or `llama.cpp` dependency, and runs 95B-A7B MoE checkpoints in ~23 GiB of unified memory with zero macOS swap.
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/speedup-dark.gif">
-    <img src="docs/speedup-light.gif" alt="Animated benchmark comparison on Apple M5 Max comparing Inferrax against Apple MLX across Qwen4-35B-A3B, Mistral 5 95B-A7B throughput, peak memory footprint, and on-load quantization." width="740">
+    <img src="docs/speedup-light.gif" alt="Benchmark comparison on Apple M5 Max comparing Inferrax against Apple MLX across Qwen4-35B-A3B, Mistral 5 95B-A7B throughput, peak memory footprint, and on-load quantization." width="740">
   </picture>
-  <br><sub>Apple M5 Max (40-core GPU, 64 GiB, macOS 27.3, Metal 4.1). Greedy decoding, 128 output tokens, Mach <code>phys_footprint</code> peak memory. Full methodology and reproduction script in <a href="BENCHMARKS.md">BENCHMARKS.md</a>.</sub>
+  <br><sub>Apple M5 Max (40-core GPU, 64 GiB, macOS 27.3, Metal 4.1). Short-prompt greedy decoding (128 output tokens), Mach <code>phys_footprint</code> peak memory. Full methodology, long-context sweeps (4K to 120K), and reproduction scripts are in <a href="BENCHMARKS.md">BENCHMARKS.md</a>.</sub>
 </p>
 
 > [!NOTE]
-> Apple Silicon macOS only. Metal 4.1 NAX `tensor_ops::matmul2d` kernels activate automatically on M5 and fall back cleanly on Metal 3+. Inference-only; text-only runtime (multimodal attachments are normalized to deterministic placeholders so prefix caching stays intact).
+> Apple Silicon macOS only, inference-only. Developed and benchmarked on Apple M5 Max/Pro (Metal 4.1 NAX `tensor_ops::matmul2d`). Metal 4.0 and Metal 3.2 fallback paths (`simdgroup_matrix` batched prefill and resident GPU MoE) are tested locally via `EMLX_METAL_VERSION` and community M2 Pro reports (Issue #5); M1-M4 hardware coverage is still being hardened.
+
+## Quick start
 
 ```bash
 cargo build --release --locked
 
-# Host a 95B-A7B MoE (46.55 GiB on disk) in ~23 GiB RAM on a 32–36 GiB M5 Pro:
+# Download any supported MLX checkpoint (Hugging Face cache snapshot symlinks work directly)
+hf download mlx-community/Qwen3.5-9B-MLX-bf16
+
+# Run a 95B-A7B MoE (46.55 GiB on disk) in ~23 GiB RAM on a 32-36 GiB Mac
 ./target/release/inferrax serve /path/to/Mistral-Large-5-95B-A7B \
   --quant mxfp4 --expert-cache-mib 19456 --max-model-len 131072 --cc 4 --port 8085
 
-# Serve Qwen4-35B-A3B with MXFP4 DFlash2 speculative decoding (275 tok/s, exact greedy parity):
+# Serve Qwen4-35B-A3B with MXFP4 DFlash2 speculative decoding (exact greedy parity)
 ./target/release/inferrax serve /path/to/Qwen4-35B-A3B-MLX-4bit \
   --draft /path/to/Qwen4-35B-A3B-Dflash2 --draft-format mxfp4 --cc 4 --port 8080
+
+# Serve a dense BF16 checkpoint quantized on load to int8-row or nvfp4
+./target/release/inferrax serve /path/to/Qwen3.5-9B-MLX-bf16 --quant nvfp4 --port 8080
 ```
 
-Point any OpenAI SDK or **Claude Code** straight at it:
+Point any OpenAI client or Claude Code at the server:
 
 ```bash
 ANTHROPIC_BASE_URL=http://127.0.0.1:8085 ANTHROPIC_API_KEY=local claude
 ```
 
+### Vision input (Qwen4 and Qwen3.5 VLMs)
+
+Checkpoints that include a float vision tower (such as `Qwen4-35B-A3B-MLX-4bit` and `Qwen3.5-9B-MLX-bf16`) automatically enable native image encoding via Apple `ImageIO`/`CoreGraphics` (PNG, JPEG, WebP, HEIC, GIF, BMP, TIFF), a single-command-buffer Metal ViT encoder, and 3D interleaved MRoPE:
+
+- **OpenAI** (`/v1/chat/completions`): `image_url` blocks with base64 `data:` URLs or local `file://` paths (remote HTTP URLs are not fetched).
+- **Anthropic** (`/v1/messages`, `/v1/messages/count_tokens`): base64 `image` content blocks.
+- Multi-turn image chats stay prefix-cached using hash-keyed multimodal prefix matching and a bounded LRU vision feature cache. Text-only checkpoints keep deterministic placeholders for image blocks.
+
 ---
 
-## The idea: bounded selective MoE residency + Metal 4.1
+## How bounded selective MoE residency works
 
-Conventional local runtimes load or `mmap`-fault the entire model into unified memory. On a 95B-A7B MoE checkpoint (`46.55 GiB` on disk, 512 routed experts per layer), full-model loading takes **42.6 GiB** in Apple MLX — overflowing 32–36 GiB Pro Macs and adding **+5.2 GiB** of macOS swap even on a 64 GiB M5 Max.
+Full-model loading on a 95B-A7B MoE checkpoint (`46.55 GiB` on disk, 512 routed experts per layer) takes **42.6 GiB** in Apple MLX, overflowing 32-36 GiB Macs and adding **+5.2 GiB** of swap even on a 64 GiB M5 Max. Each token only activates 10 of 512 experts (`1.95%`), and interactive sessions reuse a skewed working set.
 
-Yet each token only activates **10 / 512 experts (`1.95%`)**, and real sessions follow a heavily skewed working set where >50% of the checkpoint never needs to leave SSD.
-
-1. **Zero eager expert loads**: SafeTensors shards are memory-mapped read-only; non-routed shared weights are requantized on load to `MXFP4` / `NVFP4` (`4.31 GiB → 2.27 GiB`).
-2. **Route-only prefill + overlapped I/O**: a ~0.8 ms Metal router dispatch selects the exact `top_k` expert IDs, launching multi-threaded storage reads for only missing experts while GPU attention and shared FFNs run in parallel.
-3. **Hard-bounded SLRU GPU slab pool**: hot routed experts stay pinned in fixed-size Metal slabs; one-off prefill scans evict cleanly without touching macOS swap (`0 B` swap across all runs).
-4. **Fused Metal 4.1 NAX + verified speculation**: `quant_nax_hyb_128x64` prefill, 4-row SIMD `quant_simt_q512` decode, and target-verified **DFlash2** or native **MTP** speculation with zero-wait deferred state rollback.
+1. **Zero eager expert loads**: SafeTensors shards are memory-mapped read-only. Shared weights default to `--quant native` (unmodified checkpoint weights) and can optionally be requantized on load (`--quant int8-row`, `mxfp8`, `nvfp4`, `mxfp4`, `int4-row`).
+2. **Route-only prefill with overlapped I/O**: a ~0.8 ms Metal router dispatch selects the exact `top_k` expert IDs, launching multi-threaded storage reads for missing experts while GPU attention and shared FFNs execute in parallel.
+3. **Hard-bounded SLRU GPU slab pool**: hot routed experts stay pinned in fixed-size Metal slabs; one-off prefill scans evict cleanly without touching macOS swap (`0 B` swap across all tested budgets and context lengths up to 120K).
+4. **Fused Metal 4.1 NAX + verified speculation**: `quant_nax_hyb_128x64` prefill, 4-row SIMD `quant_simt_q512` decode, and target-verified DFlash2 or native MTP speculation with deferred state rollback.
 
 <p align="center">
   <picture>
@@ -58,11 +72,9 @@ Yet each token only activates **10 / 512 experts (`1.95%`)**, and real sessions 
   </picture>
 </p>
 
----
+### 95B-A7B MoE memory profile (~23 GiB on 32-36 GiB Macs)
 
-## Hosting a 95B-A7B MoE in ~23 GiB on an M5 Pro
-
-With `--quant mxfp4 --expert-cache-mib 19456`, total Mach peak physical footprint stays at **23.19 GiB** (`2.27 GiB` shared + `19.00 GiB` SLRU slab pool + `1.92 GiB` FP16 KV/GDP/arenas) — comfortably below the ~27 GiB default GPU wired ceiling of a 36 GiB M5 Pro while still running **1.55× faster than full-RAM Apple MLX**.
+With `--quant mxfp4 --expert-cache-mib 19456`, total peak `phys_footprint` stays at **23.19 GiB** (`2.27 GiB` shared + `19.00 GiB` SLRU slabs + `1.92 GiB` FP16 KV/GDP/arenas). Tighter caps trade throughput smoothly instead of OOMing or swapping (`16 GiB` cap: `20.3 GiB` peak @ `52.8 tok/s`; `12 GiB` cap: `16.1 GiB` peak @ `25.5 tok/s`).
 
 <p align="center">
   <picture>
@@ -71,24 +83,20 @@ With `--quant mxfp4 --expert-cache-mib 19456`, total Mach peak physical footprin
   </picture>
 </p>
 
-Tighter caps degrade smoothly instead of OOMing or thrashing system swap (`--expert-cache-mib 16384` → **20.3 GiB** @ `52.8 tok/s`; `--expert-cache-mib 12288` → **16.1 GiB** @ `25.5 tok/s`).
-
 ---
 
-## Live terminal telemetry deck
+## CLI and telemetry HUD
 
-`inferrax serve` ships with a zero-dependency OpenAI + Anthropic HTTP/SSE server (`/v1/chat/completions`, `/v1/completions`, `/v1/messages`, `/v1/messages/count_tokens`, `/v1/models`, `/health`), streaming reasoning & tool-call parsers, **multi-checkpoint rolling prefix caching** (survives edited messages, reformatted tool JSON, and stop-sequence aborts), and a live 24-bit TrueColor Braille telemetry HUD (`--plain` for scrolling logs):
+`inferrax serve` includes an OpenAI + Anthropic HTTP/SSE server (`/v1/chat/completions`, `/v1/completions`, `/v1/messages`, `/v1/messages/count_tokens`, `/v1/models`, `/health`), streaming thinking and tool-call parsers, rolling multi-checkpoint prefix caching, and a live Braille telemetry HUD (`--plain` for scrolling logs):
 
 <p align="center">
-  <img src="docs/hud-dark.gif" alt="Animated preview of inferrax serve live Cyberpunk Neural Telemetry Deck showing throughput waveform, unified memory chart, subsystem gauges, and live streaming requests." width="820">
+  <img src="docs/hud-dark.gif" alt="Animated preview of inferrax serve live terminal telemetry deck showing throughput waveform, unified memory chart, subsystem gauges, and live streaming requests." width="820">
 </p>
 
-Other CLI commands:
-
 ```bash
-./target/release/inferrax chat /path/to/model --thinking high       # Interactive chat + /stats Braille HUD
-./target/release/inferrax inspect /path/to/model                    # Checkpoint scanner + dtype footprint chart
-./target/release/inferrax generate /path/to/model "Hello" 32        # Direct greedy text generation
+./target/release/inferrax chat /path/to/model --thinking high       # Interactive chat + /stats HUD
+./target/release/inferrax inspect /path/to/model                    # Checkpoint scanner + dtype footprint
+./target/release/inferrax generate /path/to/model "Hello" 32        # Direct greedy generation
 ./target/release/inferrax bench                                     # Verified resident Metal MoE microbenchmark
 ```
 
@@ -96,73 +104,90 @@ Other CLI commands:
 
 ## Benchmarks
 
-All timings measured on an **Apple M5 Max** (40-core GPU, 18-core CPU, 64 GiB unified memory, macOS 27.3, Metal 4.1), release builds, greedy decoding, 128 generated tokens, warm weights with fresh KV/recurrent state. See **[BENCHMARKS.md](BENCHMARKS.md)** and [`benchmarks/compare.py`](benchmarks/compare.py) to reproduce.
+Measured on an **Apple M5 Max** (40-core GPU, 18-core CPU, 64 GiB unified memory, macOS 27.3, Metal 4.1), release builds, greedy decoding, Mach `phys_footprint` peak memory. Full details, 8-bit reference KLD, and reproduction commands are in **[BENCHMARKS.md](BENCHMARKS.md)** and [`benchmarks/compare.py`](benchmarks/compare.py).
 
-### Model 1 — Qwen4-35B-A3B (4-bit MoE, 35B total / 3B active)
+### Short-prompt decode (41-token coding / 54-token chat, 128 output tokens)
+
+**Qwen4-35B-A3B** (4-bit MoE, 35B total / 3B active):
 
 | Engine & Mode | Coding Decode | Coding TTFT | Chat Decode | Chat TTFT | Peak Phys Footprint |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Apple MLX (`mlx 0.32.5`, full load) | 81.5 tok/s | 55.4 ms | 84.9 tok/s | 65.4 ms | 19.72 GiB |
-| **inferrax** (ordinary greedy) | **182.8 tok/s** *(2.2×)* | 71.0 ms | **181.1 tok/s** *(2.1×)* | 88.2 ms | **11.0–12.5 GiB** |
+| **inferrax** (ordinary greedy) | **182.8 tok/s** *(2.2×)* | 71.0 ms | **181.1 tok/s** *(2.1×)* | 88.2 ms | **11.0-12.5 GiB** |
 | **inferrax + DFlash2** (`mxfp4`, exact parity) | **274.9 tok/s** *(3.37×)* | 74.3 ms | **227.5 tok/s** *(2.68×)* | 92.7 ms | **12.51 GiB** |
 
-### Model 2 — Mistral 5 95B-A7B (MoE + MTP, 46.55 GiB on disk)
+**Mistral 5 95B-A7B** (MoE + MTP, 46.55 GiB on disk):
 
 | Engine & Memory Profile | Warm Decode | Warm TTFT | MTP Acc | Peak Phys Footprint | Swap Added |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Apple MLX (`mlx 0.32.5` + `omlx 0.8.8`, full load) | 58.8 tok/s | 72–82 ms | — | 42.62 GiB | +5.20 GiB |
+| Apple MLX (`mlx 0.32.5` + `omlx 0.8.8`, full load) | 58.8 tok/s | 72-82 ms | - | 42.62 GiB | +5.20 GiB |
 | **inferrax** `mxfp4` + MTP (`12 GiB` cap) | 25.5 tok/s | 572 ms | 61.4% | **16.08 GiB** | **0.00 GiB** |
 | **inferrax** `mxfp4` + MTP (`16 GiB` cap) | 52.8 tok/s | 253 ms | 61.2% | **20.32 GiB** | **0.00 GiB** |
-| **inferrax** `mxfp4` + MTP (`19 GiB` cap — *M5 Pro*) | **91.1 tok/s** *(1.55×)* | 166 ms | 66.4% | **23.19 GiB** | **0.00 GiB** |
-| **inferrax** `mxfp4` + MTP (`28 GiB` cap — *full warm*) | **160.1 tok/s** *(2.72×)* | 105 ms | 61.3% | **24.95 GiB** | **0.00 GiB** |
+| **inferrax** `mxfp4` + MTP (`19 GiB` cap, 32-36 GiB Macs) | **91.1 tok/s** *(1.55×)* | 166 ms | 66.4% | **23.19 GiB** | **0.00 GiB** |
+| **inferrax** `mxfp4` + MTP (`28 GiB` cap, warm working set) | **160.1 tok/s** *(2.72×)* | 105 ms | 61.3% | **24.95 GiB** | **0.00 GiB** |
 
-### On-load shared weight quantization (`--quant`, Mistral 5 95B-A7B)
+### Long-context prefill and decode (4K to 120K tokens, prefix cache disabled)
+
+**Qwen4-35B-A3B** (Sparse QSA) vs Apple MLX (`mlx-vlm` with external PLE, 256 MiB cache limit, 2048-token prefill chunks):
+
+| Prompt Tokens | Apple MLX `pp` / `tg` (`phys`) | **inferrax** `pp` / `tg` (`peak`) | **inferrax + DFlash2** `pp` / `tg` (`peak`) |
+| ---: | ---: | ---: | ---: |
+| 3,714 | 1,364 / 56.8 tok/s (20.48 GiB) | **2,478** / **79.4** tok/s (**17.97 GiB**) | **2,538** / **96.0** tok/s (18.62 GiB) |
+| 15,168 | 1,935 / 44.6 tok/s (20.37 GiB) | **2,078** / **79.6** tok/s (20.45 GiB) | 1,928 / **99.0** tok/s (21.25 GiB) |
+| 30,497 | **1,985** / 53.9 tok/s (21.09 GiB) | 1,824 / **81.1** tok/s (23.37 GiB) | 1,864 / **119.5** tok/s (24.44 GiB) |
+| 61,347 | 1,550 / 20.1 tok/s (22.00 GiB) | **1,669** / **90.3** tok/s (25.26 GiB) | **1,752** / **104.5** tok/s (25.99 GiB) |
+| 113,245 | *(not run)* | **1,315** / **61.5** tok/s (29.19 GiB, 0 B swap) | - |
+
+**Mistral 5 95B-A7B** (`--quant mxfp4 --expert-cache-mib 19456 --lookahead 4`, `0 B` swap across the full sweep):
+`3,464` tok (`pp 1,214 / tg 38.3`, `23.66 GiB`) · `13,940` tok (`pp 1,375 / tg 66.8`, `24.30 GiB`) · `27,936` tok (`pp 1,372 / tg 65.0`, `24.86 GiB`) · `56,126` tok (`pp 1,149 / tg 25.2`, `25.98 GiB`) · `103,602` tok (`pp 494 / tg 46.0`, `28.09 GiB`).
+
+### On-load quantization quality vs true BF16 (`mlx-community/Qwen3.5-9B-MLX-bf16`)
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/kld-dark.gif">
-    <img src="docs/kld-light.gif" alt="Animated full-vocabulary KL divergence, top-5/top-1 token agreement, and shared weight footprint across --quant formats on Mistral 5 95B-A7B." width="780">
+    <img src="docs/kld-light.gif" alt="Full-vocabulary KL divergence, top-5/top-1 token agreement, and warm decode throughput across --quant formats against Apple MLX BF16 on Qwen3.5-9B-MLX-bf16." width="780">
   </picture>
 </p>
 
-By default, tiny routers/gates, wide-residual `mix_weight`, `.mtp.` layers, routed experts, and `lm_head` (under 4-bit formats) remain at native precision. Full-vocabulary KLD measured with [`examples/quant_kld.rs`](examples/quant_kld.rs) over 245 steps against unmodified `native`:
+Measured with [`examples/quant_kld.rs`](examples/quant_kld.rs) over 261 full-vocabulary steps on the unquantized BF16 checkpoint **`mlx-community/Qwen3.5-9B-MLX-bf16`**, using **Apple MLX (`mlx 0.32.5`) BF16 logits** (`PPL 8.943`, `26.2 tok/s`) as the reference distribution. Tiny routers/gates, hyperconnection mixers, PLE, `.mtp.` layers, routed experts, and `lm_head` (under 4-bit formats) stay at native precision by default. See [BENCHMARKS.md](BENCHMARKS.md) for the additional 8-bit reference table on `Qwen4-35B-A3B-MLX-8bit`.
 
-| Format | Shared RAM | Mean KLD | Top-1 / Top-5 | Ordinary (`lookahead=0`) | Built-in MTP (`lookahead=3`) |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `native` *(default)* | 4.31 GiB | `0.00000` | 100.0% / 100.0% | 72.6 tok/s | 140.8 tok/s |
-| `bf16` | 7.92 GiB | `0.00170` | 98.4% / 100.0% | 42.7 tok/s | 103.7 tok/s |
-| `int8-row` | 4.08 GiB | `0.00259` | 98.0% / 100.0% | — | — |
-| `mxfp8` | 4.19 GiB | `0.00718` | 95.5% / 100.0% | — | — |
-| `nvfp4` | 2.76 GiB | `0.07640` | 83.3% / 99.2% | 106.4 tok/s | 171.1 tok/s |
-| `mxfp4` | 2.67 GiB | `0.07791` | 86.5% / 100.0% | 111.3 tok/s | 160.1 tok/s |
-| `int4-row` | 2.57 GiB | `0.21265` | 76.7% / 97.1% | **117.5 tok/s** | **175.0 tok/s** |
+| Format (`--quant`) | Weight RAM | Peak Phys | Warm Decode | Mean KLD vs MLX BF16 | Top-1 / Top-5 | PPL |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `native` *(BF16, default)* | 14.79 GiB | 15.20 GiB | 27.1 tok/s | `0.00043` | 98.5% / 100.0% | 8.958 |
+| `int8-row` | 7.41 GiB | 8.79 GiB | 54.3 tok/s | `0.00138` | 98.5% / 100.0% | 8.996 |
+| `mxfp8` | 7.64 GiB | 9.04 GiB | 56.1 tok/s | `0.00415` | 98.1% / 100.0% | 9.009 |
+| `nvfp4` *(native `lm_head`)* | 5.54 GiB | 5.92 GiB | **71.1 tok/s** | `0.04895` | 90.8% / 99.6% | 9.195 |
+| `mxfp4` *(native `lm_head`)* | 5.33 GiB | 5.71 GiB | 65.8 tok/s | `0.07928` | 88.9% / 100.0% | 10.060 |
+| `int4-row` *(native `lm_head`)* | 5.14 GiB | 5.52 GiB | 65.6 tok/s | `0.24249` | 79.7% / 96.9% | 11.890 |
 
-*(About `llama.cpp`: `llama.cpp 2.89.0` requires GGUF rather than MLX SafeTensors and does not yet include `mistral_large5`; `benchmarks/compare.py llama` includes a drop-in OpenAI SSE runner for GGUF users — see [BENCHMARKS.md](BENCHMARKS.md#llamacpp-comparison).)*
+*(Note on `llama.cpp`: `llama.cpp 2.89.0` requires GGUF rather than MLX SafeTensors and does not yet implement `mistral_large5`. `benchmarks/compare.py llama` includes an OpenAI SSE runner for GGUF checkpoints; see [BENCHMARKS.md](BENCHMARKS.md#llamacpp-comparison).)*
 
 ---
 
 ## Supported architectures
 
-| Architecture | Execution path | Context & speculation |
+| Architecture | Execution path | Context, vision & speculation |
 | --- | --- | --- |
-| **Mistral Large 5** (`mistral_large5`) | Metal 4.1 NAX prefill & decode: 3-stream wide residual, multi-step GDP, sparse-indexer MQA, clamped squared-ReLU shortcut MoE | Up to **131,072** tokens (DSA sparse indexer); native **MTP** |
-| **Qwen4 MoE** (`qwen4_moe_text`) | 4-stream hyperconnections, sharded n-gram PLE, hybrid GatedDeltaNet + GQA, routed/shared MoE | Up to **65,536+** tokens; **DFlash2** (`mxfp4`/`int4`/`int8`/`bf16`) |
-| **Qwen3.5 / Qwen3-Next** (`qwen3_5*`, `qwen3_next`) | Metal 4.1 single-CB execution + Walsh-Hadamard 2-bit NAX prefill (Prism Bonsai 27B) | 64-layer dense 2-bit & hybrid MoE fixtures |
+| **Mistral Large 5** (`mistral_large5`) | Metal 4.1 NAX & Metal 3 prefill/decode: 3-stream wide residual, multi-step GDP, sparse-indexer MQA, clamped squared-ReLU MoE (including 2-bit routed experts) | Up to **131,072** tokens (DSA sparse indexer); native **MTP** |
+| **Qwen4 MoE** (`qwen4_moe_text`) | 4-stream hyperconnections, sharded n-gram PLE, hybrid GatedDeltaNet + GQA, routed/shared MoE | Up to **1M** config limit via **Sparse QSA** (tested to 120K); **native ViT + 3D MRoPE**; **DFlash2** |
+| **Qwen3.5 / Qwen3-Next** (`qwen3_5*`, `qwen3_next`) | Metal 4.1 single-CB execution (BF16, 8-bit, 4-bit, and Walsh-Hadamard 2-bit NAX prefill) | Dense BF16/quantized and hybrid MoE; **native ViT + 3D MRoPE** |
 
 ## Repository layout
 
-- `src/quant.rs`, `native/quant.{metal,inc}` — 12-format weight quantization + dynamic activation quant + Metal 4.1 NAX & 4-row SIMD kernels (shared across all models).
-- `src/experts.rs`, `src/checkpoint.rs` — zero-copy mmap SafeTensors loader, on-load requantization, and bounded SLRU GPU expert slab pool.
-- `src/scheduler.rs`, `vendor/surgecore/` — eSurge continuous batching, multi-checkpoint rolling prefix cache with rollback, and speculative verification.
-- `src/dflash2.rs`, `native/dflash2.{metal,inc}` — independent Rust/Metal DFlash2 draft model runtime with adaptive Dinkelbach depth sizing.
-- `src/server.rs`, `src/ui.rs` — zero-dependency OpenAI/Anthropic HTTP/SSE server, tool/thinking parsers, and live terminal telemetry deck.
-- `src/mistral5.rs`, `src/qwen4.rs`, `src/qwen35.rs`, `src/decoder.rs` — per-model execution graphs.
+- `src/quant.rs`, `native/quant.{metal,inc}` - 12-format weight quantization, dynamic activation quant, Metal 4.1 NAX and 4-row SIMD kernels.
+- `src/vision.rs`, `native/vision.{metal,m}` - Apple `ImageIO`/`CoreGraphics` image decode, single-CB Metal ViT encoder, and 3D interleaved MRoPE.
+- `src/experts.rs`, `src/checkpoint.rs` - read-only mmap SafeTensors loader (following HF cache symlinks), on-load requantization, and bounded SLRU GPU slab pool.
+- `src/scheduler.rs`, `vendor/surgecore/` - eSurge continuous batching, rolling multi-checkpoint prefix cache with multimodal hashing, and speculative verification.
+- `src/dflash2.rs`, `native/dflash2.{metal,inc}` - Rust/Metal DFlash2 draft model runtime with adaptive Dinkelbach depth sizing.
+- `src/server.rs`, `src/ui.rs` - OpenAI/Anthropic HTTP/SSE server, tool/thinking parsers, and live terminal telemetry deck.
+- `src/mistral5.rs`, `src/qwen4.rs`, `src/qwen35.rs`, `src/decoder.rs` - model execution graphs.
 
 ## Build & test
 
 ```bash
-cargo test --release --locked -p surgecore        # 52 scheduler core tests
-cargo test --release --locked --lib --tests       # 213 Rust + Metal GPU tests
+cargo test --release --locked -p surgecore        # Scheduler core tests
+cargo test --release --locked                     # Full Rust + Metal GPU test suite (280 tests)
 ```
 
 ## License

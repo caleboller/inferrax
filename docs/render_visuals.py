@@ -804,42 +804,42 @@ def build_hud_gif() -> None:
 # =============================================================================
 KLD_SLIDES = [
     (
-        "Mistral 5 95B-A7B · Full-Vocab KL Divergence vs Native (lower is better)",
+        "Qwen3.5-9B (True BF16) · Full-Vocab KL Divergence vs Apple MLX BF16 (lower is better)",
         "KLD",
-        0.22,
+        0.25,
         [
-            ("bf16",     0.00170, "0.00170", "secondary", "98.4% top-1 · PPL 8.05"),
-            ("int8-row", 0.00259, "0.00259", "secondary", "98.0% top-1 · PPL 8.03"),
-            ("mxfp8",    0.00718, "0.00718", "secondary", "95.5% top-1 · PPL 7.95"),
-            ("nvfp4",    0.07640, "0.07640", "primary",   "83.3% top-1 · native lm_head"),
-            ("mxfp4",    0.07791, "0.07791", "primary",   "86.5% top-1 · native lm_head"),
-            ("int4-row", 0.21265, "0.21265", "warn",      "76.7% top-1 · fastest 175 t/s"),
+            ("native bf16", 0.00043, "0.00043", "secondary", "98.5% top-1 · PPL 8.96 (ref 8.94)"),
+            ("int8-row",    0.00138, "0.00138", "secondary", "98.5% top-1 · PPL 9.00 · 54.3 t/s"),
+            ("mxfp8",       0.00415, "0.00415", "secondary", "98.1% top-1 · PPL 9.01 · 56.1 t/s"),
+            ("nvfp4",       0.04895, "0.04895", "primary",   "90.8% top-1 · PPL 9.20 · 71.1 t/s"),
+            ("mxfp4",       0.07928, "0.07928", "primary",   "88.9% top-1 · PPL 10.06 · 65.8 t/s"),
+            ("int4-row",    0.24249, "0.24249", "warn",      "79.7% top-1 · PPL 11.89 · 65.6 t/s"),
         ],
     ),
     (
-        "Mistral 5 95B-A7B · Top-5 & Top-1 Token Agreement vs Native (245 steps)",
+        "Qwen3.5-9B (True BF16) · Top-5 & Top-1 Agreement vs Apple MLX BF16 (261 steps)",
         "%",
         100.0,
         [
-            ("bf16",     100.0, "100.0%", "secondary", "98.4% top-1 · 7.92 GiB shr"),
-            ("int8-row", 100.0, "100.0%", "secondary", "98.0% top-1 · 4.08 GiB shr"),
-            ("mxfp8",    100.0, "100.0%", "secondary", "95.5% top-1 · 4.19 GiB shr"),
-            ("mxfp4",    100.0, "100.0%", "primary",   "86.5% top-1 · 2.67 GiB shr"),
-            ("nvfp4",     99.2, " 99.2%", "primary",   "83.3% top-1 · 2.76 GiB shr"),
-            ("int4-row",  97.1, " 97.1%", "warn",      "76.7% top-1 · 2.57 GiB shr"),
+            ("native bf16", 100.0, "100.0%", "secondary", "98.5% top-1 · 15.20 GiB peak"),
+            ("int8-row",    100.0, "100.0%", "secondary", "98.5% top-1 ·  8.79 GiB peak"),
+            ("mxfp8",       100.0, "100.0%", "secondary", "98.1% top-1 ·  9.04 GiB peak"),
+            ("mxfp4",       100.0, "100.0%", "primary",   "88.9% top-1 ·  5.71 GiB peak"),
+            ("nvfp4",        99.6, " 99.6%", "primary",   "90.8% top-1 ·  5.92 GiB peak"),
+            ("int4-row",     96.9, " 96.9%", "warn",      "79.7% top-1 ·  5.52 GiB peak"),
         ],
     ),
     (
-        "Mistral 5 95B-A7B · Shared Weight Footprint (--quant, lower is better)",
-        "GiB",
-        8.2,
+        "Qwen3.5-9B (True BF16) · Warm Decode Throughput & Peak Memory (--quant)",
+        "tok/s",
+        76.0,
         [
-            ("int4-row", 2.57, "2.57 GiB", "primary",   "-40% vs native · 175.0 tok/s"),
-            ("mxfp4",    2.67, "2.67 GiB", "primary",   "-38% vs native · 160.1 tok/s"),
-            ("nvfp4",    2.76, "2.76 GiB", "primary",   "-36% vs native · 171.1 tok/s"),
-            ("int8-row", 4.08, "4.08 GiB", "secondary", " -5% vs native · 0.0026 KLD"),
-            ("mxfp8",    4.19, "4.19 GiB", "secondary", " -3% vs native · 0.0072 KLD"),
-            ("bf16",     7.92, "7.92 GiB", "baseline",  "1.8× native    · 103.7 tok/s"),
+            ("nvfp4",       71.1, "71.1 t/s", "primary",   " 5.92 GiB (-61%) · 0.049 KLD"),
+            ("mxfp4",       65.8, "65.8 t/s", "primary",   " 5.71 GiB (-62%) · 0.079 KLD"),
+            ("int4-row",    65.6, "65.6 t/s", "warn",      " 5.52 GiB (-64%) · 0.242 KLD"),
+            ("mxfp8",       56.1, "56.1 t/s", "secondary", " 9.04 GiB (-41%) · 0.004 KLD"),
+            ("int8-row",    54.3, "54.3 t/s", "secondary", " 8.79 GiB (-42%) · 0.001 KLD"),
+            ("native bf16", 27.1, "27.1 t/s", "baseline",  "15.20 GiB · MLX BF16: 26.2 t/s"),
         ],
     ),
 ]
@@ -849,8 +849,8 @@ def build_kld_gifs() -> None:
     S = 2
     W, H = 840, 294
     PAD = 26
-    X0 = 132
-    BAR_W = 286
+    X0 = 148
+    BAR_W = 248
     BAR_H = 18
     TITLE_Y = 24
     ROW_Y = 74
@@ -962,7 +962,7 @@ def build_kld_gifs() -> None:
 
                 d.text(
                     (PAD * S, (H - 22) * S),
-                    "examples/quant_kld.rs · 245 full-vocab steps · native default: 4.31 GiB, 0.00000 KLD, PPL 8.031",
+                    "examples/quant_kld.rs · Qwen3.5-9B-MLX-bf16 · ref = Apple MLX BF16 (PPL 8.943) · native lm_head under 4-bit",
                     font=f_foot,
                     fill=dim,
                 )
