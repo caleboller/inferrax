@@ -6,11 +6,20 @@ All numbers below were measured on Apple Silicon hardware using release builds (
 
 - **Machine**: Apple M5 Max (40-core GPU, 18-core CPU, 64 GiB unified memory)
 - **OS / GPU**: macOS 27.3, Metal 4.1 (NAX `tensor_ops::matmul2d` enabled)
-- **inferrax**: v0.1.0, Rust + native Metal Shading Language + Objective-C bridge
+- **inferrax**: **`v0.1.1`** (and `v0.1.0` baseline for version-to-version deltas), Rust + native Metal Shading Language + Objective-C bridge
+- **`mlx-rs`**: [`OminiX-ai/OminiX-MLX`](https://github.com/OminiX-ai/OminiX-MLX) (`qwen4-mlx` / `qwen3-5-35b-mlx`, Rust `mlx-rs` v1.2.0, release build, SSD PLE offload)
 - **Apple MLX**: `mlx 0.32.5`, `mlx-vlm 0.8.3`, `mlx-lm 0.32.3.dev9`, `omlx 0.8.8`
+- **LM Studio**: `0.4.31` (`Splash 1.8.0` for Qwen4-35B-A3B, `oMLX 0.12.0` for Mistral 5 95B-A7B)
 - **llama.cpp**: `2.89.0` (commit `b4db4eb`, Apple Metal + AdvSIMD) - see [llama.cpp comparison](#llamacpp-comparison)
 
 Reproduce short-prompt sweeps with [`benchmarks/compare.py`](benchmarks/compare.py) and KLD sweeps with [`examples/quant_kld.rs`](examples/quant_kld.rs).
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/v011-engines-dark.png">
+    <img src="docs/v011-engines-light.png" alt="Multi-engine benchmark comparison across inferrax v0.1.1, inferrax v0.1.0, mlx-rs (OminiX-MLX), Apple MLX 0.32.5, oMLX 0.8.8, and LM Studio across Qwen4-35B-A3B, Mistral 5 95B-A7B, and Qwen3.5-9B." width="900">
+  </picture>
+</p>
 
 <p align="center">
   <picture>
@@ -19,27 +28,26 @@ Reproduce short-prompt sweeps with [`benchmarks/compare.py`](benchmarks/compare.
   </picture>
 </p>
 
-<p align="center">
-  <img src="assets/benchmark_throughput.svg" alt="Inferrax vs Apple MLX Decode Throughput" width="100%"/>
-</p>
-
 ---
 
 ## Short-Prompt Decode Benchmarks (128 Output Tokens)
 
 ### Model 1: Qwen4-35B-A3B (4-bit MoE, 35B total / 3B active)
 
-- **Checkpoint**: `Qwen4-35B-A3B-MLX-4bit` (affine 4-bit group-64, BF16 scales/biases, 40 layers, hybrid GatedDeltaNet + GQA + hyperconnections + PLE)
-- **Draft model (speculative rows)**: `Qwen4-35B-A3B-Dflash2`, quantized on-load to **MXFP4** (`135.9 MiB` weights), adaptive Dinkelbach depth sizing, bit-exact greedy parity verified against ordinary `inferrax`
+- **Checkpoint**: `lmstudio-community/Qwen4-35B-A3B-MLX-4bit` (affine 4-bit group-64, BF16 scales/biases, 40 layers, hybrid GatedDeltaNet + GQA + hyperconnections + PLE)
+- **Draft model (speculative rows)**: `RadixArk/Qwen4-35B-A3B-Dflash2`, quantized on-load to **MXFP4** (`135.9 MiB` weights), adaptive Dinkelbach depth sizing, bit-exact greedy parity verified against ordinary `inferrax`
 - **Workload**: Short-prompt decode (41-token coding prompt and 54-token chat prompt, 128 output tokens each, warm weights with fresh KV/recurrent state per trial)
 
-| Engine & Mode | Coding Decode | Coding TTFT | Chat Decode | Chat TTFT | Peak Phys Footprint | vs Apple MLX (Coding) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Apple MLX** (`mlx 0.32.5`, greedy, full model) | 81.5 tok/s *(79.6-83.4)* | 55.4 ms | 84.9 tok/s *(83.3-86.5)* | 65.4 ms | **19.72 GiB** | 1.00× |
-| **inferrax** (ordinary greedy, bounded MoE cache) | **178.3-182.8 tok/s** | 71.0-73.0 ms | **177.9-181.1 tok/s** | 88.2-89.3 ms | **11.03-12.51 GiB** | **2.21× faster**, **37-44% less RAM** |
-| **inferrax + DFlash2** (`mxfp4`, adaptive depth) | **274.9 tok/s** *(68.9% acc)* | 74.3 ms | **227.5 tok/s** *(63.5% acc)* | 92.7 ms | **12.51 GiB** | **3.37× faster**, **37% less RAM** |
+| Engine & Mode | Coding Decode | Coding TTFT | Chat Decode | Chat TTFT | Cold Boot | Peak Phys Footprint | vs Apple MLX (Coding) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`mlx-rs`** (`OminiX-MLX`, SSD PLE, greedy) | 77.1 tok/s | 259.9 ms | 76.7 tok/s | 225.1 ms | 2.3-3.1 s | 19.80 GiB | 0.95× |
+| **Apple MLX** (`mlx 0.32.5`, greedy, full model) | 81.5 tok/s *(79.6-83.4)* | 55.4 ms | 84.9 tok/s *(83.3-86.5)* | 65.4 ms | ~4.5 s | 19.72 GiB | 1.00× |
+| **inferrax** (ordinary greedy, bounded MoE cache) | **182.8 tok/s** *(178.3-182.8)* | 71.0-73.0 ms | **181.1 tok/s** *(177.9-181.1)* | 88.2-89.3 ms | **0.22 s** | **11.03-12.51 GiB** | **2.24× faster**, **37-44% less RAM** |
+| **LM Studio** (`Splash 1.8.0` + DFlash2) | 258.4 tok/s *(242-286)* | - | - | - | 16.7-24.6 s | 22.52 GiB | 3.17× |
+| **inferrax `v0.1.0` + DFlash2** (`mxfp4`, linear) | **274.9 tok/s** *(68.9% acc)* | 74.3 ms | **227.5 tok/s** *(63.5% acc)* | 92.7 ms | **0.22 s** | **12.51 GiB** | **3.37× faster**, **37% less RAM** |
+| **inferrax `v0.1.1` + DFlash2** (`mxfp4`, tree) | **264.0-288.0 tok/s** *(71.3% acc)* | 84.0 ms | 112.6-138.0 tok/s* | 109.0 ms | **0.22 s** | **12.98 GiB** | **up to 3.53× MLX / 3.74× mlx-rs** |
 
-*Reference point*: LM Studio 0.4.31 Splash 1.8.0 + DFlash2 on the same machine and 128-token coding workload measured **258.4 tok/s** median (242-286 tok/s range); `inferrax + DFlash2` reaches **274.9 tok/s** warm at **12.51 GiB** peak footprint.
+*\*Note: `v0.1.1` short-prompt runs and `mlx-rs` runs were captured while desktop video encoding used ~30% background GPU; `v0.1.1` coding still reached `288.0 tok/s` peak (`264.0` median) at `12.98 GiB` peak footprint and `0 B` swap.*
 
 ### Model 2: Mistral 5 95B-A7B (MoE + MTP, 95B total / 7B active)
 
@@ -48,6 +56,8 @@ Reproduce short-prompt sweeps with [`benchmarks/compare.py`](benchmarks/compare.
 
 | Engine & Memory Profile | Warm Decode | Warm TTFT | Cold TTFT / Load | MTP Acc | Peak Phys Footprint | macOS Swap Delta | Fits 32-36 GiB Mac? |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| **`mlx-rs`** (`OminiX-MLX`) | *(unsupported)* | - | - | - | - | - | No (`mistral_large5` N/A) |
+| **LM Studio** (`oMLX 0.12.0`) | *(refused @ 55%)* | - | - | - | *(48.88 GB > 37.02 GB cap)* | - | **No** |
 | **Apple MLX** (`mlx 0.32.5` + `omlx 0.8.8`, full model) | 58.8 tok/s *(57.4-60.1)* | 72.5-82.0 ms | 33.3 s / 10.95 s | - | **42.62 GiB** | **+5.20 GiB** | **No** *(exceeds GPU budget)* |
 | **inferrax** `MXFP4` + MTP (`12 GiB` expert cap) | 25.5 tok/s | 572 ms | 0.98 s / 3.0 s | 61.4% | **16.08 GiB** | **0.00 GiB** | Yes *(even 24 GiB Mac)* |
 | **inferrax** `MXFP4` + MTP (`16 GiB` expert cap) | 52.8 tok/s | 253 ms | 1.60 s / 3.0 s | 61.2% | **20.32 GiB** | **0.00 GiB** | Yes *(24-32 GiB Mac)* |
@@ -78,29 +88,40 @@ Reproduce short-prompt sweeps with [`benchmarks/compare.py`](benchmarks/compare.
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/long-context-dark.png">
-    <img src="docs/long-context-light.png" alt="Long-context 4K to 120K prefill, decode, and peak memory comparison across inferrax, LM Studio (Splash 1.8.0 / oMLX 0.12.0), and Apple MLX on Qwen4-35B-A3B and Mistral 5 95B-A7B." width="900">
+    <img src="docs/long-context-light.png" alt="Long-context 4K to 120K prefill, decode, and peak memory comparison across inferrax v0.1.1, inferrax v0.1.0, LM Studio (Splash 1.8.0 / oMLX 0.12.0), Apple MLX, and mlx-rs on Qwen4-35B-A3B and Mistral 5 95B-A7B." width="900">
   </picture>
 </p>
 
 All long-context runs disable prefix caching (`--prefix-cache-entries 0` on `inferrax`, unique per-length prompt salts on LM Studio with `cached_tokens=0` verified, `temperature=0.0`, 64 generated tokens) so every point measures a full fresh prefill and decode pass.
 
-### Qwen4-35B-A3B (Sparse QSA) vs Apple MLX & LM Studio Splash (`4K` to `120K`)
+### Qwen4-35B-A3B (Sparse QSA) vs `v0.1.0`, LM Studio Splash, Apple MLX & `mlx-rs` (`4K` to `120K`)
 
-- **Apple MLX** (`mlx-vlm 0.8.3` / `mlx 0.32.5`): external PLE loader (`cache_rows=0`), `mx.set_cache_limit(256 << 20)`, 2048-token prefill chunks.
+- **`inferrax v0.1.1`** (Metal 4.1 WY-NAX DeltaNet + Sparse QSA + Metal 4 residency fix + DFlash2 tree): loads in `0.22 s`, warm `--expert-cache-mib 20480`, `0 B` swap across all points (`4K` to `120K`), 100% needle recall (`COBALT-8821-DELTA`).
 - **LM Studio** (`splash 1.8.0`, default load `-c 131072`): loads in `16.7-24.6 s` at `22.52-23.49 GiB` Mach `phys_footprint` with built-in DFlash2 speculation enabled.
-- **inferrax**: loads in `0.22 s`, warm `--expert-cache-mib 20480` for `4K-64K` and `--expert-cache-mib 16384` for `120K`, `0 B` swap across all points.
+- **Apple MLX** (`mlx-vlm 0.8.3` / `mlx 0.32.5`): external PLE loader (`cache_rows=0`), `mx.set_cache_limit(256 << 20)`, 2048-token prefill chunks.
+- **`mlx-rs`** (`OminiX-MLX/qwen4-mlx`, SSD PLE offload): loads in `2.29-2.51 s`; single-pass prefill spikes to `43.86 GiB` (`+6.58 GiB` swap) at `15,168` tokens (stopped before 32K to avoid OOM).
 
-| Prompt Tokens | Apple MLX `pp` (TTFT) / `tg` | **inferrax** `pp` (TTFT) / `tg` (`peak`) | **inferrax + DFlash2** `pp` (TTFT) / `tg` (`peak`) | LM Studio Splash 1.8 `pp` (TTFT) / `tg` (`phys`) |
-| ---: | ---: | ---: | ---: | ---: |
-| 3,714 | 1,364 (2.72 s) / 56.8 | **2,775** (1.34 s) / **84.3** (**18.14 GiB**) | **3,428** (1.08 s) / **112.8** (18.69 GiB) | 4,979 (0.75 s) / 262.0 (22.52 GiB) |
-| 15,168 | 1,935 (7.84 s) / 44.6 | **2,847** (5.33 s) / **99.6** (20.67 GiB) | **3,389** (4.48 s) / **138.3** (21.20 GiB) | 4,350 (3.49 s) / 178.8 |
-| 30,497 | 1,985 (15.36 s) / 53.9 | **3,075** (9.92 s) / **97.5** (23.53 GiB) | **3,275** (9.31 s) / **110.3** (24.24 GiB) | 4,231 (7.21 s) / 223.5 |
-| 61,347 | 1,550 (39.59 s) / 20.1 | **3,075** (19.95 s) / **87.2** *(4.3×)* (25.39 GiB) | **3,154** (19.45 s) / **146.6** *(7.3×)* (25.89 GiB) | 3,588 (17.11 s) / 212.3 (23.49 GiB) |
-| 113,245 | *(not run)* | **2,766** (40.95 s) / **97.9** (27.80 GiB, 0 swap) | - | 3,422 (33.10 s) / 237.6 |
+| Prompt Tokens | `mlx-rs` `pp` / `tg` (`phys`) | Apple MLX `pp` / `tg` | `inferrax v0.1.0` + DF2 `pp` / `tg` | **`inferrax v0.1.1` + DF2 `pp` (TTFT) / `tg` (`peak`)** | LM Studio Splash `pp` (TTFT) / `tg` (`phys`) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 3,713 | 1,128 / 51.4 (23.94G) | 1,364 / 56.8 | 3,428 / 112.8 | **4,918** (0.76 s) / **215.8** *(3.8× MLX)* (20.33G) | 4,979 (0.75 s) / 262.0 (22.52G) |
+| 15,167 | 698 / 15.0 (43.86G, +6.6G sw) | 1,935 / 44.6 | 3,389 / 138.3 | **4,777** (3.18 s) / **161.5** *(1.10× LMS pp)* (21.30G) | 4,350 (3.49 s) / 178.8 |
+| 30,496 | *(stopped: swap)* | 1,985 / 53.9 | 3,275 / 110.3 | **4,646** (6.56 s) / **214.7** *(1.10× LMS pp, 4.0× MLX)* (21.66G) | 4,231 (7.21 s) / 223.5 |
+| 61,346 | *(stopped: swap)* | 1,550 / 20.1 | 3,154 / 146.6 | **4,430** (13.85 s) / **175.6** *(1.23× LMS pp, 8.7× MLX)* (23.17G) | 3,588 (17.11 s) / 212.3 (23.49G) |
+| 113,244 | *(stopped: swap)* | *(not run)* | 2,766 / 97.9 *(ord)* | **4,139** (27.36 s) / **196.3** *(1.21× LMS pp, 2.0× v0.1.0)* (25.68G) | 3,422 (33.10 s) / 237.6 |
+
+### Concurrent 4×16K Shared-Prefix Serving (`--cc 4 --prefix-cache-entries 4`, Issue #15)
+
+In `v0.1.0`, simultaneous requests sharing a long prefix serialized and re-prefilled the entire prefix (and popping the sole cache entry for request 1 forced peers 2-4 to miss). `v0.1.1` adds single-CB GPU blit state cloning (`emlx_clone_buffers_raw`) for warm concurrent sharing and leader/peer coalescing for cold bursts:
+
+| Version & Wave (4 simultaneous ~15.2K shared-prefix requests, 64 out each) | Mean TTFT | Max TTFT | Total Wall | Aggregate Decode | Warm Prefix Hits | Peak Phys | Swap Delta |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `inferrax v0.1.0` (Issue #15 baseline, ~20.9K shared prefix) | 78,780 ms | - | - | 7.0 tok/s | 1 / 4 | 29.01 GiB | - |
+| **`inferrax v0.1.1` Cold Wave** (cold prefix coalescing + GPU blit-clones) | **7,882 ms** *(10× faster)* | 9,107 ms | 11.28 s | **22.7 tok/s** | coalesced | 23.45 GiB | **0.0 MiB** |
+| **`inferrax v0.1.1` Warm Wave** (all 4 simultaneous peers clone warm GPU prefix) | **307 ms** *(256× faster)* | **371 ms** | **2.26 s** | **110.6 tok/s** *(15.8×)* | **4 / 4** (`15,139` tok) | 25.36 GiB | **0.0 MiB** |
 
 ### Mistral 5 95B-A7B (`4K` to `120K`, DSA Sparse Attention + MTP, 19 GiB Cap)
 
-Measured with `--quant mxfp4 --expert-cache-mib 19456 --max-model-len 131072 --lookahead 4` (`3.58 s` cold boot, `0 B` macOS swap added across every length). On the exact same 64 GiB M5 Max, **LM Studio (`omlx 0.12.0`) refused to load this checkpoint at 55%** (`48.88 GB` exceeds the `37.02 GB` dynamic memory ceiling).
+Measured with `--quant mxfp4 --expert-cache-mib 19456 --max-model-len 131072 --lookahead 4` (`3.58 s` cold boot, `0 B` macOS swap added across every length). On the exact same 64 GiB M5 Max, **LM Studio (`omlx 0.12.0`) refused to load this checkpoint at 55%** (`48.88 GB` exceeds the `37.02 GB` dynamic memory ceiling) and **`mlx-rs` (`OminiX-MLX`) does not implement `mistral_large5`**.
 
 | Prompt Tokens | Prefill `pp` | TTFT | Decode `tg` | MTP Acc | Peak Phys Footprint | macOS Swap Delta |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -116,8 +137,15 @@ Measured with `--quant mxfp4 --expert-cache-mib 19456 --max-model-len 131072 --l
 
 <p align="center">
   <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/kld-summary-dark.png">
+    <img src="docs/kld-summary-light.png" alt="Full-vocabulary KL divergence Pareto curve, Qwen3.5-9B BF16 metrics, Qwen4-35B-A3B 8-bit MoE KLD, and Cross-Engine Fidelity vs Apple MLX." width="900">
+  </picture>
+</p>
+
+<p align="center">
+  <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/kld-dark.gif">
-    <img src="docs/kld-light.gif" alt="Full-vocabulary KL divergence, top-5/top-1 agreement, and warm decode throughput across --quant formats against Apple MLX BF16 on Qwen3.5-9B-MLX-bf16." width="800">
+    <img src="docs/kld-light.gif" alt="Animated full-vocabulary KL divergence, top-5/top-1 agreement, and warm decode throughput across --quant formats against Apple MLX BF16 on Qwen3.5-9B-MLX-bf16." width="800">
   </picture>
 </p>
 
@@ -125,7 +153,7 @@ All KLD tables below are measured with [`examples/quant_kld.rs`](examples/quant_
 
 ### 1. True Unquantized BF16 Reference (`mlx-community/Qwen3.5-9B-MLX-bf16`)
 
-Reference distribution $P$ = **Apple MLX (`mlx 0.32.5`) BF16** step-by-step logits on the exact same unquantized BF16 checkpoint (`PPL = 8.943`, `26.2 tok/s`). Warm decode throughput measured via `inferrax serve` (128 output tokens, greedy).
+Reference distribution $P$ = **Apple MLX (`mlx 0.32.5`) BF16** step-by-step logits on the exact same unquantized BF16 checkpoint (`PPL = 8.943`, `26.2 tok/s`). Warm decode throughput measured via `inferrax serve` (128 output tokens, greedy). (`mlx-rs` `qwen3-5-35b-mlx` rejects unquantized BF16 checkpoints.)
 
 | Format (`--quant`) | Weight RAM | Peak Phys | Warm Decode | Mean KLD (vs MLX BF16) | Mean KLD (vs inferrax BF16) | p95 / Max KLD (vs MLX) | Top-1 / Top-5 | PPL |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -139,7 +167,7 @@ Reference distribution $P$ = **Apple MLX (`mlx 0.32.5`) BF16** step-by-step logi
 
 ### 2. 8-Bit MoE Reference (`lmstudio-community/Qwen4-35B-A3B-MLX-8bit`)
 
-Reference distribution $P$ = **`Qwen4-35B-A3B-MLX-8bit`** unmodified (`native`, `PPL = 5.693`, `expert_cache = 20480 MiB`). The final row evaluates the separate offline 4-bit checkpoint (`Qwen4-35B-A3B-MLX-4bit`, where routed experts, PLE, and attention are all 4-bit) against the same 8-bit reference logits.
+Reference distribution $P$ = **`lmstudio-community/Qwen4-35B-A3B-MLX-8bit`** unmodified (`native`, `PPL = 5.693`, `expert_cache = 20480 MiB`). The final row evaluates the separate offline 4-bit checkpoint (`lmstudio-community/Qwen4-35B-A3B-MLX-4bit`, where routed experts, PLE, and attention are all 4-bit) against the same 8-bit reference logits.
 
 | Checkpoint & Format (`--quant`) | Shared RAM | Mean KLD | p95 KLD | Max KLD | Top-1 / Top-5 | PPL |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -151,9 +179,9 @@ Reference distribution $P$ = **`Qwen4-35B-A3B-MLX-8bit`** unmodified (`native`, 
 | `Qwen4-35B-A3B-MLX-8bit` `int4-row` *(native `lm_head`)* | 1.64 GiB | `0.49209` | `1.98311` | `4.26021` | 75.1% / 92.7% | 7.787 |
 | `Qwen4-35B-A3B-MLX-4bit` `native` *(offline 4-bit ckpt)* | 1.24 GiB | `0.65684` | `2.82442` | `8.12706` | 73.2% / 93.5% | 8.985 |
 
-### 3. Cross-Engine Fidelity on 4-bit Qwen4 (`Qwen4-35B-A3B-MLX-4bit` vs Apple MLX)
+### 3. Cross-Engine Fidelity on 4-bit Qwen4 (`lmstudio-community/Qwen4-35B-A3B-MLX-4bit` vs Apple MLX)
 
-Both engines load the exact same `Qwen4-35B-A3B-MLX-4bit` checkpoint on disk. Here "Apple MLX FP32" and "Apple MLX BF16" refer to Apple MLX's compute/activation dtype when running that 4-bit checkpoint (not an unquantized BF16 model).
+Both engines load the exact same `lmstudio-community/Qwen4-35B-A3B-MLX-4bit` checkpoint on disk. Here "Apple MLX FP32" and "Apple MLX BF16" refer to Apple MLX's compute/activation dtype when running that 4-bit checkpoint (not an unquantized BF16 model).
 
 | Engine & Config | Mean KLD vs MLX FP32 compute | Top-1 / Top-5 vs MLX FP32 | PPL |
 | --- | ---: | ---: | ---: |
@@ -225,14 +253,15 @@ python3 benchmarks/compare.py llama \
 
 ### Feature & Architecture Matrix
 
-| Capability | `inferrax` | Apple MLX (`mlx-lm` / `omlx`) | `llama.cpp` (Metal) |
-| --- | --- | --- | --- |
-| Runtime language / deps | Rust + native Metal (no Python) | Python + C++ / Metal | C++ / Metal |
-| Checkpoint format | MLX SafeTensors (read-only mmap, HF symlinks) | MLX SafeTensors | GGUF |
-| Bounded selective MoE GPU cache | **Yes (SLRU slab pool + overlapped I/O)** | No (full model loaded) | No (mmap / OS paging) |
-| Native VLM image input | **Yes (Qwen4 / Qwen3.5 float ViT + 3D MRoPE)** | Yes (`mlx-vlm`) | Yes (`mmproj`) |
-| Metal 4.1 NAX `matmul2d` kernels | **Yes (12 formats + dynamic act quant)** | Partial (select formats) | No |
-| On-load weight requantization | **Yes (`int8-row`, `mxfp8`, `nvfp4`, `mxfp4`, etc.)** | Offline conversion | Offline conversion |
-| Built-in speculation | **DFlash2 (MXFP4) + native MTP** | Draft model / oMLX MTP | Draft model |
-| Prefix cache | **Rolling multi-checkpoint + multimodal hashing** | Exact prefix KV cache | Slot prompt cache |
-| OpenAI + Anthropic HTTP/SSE + HUD | **Built-in (`inferrax serve`)** | Separate servers (`omlx` / LM Studio) | Built-in `llama-server` |
+| Capability | `inferrax` | `mlx-rs` (`OminiX-MLX`) | Apple MLX (`mlx-lm` / `omlx`) | `llama.cpp` (Metal) |
+| --- | --- | --- | --- | --- |
+| Runtime language / deps | Rust + native Metal (no Python/MLX) | Rust bindings over `mlx-c` / Metal | Python + C++ / Metal | C++ / Metal |
+| Checkpoint format | MLX SafeTensors (read-only mmap, HF symlinks) | MLX SafeTensors | MLX SafeTensors | GGUF |
+| Bounded selective MoE GPU cache | **Yes (SLRU slab pool + overlapped I/O)** | SSD PLE offload only (full experts in RAM) | No (full model loaded) | No (mmap / OS paging) |
+| Mistral 5 (`mistral_large5`) | **Yes (bounded routed experts + DSA + MTP)** | No | Yes (`omlx`, full load) | No |
+| Native VLM image input | **Yes (Qwen4 / Qwen3.5 float ViT + 3D MRoPE)** | Yes (`qwen4-vision`) | Yes (`mlx-vlm`) | Yes (`mmproj`) |
+| Metal 4.1 NAX `matmul2d` kernels | **Yes (12 formats + Apple10 native probe)** | Via prebuilt MLX metallib | Partial (select formats) | No |
+| On-load weight requantization | **Yes (`int8-row`, `mxfp8`, `nvfp4`, `mxfp4`, etc.)** | Offline conversion | Offline conversion | Offline conversion |
+| Built-in speculation | **DFlash2 (MXFP4 tree) + native MTP** | Qwen4 1-layer MTP | Draft model / oMLX MTP | Draft model |
+| Concurrent prefix sharing | **GPU blit-clone + cold coalescing + multimodal hash** | Single-stream CLI example | Exact prefix KV cache | Slot prompt cache |
+| OpenAI + Anthropic HTTP/SSE + HUD | **Built-in (`inferrax serve`)** | Separate apps | Separate servers (`omlx` / LM Studio) | Built-in `llama-server` |
