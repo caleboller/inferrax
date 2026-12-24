@@ -75,23 +75,32 @@ Reproduce short-prompt sweeps with [`benchmarks/compare.py`](benchmarks/compare.
 
 ## Long-Context Prefill (`pp`) & Decode (`tg`) Benchmarks (4K to 120K Tokens)
 
-All long-context runs disable prefix caching (`--prefix-cache-entries 0`, `--thinking off`, `temperature=0.0`, 64 generated tokens) so every point measures a full fresh prefill and decode pass.
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/long-context-dark.png">
+    <img src="docs/long-context-light.png" alt="Long-context 4K to 120K prefill, decode, and peak memory comparison across inferrax, LM Studio (Splash 1.8.0 / oMLX 0.12.0), and Apple MLX on Qwen4-35B-A3B and Mistral 5 95B-A7B." width="900">
+  </picture>
+</p>
 
-### Qwen4-35B-A3B (Sparse QSA) vs Apple MLX (`4K` to `120K`)
+All long-context runs disable prefix caching (`--prefix-cache-entries 0` on `inferrax`, unique per-length prompt salts on LM Studio with `cached_tokens=0` verified, `temperature=0.0`, 64 generated tokens) so every point measures a full fresh prefill and decode pass.
 
-Apple MLX is configured with its external PLE loader (`prepare_external_ple_model(..., cache_rows=0)`), `mx.set_cache_limit(256 << 20)`, and 2048-token prefill chunks (matching `mlx-lm`/`mlx-vlm` best practices). `inferrax` runs warm `--expert-cache-mib 20480` for `4K-64K` and `--expert-cache-mib 16384` for `120K`.
+### Qwen4-35B-A3B (Sparse QSA) vs Apple MLX & LM Studio Splash (`4K` to `120K`)
 
-| Prompt Tokens | Apple MLX `pp` (TTFT) | Apple MLX `tg` | Apple MLX `phys` (`mlx_peak`) | **inferrax** `pp` (TTFT) | **inferrax** `tg` | **inferrax** `peak` | **inferrax + DFlash2** `pp` / `tg` (`peak`) |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 3,714 | 1,364 tok/s (2.72 s) | 56.8 tok/s | 20.48 GiB (20.85) | **2,775 tok/s** (1.34 s) | **84.3 tok/s** | **18.14 GiB** | **3,428** / **112.8** tok/s (18.69 GiB) |
-| 15,168 | 1,935 tok/s (7.84 s) | 44.6 tok/s | 20.37 GiB (22.00) | **2,847 tok/s** (5.33 s) | **99.6 tok/s** | 20.67 GiB | **3,389** / **138.3** tok/s (21.20 GiB) |
-| 30,497 | 1,985 tok/s (15.36 s) | 53.9 tok/s | 21.09 GiB (22.00) | **3,075 tok/s** (9.92 s) | **97.5 tok/s** | 23.53 GiB | **3,275** / **110.3** tok/s (24.24 GiB) |
-| 61,347 | 1,550 tok/s (39.59 s) | 20.1 tok/s | 22.00 GiB (23.64) | **3,075 tok/s** (19.95 s) | **87.2 tok/s** *(4.3×)* | 25.39 GiB | **3,154** / **146.6** tok/s *(7.3×)* (25.89 GiB) |
-| 113,245 | *(not run)* | - | - | **2,766 tok/s** (40.95 s) | **97.9 tok/s** | 27.80 GiB *(0 B swap)* | - |
+- **Apple MLX** (`mlx-vlm 0.8.3` / `mlx 0.32.5`): external PLE loader (`cache_rows=0`), `mx.set_cache_limit(256 << 20)`, 2048-token prefill chunks.
+- **LM Studio** (`splash 1.8.0`, default load `-c 131072`): loads in `16.7-24.6 s` at `22.52-23.49 GiB` Mach `phys_footprint` with built-in DFlash2 speculation enabled.
+- **inferrax**: loads in `0.22 s`, warm `--expert-cache-mib 20480` for `4K-64K` and `--expert-cache-mib 16384` for `120K`, `0 B` swap across all points.
+
+| Prompt Tokens | Apple MLX `pp` (TTFT) / `tg` | **inferrax** `pp` (TTFT) / `tg` (`peak`) | **inferrax + DFlash2** `pp` (TTFT) / `tg` (`peak`) | LM Studio Splash 1.8 `pp` (TTFT) / `tg` (`phys`) |
+| ---: | ---: | ---: | ---: | ---: |
+| 3,714 | 1,364 (2.72 s) / 56.8 | **2,775** (1.34 s) / **84.3** (**18.14 GiB**) | **3,428** (1.08 s) / **112.8** (18.69 GiB) | 4,979 (0.75 s) / 262.0 (22.52 GiB) |
+| 15,168 | 1,935 (7.84 s) / 44.6 | **2,847** (5.33 s) / **99.6** (20.67 GiB) | **3,389** (4.48 s) / **138.3** (21.20 GiB) | 4,350 (3.49 s) / 178.8 |
+| 30,497 | 1,985 (15.36 s) / 53.9 | **3,075** (9.92 s) / **97.5** (23.53 GiB) | **3,275** (9.31 s) / **110.3** (24.24 GiB) | 4,231 (7.21 s) / 223.5 |
+| 61,347 | 1,550 (39.59 s) / 20.1 | **3,075** (19.95 s) / **87.2** *(4.3×)* (25.39 GiB) | **3,154** (19.45 s) / **146.6** *(7.3×)* (25.89 GiB) | 3,588 (17.11 s) / 212.3 (23.49 GiB) |
+| 113,245 | *(not run)* | **2,766** (40.95 s) / **97.9** (27.80 GiB, 0 swap) | - | 3,422 (33.10 s) / 237.6 |
 
 ### Mistral 5 95B-A7B (`4K` to `120K`, DSA Sparse Attention + MTP, 19 GiB Cap)
 
-Measured with `--quant mxfp4 --expert-cache-mib 19456 --max-model-len 131072 --lookahead 4` (single cold sweep across increasing prompt lengths, `0 B` macOS swap added across every length):
+Measured with `--quant mxfp4 --expert-cache-mib 19456 --max-model-len 131072 --lookahead 4` (`3.58 s` cold boot, `0 B` macOS swap added across every length). On the exact same 64 GiB M5 Max, **LM Studio (`omlx 0.12.0`) refused to load this checkpoint at 55%** (`48.88 GB` exceeds the `37.02 GB` dynamic memory ceiling).
 
 | Prompt Tokens | Prefill `pp` | TTFT | Decode `tg` | MTP Acc | Peak Phys Footprint | macOS Swap Delta |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

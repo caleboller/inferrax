@@ -994,12 +994,312 @@ def build_kld_gifs() -> None:
         )
 
 
+# =============================================================================
+# 6. 2x Retina Long-Context 4K-120K Comparison Charts (`docs/long-context-{dark,light}.png`)
+# =============================================================================
+def _draw_dashed_line(d: ImageDraw.ImageDraw, p0: tuple[float, float], p1: tuple[float, float],
+                      color: tuple[int, int, int], width: int, dash: float = 10.0, gap: float = 7.0) -> None:
+    x0, y0 = p0
+    x1, y1 = p1
+    dist = math.hypot(x1 - x0, y1 - y0)
+    if dist < 1e-3:
+        return
+    ux, uy = (x1 - x0) / dist, (y1 - y0) / dist
+    cur = 0.0
+    while cur < dist:
+        nxt = min(dist, cur + dash)
+        d.line((x0 + ux * cur, y0 + uy * cur, x0 + ux * nxt, y0 + uy * nxt), fill=color, width=width)
+        cur = nxt + gap
+
+
+def build_long_context_pngs() -> None:
+    S = 2
+    W, H = 980, 648
+    themes = {
+        "dark": dict(
+            bg="#0d1117", card="#151b23", border="#30363d", ink="#f0f6fc", dim="#8b949e",
+            grid="#262c36", track="#21262d",
+            inf="#00e5ff", dflash="#3fb950", lms="#d2a8ff", mlx="#d29922",
+            old="#6e7681", err="#f85149", err_bg="#2b1418", ok_bg="#12261e",
+        ),
+        "light": dict(
+            bg="#ffffff", card="#f6f8fa", border="#d0d7de", ink="#1f2328", dim="#57606a",
+            grid="#dde3ea", track="#eaeef2",
+            inf="#0969da", dflash="#1a7f37", lms="#8250df", mlx="#bf8700",
+            old="#8c959f", err="#cf222e", err_bg="#ffebe9", ok_bg="#dafbe1",
+        ),
+    }
+
+    f_title = mono(14.5 * S, "Semibold")
+    f_sub = mono(10.5 * S, "Regular")
+    f_card = mono(12.0 * S, "Semibold")
+    f_axis = mono(9.5 * S, "Regular")
+    f_val = mono(9.5 * S, "Bold")
+    f_leg = mono(10.0 * S, "Semibold")
+    f_pill = mono(9.5 * S, "Semibold")
+    f_bar_lbl = mono(10.0 * S, "Semibold")
+    f_bar_dim = mono(9.5 * S, "Regular")
+
+    q_xs = ["3.7K", "15.2K", "30.5K", "61.3K", "113.2K"]
+    q_pp = {
+        "lms":    [4979, 4350, 4231, 3588, 3422],
+        "dflash": [3428, 3389, 3275, 3154, None],
+        "inf":    [2775, 2847, 3075, 3075, 2766],
+        "mlx":    [1364, 1935, 1985, 1550, None],
+    }
+    q_tg = {
+        "lms":    [262.0, 178.8, 223.5, 212.3, 237.6],
+        "dflash": [112.8, 138.3, 110.3, 146.6, None],
+        "inf":    [84.3,  99.6,  97.5,  87.2,  97.9],
+        "mlx":    [56.8,  44.6,  53.9,  20.1,  None],
+    }
+    m_xs = ["3.5K", "13.9K", "27.9K", "56.1K", "103.6K"]
+    m_pp_new = [1437, 1537, 1557, 1585, 1532]
+    m_pp_old = [1214, 1375, 1372, 1149, 494]
+    m_ttft_new = ["2.4s", "9.1s", "17.9s", "35.4s", "67.6s"]
+
+    for mode, th in themes.items():
+        im = Image.new("RGBA", (W * S, H * S), (0, 0, 0, 0))
+        d = ImageDraw.Draw(im)
+        c_bg = hex_rgb(th["bg"])
+        c_card = hex_rgb(th["card"])
+        c_bdr = hex_rgb(th["border"])
+        c_ink = hex_rgb(th["ink"])
+        c_dim = hex_rgb(th["dim"])
+        c_grid = hex_rgb(th["grid"])
+        c_track = hex_rgb(th["track"])
+
+        # Outer container
+        d.rounded_rectangle((1 * S, 1 * S, (W - 2) * S, (H - 2) * S), radius=12 * S,
+                            fill=c_bg + (255,), outline=c_bdr + (255,), width=1 * S)
+        d.text((22 * S, 16 * S), "Long-Context Prefill, Decode & Memory · 4K to 120K Tokens",
+               font=f_title, fill=c_ink)
+        d.text((22 * S, 37 * S),
+               "Apple M5 Max (64 GiB, Metal 4.1) · prefix cache disabled (salted prompts) · 64 out · 0 B swap on inferrax",
+               font=f_sub, fill=c_dim)
+
+        # Shared legend strip
+        legend = [
+            ("inf",    "inferrax (ordinary)",           False),
+            ("dflash", "inferrax + DFlash2",            False),
+            ("lms",    "LM Studio (Splash 1.8 / oMLX)", False),
+            ("mlx",    "Apple MLX (mlx-vlm)",           False),
+            ("old",    "inferrax (pre-opt)",            True),
+        ]
+        lx = 22
+        ly = 60
+        for key, label, dashed in legend:
+            col = hex_rgb(th[key])
+            if dashed:
+                _draw_dashed_line(d, (lx * S, (ly + 6) * S), ((lx + 16) * S, (ly + 6) * S), col, 2 * S, dash=5 * S, gap=3 * S)
+            else:
+                d.rounded_rectangle((lx * S, (ly + 2) * S, (lx + 14) * S, (ly + 10) * S), radius=2 * S, fill=col)
+            d.text(((lx + 20) * S, ly * S), label, font=f_leg, fill=c_dim)
+            tb = d.textbbox((0, 0), label, font=f_leg)
+            lx += (tb[2] - tb[0]) // S + 34
+
+        def draw_line_panel(px: int, py: int, pw: int, ph: int, title: str, subtitle: str,
+                            xlabels: list[str], y_max: float, y_ticks: list[tuple[float, str]],
+                            series: list[tuple[str, list[float | None], bool, dict[int, tuple[str, int]]]],
+                            footer_pill: tuple[str, str, str] | None = None,
+                            bottom_banner: tuple[str, str, str] | None = None):
+            d.rounded_rectangle((px * S, py * S, (px + pw) * S, (py + ph) * S), radius=9 * S,
+                                fill=c_card + (255,), outline=c_bdr + (255,), width=1 * S)
+            d.text(((px + 14) * S, (py + 11) * S), title, font=f_card, fill=c_ink)
+            d.text(((px + 14) * S, (py + 29) * S), subtitle, font=f_axis, fill=c_dim)
+
+            gx0 = px + 48
+            gx1 = px + pw - 22
+            gy0 = py + 54
+            gy1 = py + ph - (50 if bottom_banner else 34)
+
+            # Horizontal gridlines + Y labels
+            for yv, ytxt in y_ticks:
+                yy = gy1 - (yv / y_max) * (gy1 - gy0)
+                d.line((gx0 * S, yy * S, gx1 * S, yy * S), fill=c_grid, width=1 * S)
+                tb = d.textbbox((0, 0), ytxt, font=f_axis)
+                tw = tb[2] - tb[0]
+                th_h = tb[3] - tb[1]
+                d.text((gx0 * S - tw - 7 * S, yy * S - th_h // 2 - 1 * S), ytxt, font=f_axis, fill=c_dim)
+
+            n = len(xlabels)
+            xs_px = [gx0 + i * (gx1 - gx0) / (n - 1) for i in range(n)]
+            for i, xl in enumerate(xlabels):
+                tb = d.textbbox((0, 0), xl, font=f_axis)
+                tw = tb[2] - tb[0]
+                d.text((xs_px[i] * S - tw // 2, (gy1 + 7) * S), xl, font=f_axis, fill=c_dim)
+
+            # Plot series lines + dots + selective callout labels
+            for col_k, vals, dashed, annots in series:
+                col = hex_rgb(th[col_k])
+                pts = [(i, xs_px[i], gy1 - (v / y_max) * (gy1 - gy0)) for i, v in enumerate(vals) if v is not None]
+                for a, b in zip(pts, pts[1:]):
+                    if dashed:
+                        _draw_dashed_line(d, (a[1] * S, a[2] * S), (b[1] * S, b[2] * S), col, 2 * S, dash=8 * S, gap=5 * S)
+                    else:
+                        d.line((a[1] * S, a[2] * S, b[1] * S, b[2] * S), fill=col, width=int(2.5 * S))
+                r = 3.5 * S
+                for idx, cx, cy in pts:
+                    d.ellipse((cx * S - r, cy * S - r, cx * S + r, cy * S + r), fill=col, outline=c_card, width=1 * S)
+                    if idx in annots:
+                        txt, dy_off = annots[idx]
+                        tb = d.textbbox((0, 0), txt, font=f_val)
+                        tw = tb[2] - tb[0]
+                        th_h = tb[3] - tb[1]
+                        tx = cx * S - tw // 2
+                        # Clamp inside plot card cleanly
+                        tx = max((gx0 + 2) * S, min((gx1 + 10) * S - tw, tx))
+                        ty = cy * S + dy_off * S - (th_h if dy_off < 0 else 0)
+                        d.text((tx, ty), txt, font=f_val, fill=col)
+
+            if footer_pill:
+                ptxt, fg_k, bg_k = footer_pill
+                tb = d.textbbox((0, 0), ptxt, font=f_pill)
+                pw_pill = (tb[2] - tb[0]) + 14 * S
+                ph_pill = (tb[3] - tb[1]) + 8 * S
+                bx = (px + pw - 14) * S - pw_pill
+                by = (py + 12) * S
+                d.rounded_rectangle((bx, by, bx + pw_pill, by + ph_pill), radius=5 * S,
+                                    fill=hex_rgb(th[bg_k]), outline=hex_rgb(th[fg_k]), width=1 * S)
+                d.text((bx + 7 * S, by + 3 * S), ptxt, font=f_pill, fill=hex_rgb(th[fg_k]))
+
+            if bottom_banner:
+                btxt, fg_k, bg_k = bottom_banner
+                bx0, by0 = (px + 14) * S, (py + ph - 24) * S
+                bx1, by1 = (px + pw - 14) * S, (py + ph - 7) * S
+                d.rounded_rectangle((bx0, by0, bx1, by1), radius=4 * S,
+                                    fill=hex_rgb(th[bg_k]), outline=hex_rgb(th[fg_k]), width=1 * S)
+                tb = d.textbbox((0, 0), btxt, font=f_pill)
+                d.text(((bx0 + bx1 - (tb[2] - tb[0])) // 2, by0 + 2 * S), btxt, font=f_pill, fill=hex_rgb(th[fg_k]))
+
+        # Panel 1: Qwen4 Prefill
+        draw_line_panel(
+            20, 86, 462, 266,
+            "Qwen4-35B-A3B · Prefill Speed (pp tok/s)",
+            "Higher is better · Sparse QSA (>2K) · full fresh prefill",
+            q_xs, 5500.0,
+            [(0, "0"), (1500, "1.5K"), (3000, "3K"), (4500, "4.5K"), (5500, "5.5K")],
+            [
+                ("lms",    q_pp["lms"],    False, {0: ("4,979", -7), 2: ("4,231", -7), 3: ("3,588", -7), 4: ("3,422", -7)}),
+                ("dflash", q_pp["dflash"], False, {0: ("3,428", -7), 2: ("3,275", -7)}),
+                ("inf",    q_pp["inf"],    False, {0: ("2,775", 7),  2: ("3,075", 7),  3: ("3,075", 7),  4: ("2,766", 7)}),
+                ("mlx",    q_pp["mlx"],    False, {0: ("1,364", 7),  2: ("1,985", 7),  3: ("1,550", 7)}),
+            ],
+            footer_pill=("2.0× vs MLX @ 61K", "dflash", "ok_bg"),
+        )
+
+        # Panel 2: Qwen4 Decode
+        draw_line_panel(
+            498, 86, 462, 266,
+            "Qwen4-35B-A3B · Decode Speed (tg tok/s)",
+            "Higher is better · Splash uses built-in DFlash2 speculation",
+            q_xs, 290.0,
+            [(0, "0"), (70, "70"), (140, "140"), (210, "210"), (280, "280")],
+            [
+                ("lms",    q_tg["lms"],    False, {0: ("262", -7), 1: ("179", 6),  2: ("224", -7), 4: ("238", -7)}),
+                ("dflash", q_tg["dflash"], False, {0: ("113", -7), 1: ("138", 7),  3: ("147", -7)}),
+                ("inf",    q_tg["inf"],    False, {1: ("100", 7),  2: ("98", 7),   4: ("98", 7)}),
+                ("mlx",    q_tg["mlx"],    False, {0: ("57", 7),   1: ("45", 7),   3: ("20", 7)}),
+            ],
+            footer_pill=("7.3× vs MLX @ 61K", "dflash", "ok_bg"),
+        )
+
+        # Panel 3: Mistral 5 95B-A7B Prefill
+        draw_line_panel(
+            20, 366, 462, 264,
+            "Mistral 5 95B-A7B · Prefill Speed (pp tok/s)",
+            "19 GiB SLRU expert cap · mxfp4 shared + MTP · 0 B swap",
+            m_xs, 2000.0,
+            [(0, "0"), (500, "500"), (1000, "1K"), (1500, "1.5K"), (2000, "2K")],
+            [
+                ("inf", m_pp_new, False, {
+                    0: (f"1,437 ({m_ttft_new[0]})", -7),
+                    2: (f"1,557 ({m_ttft_new[2]})", -7),
+                    3: ("1,585", 8),
+                    4: (f"1,532 ({m_ttft_new[4]})", -7),
+                }),
+                ("old", m_pp_old, True, {
+                    0: ("1,214", 7),
+                    3: ("1,149", 7),
+                    4: ("494 (209.9s)", 7),
+                }),
+            ],
+            footer_pill=("3.11× @ 104K", "dflash", "ok_bg"),
+            bottom_banner=("LM Studio (oMLX 0.12): load refused at 55% (48.9 GB > 37.0 GB ceiling)", "err", "err_bg"),
+        )
+
+        # Panel 4: Peak Memory & Cold Boot Time
+        px, py, pw, ph = 498, 366, 462, 264
+        d.rounded_rectangle((px * S, py * S, (px + pw) * S, (py + ph) * S), radius=9 * S,
+                            fill=c_card + (255,), outline=c_bdr + (255,), width=1 * S)
+        d.text(((px + 14) * S, (py + 11) * S), "Peak Memory (phys_footprint) & Boot Time", font=f_card, fill=c_ink)
+        d.text(((px + 14) * S, (py + 29) * S), "Lower is better · 0 B swap vs full-load memory walls", font=f_axis, fill=c_dim)
+
+        bx0 = px + 132
+        bar_w = 138
+        max_g = 50.0
+        # Subtle gridlines at 0, 25, 50 GiB
+        for tick in (0, 25, 50):
+            gx = int(round((bx0 + (tick / max_g) * bar_w) * S))
+            d.line((gx, (py + 52) * S, gx, (py + 236) * S), fill=c_grid, width=1 * S)
+            tl = f"{tick}G"
+            tb = d.textbbox((0, 0), tl, font=f_axis)
+            d.text((gx - (tb[2] - tb[0]) // 2, (py + 240) * S), tl, font=f_axis, fill=c_dim)
+
+        sections = [
+            ("QWEN4-35B-A3B (4K → 64K)", py + 52, [
+                ("inferrax (20G)",    18.14, 25.39, "inf",  "18.1–25.4G · 0.22s boot"),
+                ("Apple MLX",         20.48, 22.00, "mlx",  "20.5–22.0G · full load"),
+                ("LM Studio Splash",  22.52, 23.49, "lms",  "22.5–23.5G · 17–25s boot"),
+            ]),
+            ("MISTRAL 5 95B-A7B (46.6 GiB ON DISK)", py + 148, [
+                ("inferrax (19G)",    23.74, 28.14, "dflash", "23.7–28.1G · 3.6s · 0 swap"),
+                ("Apple MLX (oMLX)",  42.62, 42.62, "err",    "42.6G · +5.2G swap"),
+                ("LM Studio (oMLX)",  None,  None,  "err",    "REFUSED (48.9G > 37G cap)"),
+            ]),
+        ]
+        for sec_hdr, sy, rows in sections:
+            d.text(((px + 14) * S, sy * S), sec_hdr, font=f_axis, fill=c_dim)
+            for idx, (lbl, v_lo, v_hi, ck, note) in enumerate(rows):
+                ry = sy + 18 + idx * 24
+                d.text(((px + 14) * S, (ry + 2) * S), lbl, font=f_bar_lbl,
+                       fill=c_ink if lbl.startswith("inferrax") else c_dim)
+                if v_lo is None:
+                    d.rounded_rectangle((bx0 * S, (ry + 1) * S, (bx0 + bar_w) * S, (ry + 15) * S),
+                                        radius=3 * S, fill=hex_rgb(th["err_bg"]), outline=hex_rgb(th["err"]), width=1 * S)
+                    rt = "REFUSED AT 55%"
+                    tb = d.textbbox((0, 0), rt, font=f_pill)
+                    d.text((bx0 * S + (bar_w * S - (tb[2] - tb[0])) // 2, (ry + 2) * S),
+                           rt, font=f_pill, fill=hex_rgb(th["err"]))
+                else:
+                    d.rounded_rectangle((bx0 * S, (ry + 1) * S, (bx0 + bar_w) * S, (ry + 15) * S),
+                                        radius=3 * S, fill=c_track)
+                    col = hex_rgb(th[ck])
+                    w_hi = max(4.0, (v_hi / max_g) * bar_w)
+                    w_lo = max(4.0, (v_lo / max_g) * bar_w)
+                    if v_hi > v_lo:
+                        d.rounded_rectangle((bx0 * S, (ry + 1) * S, int(round((bx0 + w_hi) * S)), (ry + 15) * S),
+                                            radius=3 * S, fill=blend_rgb(c_card, col, 0.45))
+                    d.rounded_rectangle((bx0 * S, (ry + 1) * S, int(round((bx0 + w_lo) * S)), (ry + 15) * S),
+                                        radius=3 * S, fill=col)
+                d.text(((bx0 + bar_w + 8) * S, (ry + 2) * S), note, font=f_bar_dim,
+                       fill=hex_rgb(th["err"]) if ck == "err" else (c_ink if lbl.startswith("inferrax") else c_dim))
+
+        im.save(OUT / f"long-context-{mode}.png", optimize=True)
+
+
 if __name__ == "__main__":
-    build_speedup_gifs()
-    build_pipeline_pngs()
-    build_memory_pngs()
-    build_hud_gif()
-    build_kld_gifs()
+    import sys
+    only = sys.argv[1] if len(sys.argv) > 1 else None
+    if only == "long-context":
+        build_long_context_pngs()
+    else:
+        build_speedup_gifs()
+        build_pipeline_pngs()
+        build_memory_pngs()
+        build_hud_gif()
+        build_kld_gifs()
+        build_long_context_pngs()
     for p in sorted(OUT.glob("*")):
         if p.suffix in (".png", ".gif"):
             print(f"{p.name:24s} {p.stat().st_size / 1024:6.1f} KB")

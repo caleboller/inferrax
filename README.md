@@ -128,17 +128,24 @@ Measured on an **Apple M5 Max** (40-core GPU, 18-core CPU, 64 GiB unified memory
 
 ### Long-context prefill and decode (4K to 120K tokens, prefix cache disabled)
 
-**Qwen4-35B-A3B** (Sparse QSA) vs Apple MLX (`mlx-vlm` with external PLE, 256 MiB cache limit, 2048-token prefill chunks):
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/long-context-dark.png">
+    <img src="docs/long-context-light.png" alt="Long-context 4K to 120K prefill, decode, and peak memory comparison across inferrax, LM Studio (Splash 1.8.0 / oMLX 0.12.0), and Apple MLX on Qwen4-35B-A3B and Mistral 5 95B-A7B." width="880">
+  </picture>
+</p>
 
-| Prompt Tokens | Apple MLX `pp` / `tg` (`phys`) | **inferrax** `pp` / `tg` (`peak`) | **inferrax + DFlash2** `pp` / `tg` (`peak`) |
-| ---: | ---: | ---: | ---: |
-| 3,714 | 1,364 / 56.8 tok/s (20.48 GiB) | **2,775** / **84.3** tok/s (**18.14 GiB**) | **3,428** / **112.8** tok/s (18.69 GiB) |
-| 15,168 | 1,935 / 44.6 tok/s (20.37 GiB) | **2,847** / **99.6** tok/s (20.67 GiB) | **3,389** / **138.3** tok/s (21.20 GiB) |
-| 30,497 | 1,985 / 53.9 tok/s (21.09 GiB) | **3,075** / **97.5** tok/s (23.53 GiB) | **3,275** / **110.3** tok/s (24.24 GiB) |
-| 61,347 | 1,550 / 20.1 tok/s (22.00 GiB) | **3,075** / **87.2** tok/s (25.39 GiB) | **3,154** / **146.6** tok/s (25.89 GiB) |
-| 113,245 | *(not run)* | **2,766** / **97.9** tok/s (27.80 GiB, 0 B swap) | - |
+**Qwen4-35B-A3B** (Sparse QSA) vs Apple MLX (`mlx-vlm`) and LM Studio (`splash 1.8.0`, built-in DFlash2, `16.7-24.6 s` load vs `0.22 s` on `inferrax`):
 
-**Mistral 5 95B-A7B** (`--quant mxfp4 --expert-cache-mib 19456 --lookahead 4`, `0 B` swap across the full sweep):
+| Prompt Tokens | Apple MLX `pp` / `tg` | **inferrax** `pp` / `tg` (`peak`) | **inferrax + DFlash2** `pp` / `tg` (`peak`) | LM Studio Splash `pp` / `tg` (`phys`) |
+| ---: | ---: | ---: | ---: | ---: |
+| 3,714 | 1,364 / 56.8 | **2,775** / **84.3** (**18.14 GiB**) | **3,428** / **112.8** (18.69 GiB) | 4,979 / 262.0 (22.52 GiB) |
+| 15,168 | 1,935 / 44.6 | **2,847** / **99.6** (20.67 GiB) | **3,389** / **138.3** (21.20 GiB) | 4,350 / 178.8 |
+| 30,497 | 1,985 / 53.9 | **3,075** / **97.5** (23.53 GiB) | **3,275** / **110.3** (24.24 GiB) | 4,231 / 223.5 |
+| 61,347 | 1,550 / 20.1 | **3,075** / **87.2** (25.39 GiB) | **3,154** / **146.6** (25.89 GiB) | 3,588 / 212.3 (23.49 GiB) |
+| 113,245 | *(not run)* | **2,766** / **97.9** (27.80 GiB, 0 B swap) | - | 3,422 / 237.6 |
+
+**Mistral 5 95B-A7B** (`--quant mxfp4 --expert-cache-mib 19456 --lookahead 4`, `3.58 s` boot, `0 B` swap across the full sweep; LM Studio `omlx 0.12.0` refused to load at 55% because `48.88 GB > 37.02 GB` dynamic ceiling):
 `3,464` tok (`pp 1,437 / tg 40.8`, `23.74 GiB`) · `13,940` tok (`pp 1,537 / tg 66.6`, `24.38 GiB`) · `27,936` tok (`pp 1,557 / tg 58.2`, `24.94 GiB`) · `56,126` tok (`pp 1,585 / tg 52.4`, `26.06 GiB`) · `103,602` tok (`pp 1,532 / tg 59.4`, `28.14 GiB`).
 
 ### On-load quantization quality vs true BF16 (`mlx-community/Qwen3.5-9B-MLX-bf16`)
