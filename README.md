@@ -32,9 +32,13 @@ hf download mlx-community/Qwen3.5-9B-MLX-bf16
 ./target/release/inferrax serve /path/to/Mistral-Large-5-95B-A7B \
   --quant mxfp4 --expert-cache-mib 19456 --max-model-len 131072 --cc 4 --port 8085
 
-# Serve Qwen4-35B-A3B with MXFP4 DFlash2 speculative decoding (exact greedy parity)
+# Serve Qwen4-35B-A3B with MXFP4 DFlash2 speculative decoding + INT8 KV cache (up to 321 tok/s)
 ./target/release/inferrax serve /path/to/lmstudio-community/Qwen4-35B-A3B-MLX-4bit \
-  --draft /path/to/RadixArk/Qwen4-35B-A3B-Dflash2 --draft-format mxfp4 --cc 4 --port 8080
+  --draft /path/to/RadixArk/Qwen4-35B-A3B-Dflash2 --draft-format mxfp4 --kv-cache int8 --cc 4 --port 8080
+
+# Serve Inkling-2-Mini (looped mixed NVFP4+MXFP8 MoE) with INT8 KV (or --expert-cache-mib 8192 for 16 GiB Macs)
+./target/release/inferrax serve /path/to/lmstudio-community/Inkling-2-Mini-MLX-4bit \
+  --kv-cache int8 --expert-cache-mib 16384 --port 8080
 
 # Serve a dense BF16 checkpoint quantized on load to int8-row or nvfp4
 ./target/release/inferrax serve /path/to/Qwen3.5-9B-MLX-bf16 --quant nvfp4 --port 8080
@@ -107,10 +111,15 @@ With `--quant mxfp4 --expert-cache-mib 19456`, total peak `phys_footprint` stays
 Measured on an **Apple M5 Max** (40-core GPU, 18-core CPU, 64 GiB unified memory, macOS 27.3, Metal 4.1), release builds, greedy decoding, Mach `phys_footprint` peak memory. Compares **`inferrax v0.1.1`**, `inferrax v0.1.0`, **`mlx-rs`** (`OminiX-MLX`), **Apple MLX** (`mlx 0.32.5` / `omlx 0.8.8`), and **LM Studio** (`Splash 1.8.0` / `oMLX 0.12.0`). Full details, 4×16K concurrent shared-prefix numbers, 8-bit reference KLD, and reproduction commands are in **[BENCHMARKS.md](BENCHMARKS.md)** and [`benchmarks/compare.py`](benchmarks/compare.py).
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/v011-engines-dark.png">
-    <img src="docs/v011-engines-light.png" alt="Multi-engine benchmark comparison across inferrax v0.1.1, inferrax v0.1.0, mlx-rs (OminiX-MLX), Apple MLX 0.32.5, oMLX 0.8.8, and LM Studio." width="880">
-  </picture>
+  <img src="docs/editorial-qwen4.png" alt="Qwen4-35B-A3B benchmark card comparing Inferrax v0.1.1 (INT8 KV + DFlash2), LM Studio Splash, Inferrax v0.1.0, Apple MLX, and mlx-rs." width="840">
+</p>
+
+<p align="center">
+  <img src="docs/editorial-inkling2.png" alt="Inkling-2-Mini benchmark card comparing Inferrax v0.1.1 (INT8 KV, FP16 KV, and 8 GB bounded cap) against Apple MLX mlx_vlm." width="840">
+</p>
+
+<p align="center">
+  <img src="docs/editorial-mistral5.png" alt="Mistral 5 95B-A7B benchmark card comparing Inferrax v0.1.1 bounded residency against Apple MLX and LM Studio." width="840">
 </p>
 
 ### Short-prompt decode (41-token coding / 54-token chat, 128 output tokens)
@@ -123,7 +132,17 @@ Measured on an **Apple M5 Max** (40-core GPU, 18-core CPU, 64 GiB unified memory
 | Apple MLX (`mlx 0.32.5`, full load) | 81.5 tok/s | 55.4 ms | 84.9 tok/s | 65.4 ms | 19.72 GiB |
 | **inferrax** (ordinary greedy) | **182.8 tok/s** *(2.24×)* | 71.0 ms | **181.1 tok/s** *(2.13×)* | 88.2 ms | **11.0-12.5 GiB** |
 | LM Studio (`Splash 1.8.0` + DFlash2) | 258.4 tok/s | - | - | - | 22.52 GiB *(16.7-24.6s load)* |
-| **inferrax `v0.1.1` + DFlash2** (`mxfp4`, exact parity) | **264.0-288.0 tok/s** *(up to 3.53×)* | 74-84 ms | **227.5 tok/s** *(v0.1.0 idle)* | 92.7 ms | **12.5-13.0 GiB** *(0.22s load)* |
+| **inferrax `v0.1.1` + DFlash2** (`mxfp4`, FP16 KV) | **264.0-288.0 tok/s** *(up to 3.53×)* | 74-84 ms | **227.5 tok/s** *(v0.1.0 idle)* | 92.7 ms | **12.5-13.0 GiB** *(0.22s load)* |
+| **inferrax `v0.1.1` + DFlash2** (`--kv-cache int8`) | **320.6 tok/s** *(3.93× MLX / 1.24× LMS)* | 92.0 ms | **176.7 tok/s** | 114.9 ms | **19.0 GiB** *(10.6s 61K TTFT)* |
+
+**Inkling-2-Mini** (`lmstudio-community/Inkling-2-Mini-MLX-4bit`, 17.3 GiB looped 48-visit MoE, mixed NVFP4 + MXFP8; `0.0022`/`0.0043` KLD & `100.0%` Top-1 vs `mlx_vlm`):
+
+| Engine & Mode | Short Decode (128 tok) | 4K Decode (TTFT) | 16K Decode (TTFT) | Peak Memory (Short / 16K) | Swap |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Apple MLX (`mlx_vlm 0.8.3`, full load) | 43.3-43.5 tok/s | 40.6 tok/s (3.39 s) | 39.1 tok/s (11.51 s) | 17.0 / **46.0 GiB** | 0 B |
+| **inferrax `v0.1.1`** (FP16 KV, 16 GiB cap) | 43.8-44.7 tok/s | **55.1 tok/s** (3.90 s) | **48.6 tok/s** (18.79 s) | 17.0 / **20.0 GiB** | **0 B** |
+| **inferrax `v0.1.1`** (`--kv-cache int8`, 16 GiB cap) | **47.4-48.1 tok/s** | **54.5 tok/s** (3.90 s) | **47.7 tok/s** (18.98 s) | **16.0 / 18.0 GiB** *(2.56× less RAM)* | **0 B** |
+| **inferrax `v0.1.1`** (`--kv-cache int8`, 8 GiB cap) | 25.6-26.1 tok/s | 26.6 tok/s (8.25 s) | — | **10.0 GiB** *(11.0 GiB @ 4K)* | **0 B** |
 
 **Mistral 5 95B-A7B** (MoE + MTP, 46.55 GiB on disk):
 
@@ -187,11 +206,15 @@ Measured with [`examples/quant_kld.rs`](examples/quant_kld.rs) over 261 full-voc
 
 | Architecture | Execution path | Context, vision & speculation |
 | --- | --- | --- |
+| **Inkling-2 & Inkling-2-Mini** (`inkling2*`, `inkling2_loop*`) | Built on shared modular `ops` layer (`OpsTape`, Metal 4.1 NAX grouped MoE + Metal 3.2 fallback): looped 3-pass core, mixed NVFP4 + MXFP8 + Affine 4-bit MoE, sliding + global banded rel-bias attention with sinks & sigmoid gates, static/dynamic k=4 short convs, Block AttentionResidual, loop MessageControllers | Up to **131,072** tokens; FP16 & **INT8 KV**; bounded SLRU expert caps down to **10 GiB** (`0 B` swap) |
 | **Mistral Large 5** (`mistral_large5`) | Metal 4.1 NAX & Metal 3 prefill/decode: 3-stream wide residual, multi-step GDP, sparse-indexer MQA, clamped squared-ReLU MoE (including 2-bit routed experts) | Up to **131,072** tokens (DSA sparse indexer); native **MTP** |
-| **Qwen4 MoE** (`qwen4_moe_text`) | 4-stream hyperconnections, sharded n-gram PLE, hybrid GatedDeltaNet + GQA, routed/shared MoE | Up to **1M** config limit via **Sparse QSA** (tested to 120K); **native ViT + 3D MRoPE**; **DFlash2** |
+| **Qwen4 MoE** (`qwen4_moe_text`) | 4-stream hyperconnections, sharded n-gram PLE, hybrid GatedDeltaNet + GQA, routed/shared MoE | Up to **1M** config limit via **Sparse QSA** (tested to 120K); FP16 & **INT8 KV**; **native ViT + 3D MRoPE**; **DFlash2** |
 | **Qwen3.5 / Qwen3-Next** (`qwen3_5*`, `qwen3_next`) | Metal 4.1 single-CB execution (BF16, 8-bit, 4-bit, and Walsh-Hadamard 2-bit NAX prefill) | Dense BF16/quantized and hybrid MoE; **native ViT + 3D MRoPE** |
 
 ## Repository layout
+
+- `src/ops.rs`, `native/ops.{metal,inc}` - reusable, model-agnostic single-CB GPU primitives (`OpsTape`: norms, static/dynamic short convs, Block AttentionResidual, unified FP16/INT8 FlashAttention, Metal 4.1 NAX & Metal 3.2 grouped/decode MoE across NVFP4/MXFP8/Affine4) so new architectures compose existing optimized kernels instead of rewriting GEMM/MoE/Attention from scratch.
+- `src/inkling2.rs` - modular Inkling-2 and Inkling-2-Mini decoder composed on `src/ops.rs`.
 
 - `src/quant.rs`, `native/quant.{metal,inc}` - 12-format weight quantization, dynamic activation quant, Metal 4.1 NAX and 4-row SIMD kernels.
 - `src/vision.rs`, `native/vision.{metal,m}` - Apple `ImageIO`/`CoreGraphics` image decode, single-CB Metal ViT encoder, and 3D interleaved MRoPE.

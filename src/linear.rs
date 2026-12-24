@@ -336,6 +336,19 @@ impl NativeProjection {
     pub(crate) fn is_packed(&self) -> bool {
         !self.packed.is_null()
     }
+
+    /// Raw GPU buffer + byte offset for packed dense BF16 weights (`bits == 0, format == 2`).
+    pub(crate) fn bf16_dense_raw(&self) -> Option<(*mut c_void, u64, usize, usize)> {
+        if !self.packed.is_null()
+            && self.layout.bits == 0
+            && self.layout.format == 2
+            && self.layout.quant_fmt == 0
+        {
+            Some((self.packed, self.packed_offset as u64, self.rows, self.layout.cols as usize))
+        } else {
+            None
+        }
+    }
 }
 
 unsafe extern "C" {
@@ -478,7 +491,8 @@ impl Linear {
             include_str!("../native/attention.metal"), "\n", include_str!("../native/hyper.metal"), "\n",
             include_str!("../native/resident_moe.metal"), "\n", include_str!("../native/quant.metal"), "\n",
             include_str!("../native/dflash2.metal"), "\n", include_str!("../native/prefill.metal"), "\n",
-            include_str!("../native/mistral5.metal"), "\n", include_str!("../native/qwen35.metal"), "\0");
+            include_str!("../native/mistral5.metal"), "\n", include_str!("../native/qwen35.metal"), "\n",
+            include_str!("../native/ops.metal"), "\0");
         let mut error = [0_u8; 4096];
         // SAFETY: the source is NUL-terminated and the error buffer is writable.
         let handle = unsafe {

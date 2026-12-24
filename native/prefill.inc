@@ -223,6 +223,7 @@ enum { PrefillSlabMax = 2048, PrefillMaxSlots = 69632 };
     id<MTLComputePipelineState> pso_delta_gate_h;
     id<MTLComputePipelineState> pso_gqa_prepare;
     id<MTLComputePipelineState> pso_gqa_prepare_mrope;
+    id<MTLComputePipelineState> pso_kv_int8_to_half;
     id<MTLComputePipelineState> pso_gqa_flash_nax;
     id<MTLComputePipelineState> pso_qsa_prepare_qk;
     id<MTLComputePipelineState> pso_qsa_prepare_qk_mrope;
@@ -317,6 +318,7 @@ static bool prefill_ensure_psos(EmlxLinear *linear, EmlxPrefillArena *a) {
     a->pso_delta_gate_h      = prefill_pso(dev, safe, @"prefill_delta_gate_h");
     a->pso_gqa_prepare       = prefill_pso(dev, safe, @"prefill_gqa_prepare");
     a->pso_gqa_prepare_mrope = prefill_pso(dev, safe, @"prefill_gqa_prepare_mrope");
+    a->pso_kv_int8_to_half   = prefill_pso(dev, safe, @"prefill_kv_int8_to_half");
     a->pso_gqa_flash_nax     = prefill_pso(dev, fast, @"prefill_gqa_flash_nax");
     a->pso_qsa_prepare_qk    = prefill_pso(dev, safe, @"qsa_prepare_qk");
     a->pso_qsa_prepare_qk_mrope = prefill_pso(dev, safe, @"qsa_prepare_qk_mrope");
@@ -826,9 +828,7 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
         size_t target_toks = MAX(need_toks + 256u, (size_t)desc->kv_reserve_toks);
         id<MTLBuffer> old_mem = *desc->attn_state ? (__bridge id<MTLBuffer>)*desc->attn_state : nil;
         if (desc->shape.conv == 0) {
-            size_t kv_stride = 2u * (size_t)desc->shape.nk * (size_t)desc->shape.dk;
-            size_t elem_bytes = (desc->shape.gate == 2u) ? sizeof(uint16_t) : sizeof(float);
-            size_t need_bytes = need_toks * kv_stride * elem_bytes;
+            size_t need_bytes = need_toks * gqa_kv_token_bytes(desc->shape);
             if (!old_mem || old_mem.length < need_bytes) {
                 size_t cap_toks = 256u;
                 while (cap_toks < target_toks) cap_toks <<= 1;
@@ -978,12 +978,27 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
                 a->kv_h = prefill_alloc(dev, a->kv_h, total_kv_rows * kv_stride * sizeof(uint16_t), MTLResourceStorageModePrivate);
                 kv_half_buf = a->kv_h;
                 if (desc->shape.pos > 0) {
-                    uint32_t n4 = (uint32_t)(((size_t)desc->shape.pos * kv_stride) >> 2);
-                    [enc setComputePipelineState:a->pso_f32_to_half_bulk];
-                    [enc setBuffer:mem offset:0 atIndex:0];
-                    [enc setBuffer:a->kv_h offset:0 atIndex:1];
-                    [enc setBytes:&n4 length:sizeof(n4) atIndex:2];
-                    [enc dispatchThreadgroups:MTLSizeMake((n4 + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    if (desc->shape.gate == 3u && a->pso_kv_int8_to_half) {
+                        uint32_t dims[4] = {
+                            desc->shape.pos,
+                            desc->shape.nk,
+                            desc->shape.dk,
+                            (uint32_t)gqa_kv_token_bytes(desc->shape),
+                        };
+                        [enc setComputePipelineState:a->pso_kv_int8_to_half];
+                        [enc setBuffer:mem offset:0 atIndex:0];
+                        [enc setBuffer:a->kv_h offset:0 atIndex:1];
+                        [enc setBytes:dims length:sizeof(dims) atIndex:2];
+                        [enc dispatchThreadgroups:MTLSizeMake(desc->shape.nk, desc->shape.pos, 1)
+                            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    } else {
+                        uint32_t n4 = (uint32_t)(((size_t)desc->shape.pos * kv_stride) >> 2);
+                        [enc setComputePipelineState:a->pso_f32_to_half_bulk];
+                        [enc setBuffer:mem offset:0 atIndex:0];
+                        [enc setBuffer:a->kv_h offset:0 atIndex:1];
+                        [enc setBytes:&n4 length:sizeof(n4) atIndex:2];
+                        [enc dispatchThreadgroups:MTLSizeMake((n4 + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    }
                 }
             }
         }
@@ -1431,7 +1446,7 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
                 bool qsa_nax_allowed = (!qn_env || qn_env[0] != '0');
                 uint32_t ratio = (s.nk > 0 && (s.heads % s.nk) == 0) ? (s.heads / s.nk) : 1u;
                 bool slab_use_union4 = (slab_sparse && qsa_nax_allowed &&
-                                        s.gate == 2u && s.dk == 256u && desc->qsa.compress_ratio == 4u &&
+                                        (s.gate == 2u || s.gate == 3u) && s.dk == 256u && desc->qsa.compress_ratio == 4u &&
                                         ratio == 8u && desc->qsa.block_topk <= 512u &&
                                         a->pso_qsa_union_blocks != nil && a->pso_gqa_qsa_union_nax != nil);
                 uint32_t q_grp = slab_use_union4 ? 16u : (((ratio % 8u) == 0) ? 8u : ((ratio % 4u) == 0) ? 4u : 1u);
@@ -1472,9 +1487,15 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
                     size_t qk_h_row_bytes = qk_row_bytes / 2u;
                     size_t q_row_bytes = (size_t)2u * s.heads * s.dk * sizeof(float);
                     size_t out_row_bytes = (size_t)s.heads * s.dk * sizeof(float);
-                    bool use_kv_shared = (s.gate == 2u && s.dk == 256u && qsa.compress_ratio == 4u &&
+                    bool use_kv_shared = ((s.gate == 2u || s.gate == 3u) && s.dk == 256u && qsa.compress_ratio == 4u &&
                                           s.nk > 0u && (s.heads % s.nk) == 0u && (s.heads / s.nk) <= 8u &&
                                           a->pso_gqa_qsa_sparse_kv != nil);
+                    AttentionShape s_qsa = s;
+                    id<MTLBuffer> qsa_kv_buf = mem;
+                    if (s.gate == 3u) {
+                        s_qsa.gate = 2u;
+                        qsa_kv_buf = kv_half_buf;
+                    }
                     bool use_score_nax = (qsa.head_dim == 128u && a->pso_qsa_score_nax != nil);
                     bool use_union_all = false;
                     if (slab_use_union4 && (qsa_sub_chunk % 4u) == 0u) {
@@ -1558,10 +1579,10 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
                                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
                             [enc setComputePipelineState:a->pso_gqa_qsa_union_nax];
-                            [enc setBytes:&s length:sizeof(s) atIndex:0];
+                            [enc setBytes:&s_qsa length:sizeof(s_qsa) atIndex:0];
                             [enc setBytes:&qsa length:sizeof(qsa) atIndex:1];
                             [enc setBytes:&uqp length:sizeof(uqp) atIndex:2];
-                            [enc setBuffer:mem offset:0 atIndex:3];
+                            [enc setBuffer:qsa_kv_buf offset:0 atIndex:3];
                             [enc setBuffer:a->q_h offset:0 atIndex:4];
                             [enc setBuffer:a->qkv offset:(size_t)sub * q_row_bytes atIndex:5];
                             [enc setBuffer:a->qsa_union_blks offset:0 atIndex:6];
@@ -1574,10 +1595,10 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
                                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                         } else if (qsa_nax_allowed && use_kv_shared && a->pso_gqa_qsa_sparse_nax != nil) {
                             [enc setComputePipelineState:a->pso_gqa_qsa_sparse_nax];
-                            [enc setBytes:&s length:sizeof(s) atIndex:0];
+                            [enc setBytes:&s_qsa length:sizeof(s_qsa) atIndex:0];
                             [enc setBytes:&qsa length:sizeof(qsa) atIndex:1];
                             [enc setBytes:&qp length:sizeof(qp) atIndex:2];
-                            [enc setBuffer:mem offset:0 atIndex:3];
+                            [enc setBuffer:qsa_kv_buf offset:0 atIndex:3];
                             [enc setBuffer:a->qkv offset:(size_t)sub * q_row_bytes atIndex:4];
                             [enc setBuffer:a->qsa_sel_blocks offset:0 atIndex:5];
                             [enc setBuffer:a->attn_out offset:(size_t)sub * out_row_bytes atIndex:6];
@@ -1587,10 +1608,10 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
                         } else if (use_kv_shared) {
                             uint32_t g_ratio = s.heads / s.nk;
                             [enc setComputePipelineState:a->pso_gqa_qsa_sparse_kv];
-                            [enc setBytes:&s length:sizeof(s) atIndex:0];
+                            [enc setBytes:&s_qsa length:sizeof(s_qsa) atIndex:0];
                             [enc setBytes:&qsa length:sizeof(qsa) atIndex:1];
                             [enc setBytes:&qp length:sizeof(qp) atIndex:2];
-                            [enc setBuffer:mem offset:0 atIndex:3];
+                            [enc setBuffer:qsa_kv_buf offset:0 atIndex:3];
                             [enc setBuffer:a->qkv offset:(size_t)sub * q_row_bytes atIndex:4];
                             [enc setBuffer:a->qsa_sel_blocks offset:0 atIndex:5];
                             [enc setBuffer:a->attn_out offset:(size_t)sub * out_row_bytes atIndex:6];
@@ -1599,10 +1620,10 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
                                 threadsPerThreadgroup:MTLSizeMake((size_t)g_ratio * SimdWidth, 1, 1)];
                         } else {
                             [enc setComputePipelineState:a->pso_gqa_qsa_sparse_attn];
-                            [enc setBytes:&s length:sizeof(s) atIndex:0];
+                            [enc setBytes:&s_qsa length:sizeof(s_qsa) atIndex:0];
                             [enc setBytes:&qsa length:sizeof(qsa) atIndex:1];
                             [enc setBytes:&qp length:sizeof(qp) atIndex:2];
-                            [enc setBuffer:mem offset:0 atIndex:3];
+                            [enc setBuffer:qsa_kv_buf offset:0 atIndex:3];
                             [enc setBuffer:a->qkv offset:(size_t)sub * q_row_bytes atIndex:4];
                             [enc setBuffer:a->qsa_sel_blocks offset:0 atIndex:5];
                             [enc setBuffer:a->attn_out offset:(size_t)sub * out_row_bytes atIndex:6];

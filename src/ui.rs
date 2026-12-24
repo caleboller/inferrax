@@ -1714,7 +1714,7 @@ pub fn print_subcommand_help(cmd: &str) {
             s.push_str(&flag("--lookahead <N>", "Max draft window (0..15)"));
             s.push_str(&flag("--shared-cache-mib <MIB>", "Shared GPU weight cache budget (default: auto)"));
             s.push_str(&flag("--expert-cache-mib <MIB>", "Bounded MoE expert cache budget (default: auto)"));
-            s.push_str(&flag("--kv-cache <fp16|fp32>", "GQA KV cache precision (default: fp16)"));
+            s.push_str(&flag("--kv-cache <fp16|int8|fp32>", "GQA KV cache precision (default: fp16; int8 halves KV RAM/BW)"));
             s.push_str(&flag("--prefix-cache-entries <N>", "Warm GPU prefix-cache slots (default: 4, 0 disables)"));
             s.push_str(&flag("--thinking <LEVEL>", "Default reasoning effort: off, low, high, xhigh (default: high)"));
             s.push('\n');
@@ -1742,7 +1742,7 @@ pub fn print_subcommand_help(cmd: &str) {
             s.push_str(&flag("--max-tokens <N>", "Max generated tokens per turn (default: 2048)"));
             s.push_str(&flag("--shared-cache-mib <MIB>", "Shared GPU weight cache (default: auto)"));
             s.push_str(&flag("--expert-cache-mib <MIB>", "MoE expert cache budget (default: auto)"));
-            s.push_str(&flag("--kv-cache <fp16|fp32>", "GQA KV cache precision (default: fp16)"));
+            s.push_str(&flag("--kv-cache <fp16|int8|fp32>", "GQA KV cache precision (default: fp16; int8 halves KV RAM/BW)"));
             s.push('\n');
             s.push_str(&format!("  {} {}\n", st.magenta_bold("◢"), st.indigo_bold("SLASH COMMANDS IN CHAT")));
             s.push_str(&flag("/think <off|low|high|xhigh>", "Switch reasoning mode on the fly"));

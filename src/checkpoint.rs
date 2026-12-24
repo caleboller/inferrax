@@ -41,6 +41,7 @@ struct NativeQuantLayout {
     cols: usize,
     scales: (usize, Range<usize>),
     tensor_scale: f32,
+    expert_scales: Vec<f32>,
 }
 
 // Store only the validated locations, never a borrow into the checkpoint or
@@ -51,6 +52,33 @@ struct AffineLayout {
     dtype: Dtype,
     scales: (usize, Range<usize>),
     biases: (usize, Range<usize>),
+}
+
+/// KV cache storage precision for GQA / attention layers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvCacheMode {
+    Fp32,
+    Fp16,
+    Int8,
+}
+
+impl KvCacheMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Fp32 => "fp32",
+            Self::Fp16 => "fp16",
+            Self::Int8 => "int8",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "fp16" | "f16" | "half" => Ok(Self::Fp16),
+            "fp32" | "f32" | "float" => Ok(Self::Fp32),
+            "int8" | "i8" | "q8" => Ok(Self::Int8),
+            _ => Err(format!("invalid --kv-cache value: {s} (expected fp16, fp32, or int8)")),
+        }
+    }
 }
 
 /// The files in a checkpoint directory must remain unchanged while it is open.
@@ -69,7 +97,7 @@ pub struct Checkpoint {
     shared_used: Cell<usize>,
     shared_id: u64,
     shared_generation: u64,
-    kv_fp16: bool,
+    kv_cache: KvCacheMode,
     target_quant: Option<QuantFormat>,
     quant_lm_head: bool,
     act_quant: ActQuantMode,
@@ -250,19 +278,26 @@ impl Checkpoint {
             shards, sources, prefetched_pages: RefCell::new(Vec::new()), experts: None, prism, gpu: OnceCell::new(),
             shared_budget: 0, shared_used: Cell::new(0),
             shared_id: NEXT_SHARED_ID.fetch_add(1, Ordering::Relaxed), shared_generation: 0,
-            kv_fp16: false, target_quant: None, quant_lm_head: false, act_quant: ActQuantMode::Auto })
+            kv_cache: KvCacheMode::Fp32, target_quant: None, quant_lm_head: false, act_quant: ActQuantMode::Auto })
     }
+
+    /// Configure GQA / attention KV cache precision (`Fp32`, `Fp16`, or `Int8`).
+    pub fn set_kv_cache(&mut self, mode: KvCacheMode) {
+        if self.kv_cache != mode {
+            *self.qwen4_template.borrow_mut() = None;
+            self.kv_cache = mode;
+        }
+    }
+
+    pub fn kv_cache(&self) -> KvCacheMode { self.kv_cache }
 
     /// Store GQA KV caches in FP16 (`half`) instead of FP32, halving KV memory
     /// and long-context attention bandwidth while keeping softmax and accumulation in FP32.
     pub fn set_kv_fp16(&mut self, enabled: bool) {
-        if self.kv_fp16 != enabled {
-            *self.qwen4_template.borrow_mut() = None;
-            self.kv_fp16 = enabled;
-        }
+        self.set_kv_cache(if enabled { KvCacheMode::Fp16 } else { KvCacheMode::Fp32 });
     }
 
-    pub fn kv_fp16(&self) -> bool { self.kv_fp16 }
+    pub fn kv_fp16(&self) -> bool { self.kv_cache != KvCacheMode::Fp32 }
 
     /// Quantize eligible target-model shared/dense projections at load time into `fmt`
     /// (e.g. `QuantFormat::NvFp4`, `MxFp4`, `Int8Row`, `Int4Row`). `None` uses on-disk format.
@@ -696,10 +731,13 @@ impl Checkpoint {
             // Check for native on-disk NVFP4 / MXFP4 / MXFP8 SafeTensors checkpoints first.
             if let Some(nq) = self.try_native_quant_layout(base, t, cols)? {
                 matrix.width = nq.cols;
+                let scale = expert
+                    .and_then(|ei| nq.expert_scales.get(ei).copied())
+                    .unwrap_or(nq.tensor_scale);
                 matrix.native_quant = Some(NativeQuant {
                     format: nq.format,
                     scales: part(nq.scales.0, &nq.scales.1),
-                    tensor_scale: nq.tensor_scale,
+                    tensor_scale: scale,
                 });
                 return Ok(matrix);
             }
@@ -785,17 +823,25 @@ impl Checkpoint {
             ));
         }
         let mut tensor_scale = 1.0f32;
+        let mut expert_scales = Vec::new();
         if fmt == QuantFormat::NvFp4 {
-            for suffix in ["tensor_scale", "weight_scale_2", "global_scale"] {
+            for (suffix, invert) in [
+                ("weight_scale_2", false),
+                ("tensor_scale", false),
+                ("weight_global_scale", true),
+                ("global_scale", true),
+            ] {
                 let sname = format!("{base}.{suffix}");
                 if let Some(&sid) = self.entry_index.get(&sname) {
                     let se = &self.entries[sid];
                     let v = floats(se.dtype, self.data(se))?;
-                    if let Some(&first) = v.first() {
-                        if first > 0.0 && first.is_finite() {
-                            tensor_scale = first;
-                            break;
+                    if !v.is_empty() && v.iter().all(|&x| x > 0.0 && x.is_finite()) {
+                        let mapped: Vec<f32> = v.iter().map(|&x| if invert { 1.0 / x } else { x }).collect();
+                        tensor_scale = mapped[0];
+                        if t.shape.len() == 3 && mapped.len() == t.shape[0] {
+                            expert_scales = mapped;
                         }
+                        break;
                     }
                 }
             }
@@ -805,6 +851,7 @@ impl Checkpoint {
             cols,
             scales: (scales.shard, scales.range.clone()),
             tensor_scale,
+            expert_scales,
         };
         Ok(Some(t.native_quant.get_or_init(|| Box::new(layout))))
     }
@@ -1165,6 +1212,26 @@ impl Checkpoint {
         self.projection_matrix_entry(entry, matrix, base, expert)
     }
 
+    /// Resolve a raw 2D weight tensor whose safetensors key does not end in `.weight`
+    /// (e.g. `mlp.gate_weight`, `controllers.*.down_weight`) and pack/cache it on GPU.
+    pub(crate) fn raw_projection_matrix(&self, full_name: &str) -> Result<Matrix<'_>, String> {
+        let entry = self.entry(full_name)?;
+        let matrix = self.matrix_entry(entry, full_name, None)?;
+        self.projection_matrix_entry(entry, matrix, full_name, None)
+    }
+
+    /// Pack and return a GPU-ready `NativeProjection` for `<base>.weight`.
+    pub(crate) fn native_projection(&self, base: &str) -> Result<crate::linear::NativeProjection, String> {
+        let m = self.projection_matrix(base, None)?;
+        crate::linear::NativeProjection::matrix(&m)
+    }
+
+    /// Pack and return a GPU-ready `NativeProjection` for a raw 2D tensor key.
+    pub(crate) fn raw_native_projection(&self, full_name: &str) -> Result<crate::linear::NativeProjection, String> {
+        let m = self.raw_projection_matrix(full_name)?;
+        crate::linear::NativeProjection::matrix(&m)
+    }
+
     pub(crate) fn projection_matrix_by_id(&self, id: usize, base: &str) -> Result<Matrix<'_>, String> {
         let entry = &self.entries[id];
         let matrix = self.matrix_entry(entry, base, None)?;
@@ -1260,9 +1327,126 @@ impl Checkpoint {
         if let Some(q) = m.affine {
             add("scales", q.scales.len())?;
             add("biases", q.biases.len())?;
+        } else if let Some(nq) = m.native_quant {
+            add("scales", nq.scales.len())?;
         }
         let lanes = m.affine.is_some_and(|q| q.lane_packed(m.width));
         cache.borrow_mut().schedule(base, index, ranges, Some((self.gpu()?, lanes)))
+    }
+
+    /// Check if ALL `n_experts` of a 3-projection (`gate`/`up`/`down`) MoE layer are already
+    /// resident in slabbed Metal memory. Enables 1-command-buffer / 1-wait decode across all layers.
+    pub(crate) fn try_all_experts_resident_vec(
+        &self,
+        switch_names: &[String; 3],
+        n_experts: usize,
+        expected_bytes: [u32; 3],
+    ) -> Option<(Vec<[u64; 3]>, Vec<*mut std::ffi::c_void>)> {
+        let cache = self.experts.as_ref()?;
+        let rw = cache.borrow();
+        if !rw.slab_enabled() || n_experts > crate::experts::MAX_RESIDENT_EXPERTS {
+            return None;
+        }
+        let tg = rw.ready_addrs(&switch_names[0])?;
+        let tu = rw.ready_addrs(&switch_names[1])?;
+        let td = rw.ready_addrs(&switch_names[2])?;
+        let mut addrs = Vec::with_capacity(n_experts);
+        for id in 0..n_experts {
+            let (g, gl) = tg[id];
+            let (u, ul) = tu[id];
+            let (d, dl) = td[id];
+            if g == 0 || u == 0 || d == 0
+                || gl != expected_bytes[0] || ul != expected_bytes[1] || dl != expected_bytes[2]
+            {
+                return None;
+            }
+            addrs.push([g, u, d]);
+        }
+        Some((addrs, rw.slab_handles().to_vec()))
+    }
+
+    /// Bulk-ensure `unique_ids` experts of a 3-projection MoE layer (up to 512 experts,
+    /// supporting NVFP4, MXFP8, and affine 4-bit) are resident in slab-backed Metal memory.
+    pub(crate) fn ensure_experts_resident_vec(
+        &self,
+        switch_names: &[String; 3],
+        n_experts: usize,
+        unique_ids: &[u32],
+        hot_ids: &[u32],
+        expected_bytes: [u32; 3],
+    ) -> Result<(Vec<[u64; 3]>, Vec<*mut std::ffi::c_void>), String> {
+        let Some(cache) = &self.experts else {
+            return Err("routed MoE requires an active expert cache".into());
+        };
+        if !cache.borrow().slab_enabled() {
+            return Err("expert cache slabs unavailable".into());
+        }
+        if n_experts > crate::experts::MAX_RESIDENT_EXPERTS {
+            return Err(format!("expert count {n_experts} exceeds {}", crate::experts::MAX_RESIDENT_EXPERTS));
+        }
+        for attempt in 0..2 {
+            let mut missing: Vec<(usize, usize)> = Vec::new();
+            {
+                let mut rw = cache.borrow_mut();
+                for &id_u32 in unique_ids {
+                    let id = id_u32 as usize;
+                    for (j, name) in switch_names.iter().enumerate() {
+                        let ready = rw
+                            .ready_addrs(name)
+                            .is_some_and(|arr| arr[id].0 != 0 && arr[id].1 == expected_bytes[j]);
+                        if ready {
+                            if attempt == 0 {
+                                let _ = rw.get_scan(name, id)?;
+                            }
+                        } else {
+                            missing.push((j, id));
+                        }
+                    }
+                }
+            }
+            if missing.is_empty() {
+                break;
+            }
+            const PIPE: usize = 64;
+            let mut scheduled = 0usize;
+            for resolve_idx in 0..missing.len() {
+                while scheduled < missing.len() && scheduled < resolve_idx + PIPE {
+                    let (j, id) = missing[scheduled];
+                    self.prefetch_expert(&switch_names[j], id)?;
+                    scheduled += 1;
+                }
+                let (j, id) = missing[resolve_idx];
+                let _ = cache.borrow_mut().get(&switch_names[j], id)?;
+            }
+        }
+        if !hot_ids.is_empty() {
+            let mut rw = cache.borrow_mut();
+            for &id_u32 in hot_ids {
+                let id = id_u32 as usize;
+                for name in switch_names {
+                    rw.promote_hot(name, id);
+                }
+            }
+        }
+        let rw = cache.borrow();
+        let tg = rw.ready_addrs(&switch_names[0]).ok_or("missing gate ready_addrs")?;
+        let tu = rw.ready_addrs(&switch_names[1]).ok_or("missing up ready_addrs")?;
+        let td = rw.ready_addrs(&switch_names[2]).ok_or("missing down ready_addrs")?;
+        let mut addrs = vec![[0u64; 3]; n_experts];
+        for &id_u32 in unique_ids {
+            let id = id_u32 as usize;
+            let (g, gl) = tg[id];
+            let (u, ul) = tu[id];
+            let (d, dl) = td[id];
+            if g == 0 || u == 0 || d == 0
+                || gl != expected_bytes[0] || ul != expected_bytes[1] || dl != expected_bytes[2]
+            {
+                return Err(format!("expert {id} incomplete after bulk load"));
+            }
+            addrs[id] = [g, u, d];
+        }
+        let slabs = rw.slab_handles().to_vec();
+        Ok((addrs, slabs))
     }
 
     /// Bulk-ensure all `unique_ids` experts of `switch_names` (gate/up/down) are resident
@@ -1588,8 +1772,27 @@ impl Checkpoint {
         let mut total = m.data.len();
         if let Some(q) = m.affine {
             total += q.scales.len() + q.biases.len();
+        } else if let Some(nq) = m.native_quant {
+            total += nq.scales.len();
         }
         u32::try_from(total).map_err(|_| format!("{base}: expert plane exceeds u32"))
+    }
+
+    /// Return `(QuantFormat, per_expert_scales)` for native NVFP4 / MXFP8 / MXFP4 stacked experts.
+    pub(crate) fn expert_native_quant_spec(&self, base: &str) -> Result<Option<(QuantFormat, Vec<f32>)>, String> {
+        let (t, m) = self.matrix(base, Some(0))?;
+        let Some(nq) = m.native_quant else { return Ok(None) };
+        let n = t.shape[0];
+        let scales = if let Some(layout) = t.native_quant.get() {
+            if layout.expert_scales.len() == n {
+                layout.expert_scales.clone()
+            } else {
+                vec![layout.tensor_scale; n]
+            }
+        } else {
+            vec![nq.tensor_scale; n]
+        };
+        Ok(Some((nq.format, scales)))
     }
 
     pub(crate) fn expert_affine_spec(&self, base: &str) -> Result<Option<(usize, usize, Dtype)>, String> {

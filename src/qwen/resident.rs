@@ -92,7 +92,13 @@ impl Block {
                 };
                 (names, Shape {
                     nk: config.nk as u32, heads: config.nq as u32, dk: config.d as u32, dv: config.d as u32,
-                    conv: 0, gate: if c.kv_fp16() { 2 } else { 1 }, rotary: config.rotary as u32, pos: 0,
+                    conv: 0,
+                    gate: match c.kv_cache() {
+                        crate::checkpoint::KvCacheMode::Fp32 => 1,
+                        crate::checkpoint::KvCacheMode::Fp16 => 2,
+                        crate::checkpoint::KvCacheMode::Int8 => 3,
+                    },
+                    rotary: config.rotary as u32, pos: 0,
                     eps: config.eps, theta: config.theta, offset: 0., rope_delta: 0,
                 }, qsa)
             }

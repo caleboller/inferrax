@@ -59,8 +59,8 @@ pub struct ServerConfig {
     pub default_thinking: String,
     /// Number of finished GPU decoder states kept warm for multi-turn prefix cache hits (`0` disables).
     pub prefix_cache_entries: usize,
-    /// Store GQA KV caches in FP16 (`half`, 2x smaller & faster at long context) instead of FP32.
-    pub kv_fp16: bool,
+    /// KV cache storage precision (`Fp16`, `Int8`, or `Fp32`).
+    pub kv_cache: crate::KvCacheMode,
     /// Optional target-model weight quantization format (`--quant` / `--model-format`).
     pub target_quant: Option<QuantFormat>,
     /// Dynamic activation quantization mode (`--act-quant`).
@@ -155,6 +155,10 @@ pub fn recommended_cache_budgets(model: &Checkpoint) -> (usize, usize) {
     let low_ram = host_gib > 0 && host_gib < 40;
     let shared_bytes = if model_type == "mistral_large5" {
         if low_ram { 4096 << 20 } else { 6144 << 20 }
+    } else if matches!(model_type, "inkling2" | "inkling2_text") {
+        if low_ram { 3072 << 20 } else { 4096 << 20 }
+    } else if matches!(model_type, "inkling2_loop" | "inkling2_loop_text") {
+        2048 << 20
     } else if matches!(model_type, "qwen3_5_text" | "qwen3_5") {
         if low_ram { 6144 << 20 } else { 10240 << 20 }
     } else if qwen4_wide_shared {
@@ -194,7 +198,7 @@ impl ServerConfig {
             draft_clip: None,
             default_thinking: "high".to_owned(),
             prefix_cache_entries: 4,
-            kv_fp16: true,
+            kv_cache: crate::KvCacheMode::Fp16,
             target_quant: None,
             act_quant: ActQuantMode::Auto,
             log_requests: false,
@@ -249,6 +253,7 @@ impl ChatFormatter {
             TemplateKind::Qwen35 => "qwen35",
             TemplateKind::ChatMl => "chatml",
             TemplateKind::Mistral => "mistral",
+            TemplateKind::Inkling2 => "inkling2",
             TemplateKind::Raw => "raw",
         }
     }
@@ -316,6 +321,7 @@ enum TemplateKind {
     Qwen35,
     ChatMl,
     Mistral,
+    Inkling2,
     Raw,
 }
 
@@ -344,6 +350,16 @@ struct ChatTokenizer {
     mistral_tool_calls: Option<u32>,
     mistral_tool_results_open: Option<u32>,
     mistral_tool_results_close: Option<u32>,
+    ink_msg_sys: Option<u32>,
+    ink_msg_user: Option<u32>,
+    ink_msg_model: Option<u32>,
+    ink_msg_tool: Option<u32>,
+    ink_end_msg: Option<u32>,
+    ink_end_sampling: Option<u32>,
+    ink_content_text: Option<u32>,
+    ink_content_thinking: Option<u32>,
+    ink_content_xml: Option<u32>,
+    ink_content_tool_json: Option<u32>,
 }
 
 impl ChatTokenizer {
@@ -389,8 +405,26 @@ impl ChatTokenizer {
         let mistral_tool_calls = tokenizer.token_to_id("[TOOL_CALLS]");
         let mistral_tool_results_open = tokenizer.token_to_id("[TOOL_RESULTS]");
         let mistral_tool_results_close = tokenizer.token_to_id("[/TOOL_RESULTS]");
+        let ink_msg_sys = tokenizer.token_to_id("<|message_system|>");
+        let ink_msg_user = tokenizer.token_to_id("<|message_user|>");
+        let ink_msg_model = tokenizer.token_to_id("<|message_model|>");
+        let ink_msg_tool = tokenizer.token_to_id("<|message_tool|>");
+        let ink_end_msg = tokenizer.token_to_id("<|end_message|>");
+        let ink_end_sampling = tokenizer.token_to_id("<|content_model_end_sampling|>");
+        let ink_content_text = tokenizer.token_to_id("<|content_text|>");
+        let ink_content_thinking = tokenizer.token_to_id("<|content_thinking|>");
+        let ink_content_xml = tokenizer.token_to_id("<|content_xml|>");
+        let ink_content_tool_json = tokenizer.token_to_id("<|content_invoke_tool_json|>");
 
-        let kind = if model_type.starts_with("qwen4")
+        let kind = if model_type.starts_with("inkling2")
+            && ink_msg_sys.is_some()
+            && ink_msg_user.is_some()
+            && ink_msg_model.is_some()
+            && ink_end_msg.is_some()
+            && ink_content_text.is_some()
+        {
+            TemplateKind::Inkling2
+        } else if model_type.starts_with("qwen4")
             && im_start.is_some()
             && im_end.is_some()
             && think_open.is_some()
@@ -437,6 +471,16 @@ impl ChatTokenizer {
             mistral_tool_calls,
             mistral_tool_results_open,
             mistral_tool_results_close,
+            ink_msg_sys,
+            ink_msg_user,
+            ink_msg_model,
+            ink_msg_tool,
+            ink_end_msg,
+            ink_end_sampling,
+            ink_content_text,
+            ink_content_thinking,
+            ink_content_xml,
+            ink_content_tool_json,
         })
     }
 
@@ -451,9 +495,22 @@ impl ChatTokenizer {
     }
 
     fn decode_ids(&self, ids: &[u32]) -> Result<String, String> {
-        self.tokenizer
+        let mut s = self
+            .tokenizer
             .decode(ids, false)
-            .map_err(|e| format!("decoding tokens: {e}"))
+            .map_err(|e| format!("decoding tokens: {e}"))?;
+        if self.kind == TemplateKind::Inkling2 {
+            for marker in [
+                "<|message_model|>",
+                "<|content_text|>",
+                "<|content_model_end_sampling|>",
+            ] {
+                if s.contains(marker) {
+                    s = s.replace(marker, "");
+                }
+            }
+        }
+        Ok(s)
     }
 
     fn is_eos(&self, id: u32) -> bool {
@@ -461,6 +518,7 @@ impl ChatTokenizer {
             || self.im_end == Some(id)
             || self.im_start == Some(id)
             || self.eos == Some(id)
+            || self.ink_end_sampling == Some(id)
     }
 
     fn render_chat(
@@ -925,6 +983,139 @@ impl ChatTokenizer {
                     initial_think_close = None;
                 }
             }
+            TemplateKind::Inkling2 => {
+                let m_sys = self.ink_msg_sys.unwrap();
+                let m_user = self.ink_msg_user.unwrap();
+                let m_model = self.ink_msg_model.unwrap();
+                let m_tool = self.ink_msg_tool.unwrap_or(m_user);
+                let end_msg = self.ink_end_msg.unwrap();
+                let c_text = self.ink_content_text.unwrap();
+                let c_think = self.ink_content_thinking;
+                let c_xml = self.ink_content_xml;
+                let c_tool_json = self.ink_content_tool_json;
+                let end_samp = self.ink_end_sampling;
+
+                if !tools.is_empty() {
+                    let specs: Vec<Value> = tools
+                        .iter()
+                        .map(|t| {
+                            json!({
+                                "description": t.description,
+                                "name": t.name,
+                                "parameters": t.parameters,
+                                "type": "function",
+                            })
+                        })
+                        .collect();
+                    ids.push(m_sys);
+                    ids.extend(self.encode_plain("tool_declare")?);
+                    if let Some(cx) = c_xml {
+                        ids.push(cx);
+                    } else {
+                        ids.push(c_text);
+                    }
+                    ids.extend(self.encode_plain(&serde_json::to_string(&specs).unwrap_or_default())?);
+                    ids.push(end_msg);
+                    boundaries.push(ids.len());
+                }
+
+                let effort_str = match effort {
+                    "off" | "none" => "0",
+                    "minimal" => "0.1",
+                    "low" => "0.2",
+                    "medium" => "0.7",
+                    "xhigh" | "max" => "0.99",
+                    _ => "0.9",
+                };
+                let emit_effort = |ids: &mut Vec<u32>, bounds: &mut Vec<usize>| -> Result<(), String> {
+                    ids.push(m_sys);
+                    ids.push(c_text);
+                    ids.extend(self.encode_plain(&format!("Thinking effort level: {effort_str}"))?);
+                    ids.push(end_msg);
+                    bounds.push(ids.len());
+                    Ok(())
+                };
+
+                let mut effort_emitted = false;
+                if !extra_sys.is_empty() {
+                    ids.push(m_sys);
+                    ids.push(c_text);
+                    ids.extend(self.encode_plain(extra_sys.trim())?);
+                    ids.push(end_msg);
+                    boundaries.push(ids.len());
+                }
+                for msg in messages {
+                    let is_sys = msg.role == "system" || msg.role == "developer";
+                    if !effort_emitted && !is_sys {
+                        emit_effort(&mut ids, &mut boundaries)?;
+                        effort_emitted = true;
+                    }
+                    match msg.role.as_str() {
+                        "system" | "developer" => {
+                            ids.push(m_sys);
+                            ids.push(c_text);
+                            ids.extend(self.encode_plain(&msg.content)?);
+                            ids.push(end_msg);
+                            boundaries.push(ids.len());
+                        }
+                        "user" => {
+                            ids.push(m_user);
+                            ids.push(c_text);
+                            ids.extend(self.encode_plain(&msg.content)?);
+                            ids.push(end_msg);
+                            boundaries.push(ids.len());
+                        }
+                        "tool" => {
+                            ids.push(m_tool);
+                            ids.push(c_text);
+                            ids.extend(self.encode_plain(&msg.content)?);
+                            ids.push(end_msg);
+                            boundaries.push(ids.len());
+                        }
+                        "assistant" => {
+                            if let Some(ct) = c_think {
+                                if !msg.reasoning.is_empty() {
+                                    ids.push(m_model);
+                                    ids.push(ct);
+                                    ids.extend(self.encode_plain(&msg.reasoning)?);
+                                    ids.push(end_msg);
+                                }
+                            }
+                            if !msg.content.is_empty()
+                                || (msg.tool_calls.is_empty() && msg.reasoning.is_empty())
+                            {
+                                ids.push(m_model);
+                                ids.push(c_text);
+                                ids.extend(self.encode_plain(&msg.content)?);
+                                ids.push(end_msg);
+                            }
+                            for tc in &msg.tool_calls {
+                                ids.push(m_model);
+                                ids.extend(self.encode_plain(&tc.name)?);
+                                if let Some(ctj) = c_tool_json {
+                                    ids.push(ctj);
+                                } else {
+                                    ids.push(c_text);
+                                }
+                                let args_val: Value =
+                                    serde_json::from_str(&tc.arguments_json).unwrap_or_else(|_| json!({}));
+                                let payload = json!({ "name": tc.name, "args": args_val });
+                                ids.extend(self.encode_plain(&serde_json::to_string(&payload).unwrap_or_default())?);
+                                ids.push(end_msg);
+                            }
+                            if let Some(es) = end_samp {
+                                ids.push(es);
+                            }
+                            boundaries.push(ids.len());
+                        }
+                        other => return Err(format!("unsupported message role: {other}")),
+                    }
+                }
+                if !effort_emitted {
+                    emit_effort(&mut ids, &mut boundaries)?;
+                }
+                initial_think_close = None;
+            }
             TemplateKind::Raw => {
                 let mut text = String::new();
                 if !extra_sys.is_empty() {
@@ -1225,10 +1416,11 @@ fn find_balanced_json_end(s: &str) -> Option<usize> {
 // Incremental BPE Detokenizer + Stop Sequence + Reasoning/Tool Stream Parser
 // ============================================================================
 
-const REASONING_TAGS: [(&str, &str); 3] = [
+const REASONING_TAGS: [(&str, &str); 4] = [
     ("<think>", "</think>"),
     ("<thought>", "</thought>"),
     ("[THINK]", "[/THINK]"),
+    ("<|content_thinking|>", "<|end_message|>"),
 ];
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1417,6 +1609,7 @@ impl StreamParser {
                         Think(&'static str, usize),
                         XmlTool(usize),
                         MistralTool(usize),
+                        Skip(usize),
                     }
                     let mut earliest: Option<(usize, OpenTag)> = None;
                     for &(open, close) in &REASONING_TAGS {
@@ -1424,6 +1617,11 @@ impl StreamParser {
                             if earliest.is_none_or(|(best, _)| p < best) {
                                 earliest = Some((p, OpenTag::Think(close, open.len())));
                             }
+                        }
+                    }
+                    if let Some(p) = s.find("<|end_message|>") {
+                        if earliest.is_none_or(|(best, _)| p < best) {
+                            earliest = Some((p, OpenTag::Skip("<|end_message|>".len())));
                         }
                     }
                     if let Some(p) = s.find("<tool_call>") {
@@ -1445,6 +1643,12 @@ impl StreamParser {
                             cursor += p + len;
                             self.think_close = close;
                             self.mode = ParseMode::Thinking;
+                        }
+                        Some((p, OpenTag::Skip(len))) => {
+                            if p > 0 {
+                                out.push(OutputChunk::Text(s[..p].to_owned()));
+                            }
+                            cursor += p + len;
                         }
                         Some((p, OpenTag::XmlTool(len))) => {
                             if p > 0 {
@@ -1470,6 +1674,7 @@ impl StreamParser {
                                     .iter()
                                     .map(|&(open, _)| suffix_prefix_overlap(s, open))
                                     .chain([
+                                        suffix_prefix_overlap(s, "<|end_message|>"),
                                         suffix_prefix_overlap(s, "<tool_call>"),
                                         suffix_prefix_overlap(s, "[TOOL_CALLS]"),
                                     ])
@@ -1975,7 +2180,7 @@ impl Server {
                     if model_type == "mistral_large5" {
                         model.preflight_expert_slab()?;
                     }
-                    model.set_kv_fp16(cfg_for_thread.kv_fp16);
+                    model.set_kv_cache(cfg_for_thread.kv_cache);
                     let eos_ids = model.eos_ids().to_vec();
                     let chat_tok =
                         ChatTokenizer::load(&cfg_for_thread.model_dir, &model_type, eos_ids)?;
@@ -2357,6 +2562,7 @@ impl Server {
             TemplateKind::Qwen35 => "qwen35",
             TemplateKind::ChatMl => "chatml",
             TemplateKind::Mistral => "mistral",
+            TemplateKind::Inkling2 => "inkling2",
             TemplateKind::Raw => "raw",
         }
     }
@@ -2619,7 +2825,7 @@ fn anthropic_error(stream: &mut TcpStream, status: u16, reason: &str, err_type: 
 fn model_card_json(state: &SharedState, id: &str) -> Value {
     let supports_thinking = matches!(
         state.tokenizer.kind,
-        TemplateKind::Qwen4 | TemplateKind::Qwen35 | TemplateKind::Mistral
+        TemplateKind::Qwen4 | TemplateKind::Qwen35 | TemplateKind::Mistral | TemplateKind::Inkling2
     );
     build_model_card_with_vision(
         id,
@@ -2788,6 +2994,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
                 TemplateKind::Qwen35 => "qwen35",
                 TemplateKind::ChatMl => "chatml",
                 TemplateKind::Mistral => "mistral",
+                TemplateKind::Inkling2 => "inkling2",
                 TemplateKind::Raw => "raw",
             };
             write_json_response(
@@ -5328,6 +5535,85 @@ mod tests {
 
         let (_, think_high, _) = ct.render_chat(&msgs, &[], "high", &RenderOptions::default()).unwrap();
         assert_eq!(think_high, Some("</think>"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inkling2_template_and_stream_parser_cleanly_separate_thinking_and_text() {
+        let tok_json = json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [
+                {"id": 0, "content": "<|message_system|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 1, "content": "<|message_user|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 2, "content": "<|message_model|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 3, "content": "<|message_tool|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 4, "content": "<|end_message|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 5, "content": "<|content_model_end_sampling|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 6, "content": "<|content_text|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 7, "content": "<|content_thinking|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 8, "content": "<|content_xml|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 9, "content": "<|content_invoke_tool_json|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+            ],
+            "normalizer": null,
+            "pre_tokenizer": {"type": "WhitespaceSplit"},
+            "post_processor": null,
+            "decoder": null,
+            "model": {
+                "type": "WordLevel",
+                "vocab": {
+                    "<|message_system|>": 0, "<|message_user|>": 1, "<|message_model|>": 2,
+                    "<|message_tool|>": 3, "<|end_message|>": 4, "<|content_model_end_sampling|>": 5,
+                    "<|content_text|>": 6, "<|content_thinking|>": 7, "<|content_xml|>": 8,
+                    "<|content_invoke_tool_json|>": 9,
+                    "Thinking": 10, "effort": 11, "level:": 12, "0.9": 13, "0": 14,
+                    "hello": 15, "plan": 16, "answer": 17
+                },
+                "unk_token": "hello"
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("inferrax-ink2-tpl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("tokenizer.json"), tok_json.to_string()).unwrap();
+
+        let ct = ChatTokenizer::load(&dir, "inkling2_loop", vec![5]).unwrap();
+        assert_eq!(ct.kind, TemplateKind::Inkling2);
+        assert!(ct.is_eos(5), "<|content_model_end_sampling|> must stop generation");
+        assert!(!ct.is_eos(4), "<|end_message|> must NOT stop generation mid-turn");
+
+        let msgs = vec![ChatMessage {
+            role: "user".into(),
+            content: "hello".into(),
+            reasoning: String::new(),
+            tool_calls: Vec::new(),
+        }];
+        let (ids, think_close, _) = ct.render_chat(&msgs, &[], "high", &RenderOptions::default()).unwrap();
+        assert_eq!(think_close, None);
+        // Must contain <|message_system|> <|content_text|> Thinking effort level: 0.9 <|end_message|> <|message_user|> <|content_text|> hello <|end_message|>
+        assert_eq!(ids, vec![0, 6, 10, 11, 12, 13, 4, 1, 6, 15, 4]);
+
+        // Verify streaming output separates thinking and text cleanly with ZERO leaked delimiters.
+        let mut parser = StreamParser::new("t1".into(), Vec::new(), None, true);
+        let mut chunks = Vec::new();
+        for &tok in &[2u32, 7, 16, 4, 2, 6, 17, 4] {
+            parser.push_token(&ct, tok, &mut chunks).unwrap();
+        }
+        parser.finish(&ct, &mut chunks).unwrap();
+        let thinking: String = chunks.iter().filter_map(|c| match c {
+            OutputChunk::Thinking(s) => Some(s.as_str()),
+            _ => None,
+        }).collect();
+        let text: String = chunks.iter().filter_map(|c| match c {
+            OutputChunk::Text(s) => Some(s.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(thinking.trim(), "plan");
+        assert_eq!(text.trim(), "answer");
+        assert!(!text.contains("<|"), "leaked special token in text: {text:?}");
+        assert!(!thinking.contains("<|"), "leaked special token in thinking: {thinking:?}");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

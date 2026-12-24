@@ -7,7 +7,7 @@
 //! Example:
 //!   cargo run --release --locked --example quant_kld -- /path/to/model native,int8-row,nvfp4,mxfp4,int4-row 19456
 
-use inferrax::{Checkpoint, QuantFormat};
+use inferrax::{Checkpoint, KvCacheMode, QuantFormat};
 use std::{env, path::Path, time::Instant};
 use tokenizers::Tokenizer;
 
@@ -86,9 +86,13 @@ fn eval_format(
     // SAFETY: caller supplies a trusted immutable local checkpoint directory.
     let mut ckpt = unsafe { Checkpoint::open(dir) }?;
     ckpt.set_shared_cache_bytes(shared_cache_mib << 20);
-    ckpt.set_kv_fp16(kv_fp16);
+    if fmt_name == "kv-int8" {
+        ckpt.set_kv_cache(KvCacheMode::Int8);
+    } else {
+        ckpt.set_kv_fp16(kv_fp16);
+    }
     ckpt.set_expert_cache_bytes(expert_cache_mib << 20)?;
-    if fmt_name != "native" {
+    if fmt_name != "native" && fmt_name != "kv-int8" {
         let fmt = QuantFormat::parse(fmt_name)?;
         ckpt.set_target_quant(Some(fmt));
     }

@@ -646,7 +646,7 @@ impl State {
         let s = shape;
         if !(1..=64).contains(&s.heads) || s.nk == 0 || !s.heads.is_multiple_of(s.nk)
             || !(1..=256).contains(&s.dk) || !(1..=256).contains(&s.dv)
-            || s.conv > 8 || (if s.conv == 0 { s.gate > 2 } else { s.gate > 1 }) || s.rotary > s.dk || s.rotary % 2 != 0
+            || s.conv > 8 || (if s.conv == 0 { s.gate > 3 } else { s.gate > 1 }) || s.rotary > s.dk || s.rotary % 2 != 0
             || (s.conv == 0 && s.dk != s.dv) || s.pos != 0
             || !s.eps.is_finite() || s.eps <= 0. || !s.theta.is_finite() || s.theta <= 0.
         {

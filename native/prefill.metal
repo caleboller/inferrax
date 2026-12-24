@@ -93,6 +93,30 @@ kernel void prefill_f32_to_half_bulk(device const float4 *src [[buffer(0)]],
     if (i < n4) dst[i] = half4(src[i]);
 }
 
+// Fast INT8 KV -> FP16 KV prefix hydration for prefill when persistent KV is INT8 (s.gate == 3).
+kernel void prefill_kv_int8_to_half(device const uchar *src [[buffer(0)]],
+                                    device half *dst [[buffer(1)]],
+                                    constant uint4 &dims [[buffer(2)]], // (pos, nk, dk, stride_bytes)
+                                    uint2 pos [[threadgroup_position_in_grid]],
+                                    uint lane [[thread_index_in_simdgroup]]) {
+    uint kh = pos.x;
+    uint t = pos.y;
+    uint nk = dims.y, dk = dims.z;
+    if (kh >= nk || t >= dims.x) return;
+    ulong tbase = ulong(t) * dims.w;
+    ulong width = ulong(nk) * dk;
+    device const char *ks = reinterpret_cast<device const char *>(src + tbase + ulong(kh) * dk);
+    device const char *vs = reinterpret_cast<device const char *>(src + tbase + ulong(nk + kh) * dk);
+    device const half *sc = reinterpret_cast<device const half *>(src + tbase + 2ul * width);
+    float ksc = float(sc[kh]);
+    float vsc = float(sc[nk + kh]);
+    ulong dbase = ulong(t) * (2ul * width) + ulong(kh) * dk;
+    for (uint i = lane; i < dk; i += 32u) {
+        dst[dbase + i] = half(float(ks[i]) * ksc);
+        dst[dbase + width + i] = half(float(vs[i]) * vsc);
+    }
+}
+
 // Gather x_h into contiguous wave-slot order once per MoE wave using 16-byte uint4
 // loads/stores (256 threads x 1 uint4 = 2048 halfs in a single pass!) so
 // prefill_moe_gate_up_u4 reads device half directly via hardware NAX DMA at BM=64!
@@ -1820,7 +1844,7 @@ kernel void prefill_gqa_prepare(constant PrefillGqaParams &s [[buffer(0)]],
     if (simd_any(bad) && lane == 0) atomic_fetch_or_explicit(invalid, 1u, memory_order_relaxed);
     float scale = rsqrt(simd_sum(sum) / float(s.dk) + s.eps);
     float qh_scale = (query && q_grp == 16u) ? rsqrt(float(s.dk)) : 1.0f;
-    bool write_f32 = query || (s.gate != 2u);
+    bool write_f32 = query || (s.gate == 1u);
     uint pairs = s.rotary / 2u;
     float rope_time = float(int(time) + s.rope_delta);
     for (uint i = lane; i < pairs; i += 32u) {
@@ -1847,6 +1871,33 @@ kernel void prefill_gqa_prepare(constant PrefillGqaParams &s [[buffer(0)]],
             float vv = v[start + i];
             if (write_f32) dst[width + i] = vv;
             dst_h[width + i] = half(vv);
+        }
+        if (s.gate == 3u) {
+            uint kh = h - s.heads;
+            float kmax = 0.0f, vmax = 0.0f;
+            for (uint i = lane; i < s.dk; i += 32u) {
+                kmax = max(kmax, fabs(float(dst_h[i])));
+                vmax = max(vmax, fabs(float(dst_h[width + i])));
+            }
+            kmax = simd_max(kmax);
+            vmax = simd_max(vmax);
+            float ks = (kmax > 0.0f) ? (kmax / 127.0f) : 1.0f;
+            float vs = (vmax > 0.0f) ? (vmax / 127.0f) : 1.0f;
+            float iks = (kmax > 0.0f) ? (127.0f / kmax) : 0.0f;
+            float ivs = (vmax > 0.0f) ? (127.0f / vmax) : 0.0f;
+            device uchar *kvu = reinterpret_cast<device uchar *>(kv);
+            ulong tbase = ulong(time) * gqa_kv_i8_stride(s.nk, s.dk);
+            device char *kd = reinterpret_cast<device char *>(kvu + tbase + ulong(kh) * s.dk);
+            device char *vd = reinterpret_cast<device char *>(kvu + tbase + ulong(s.nk + kh) * s.dk);
+            if (lane == 0u) {
+                device half *sc_ptr = reinterpret_cast<device half *>(kvu + tbase + ulong(2u * width));
+                sc_ptr[kh] = half(ks);
+                sc_ptr[s.nk + kh] = half(vs);
+            }
+            for (uint i = lane; i < s.dk; i += 32u) {
+                kd[i] = char(rint(clamp(float(dst_h[i]) * iks, -127.0f, 127.0f)));
+                vd[i] = char(rint(clamp(float(dst_h[width + i]) * ivs, -127.0f, 127.0f)));
+            }
         }
     }
 }
@@ -1896,7 +1947,7 @@ kernel void prefill_gqa_prepare_mrope(constant PrefillGqaParams &s [[buffer(0)]]
     if (simd_any(bad) && lane == 0) atomic_fetch_or_explicit(invalid, 1u, memory_order_relaxed);
     float scale = rsqrt(simd_sum(sum) / float(s.dk) + s.eps);
     float qh_scale = (query && q_grp == 16u) ? rsqrt(float(s.dk)) : 1.0f;
-    bool write_f32 = query || (s.gate != 2u);
+    bool write_f32 = query || (s.gate == 1u);
     uint pairs = s.rotary / 2u;
     device const uint *mp3 = mrope_pos + ulong(tok) * 3u;
     for (uint i = lane; i < pairs; i += 32u) {
@@ -1924,6 +1975,33 @@ kernel void prefill_gqa_prepare_mrope(constant PrefillGqaParams &s [[buffer(0)]]
             float vv = v[start + i];
             if (write_f32) dst[width + i] = vv;
             dst_h[width + i] = half(vv);
+        }
+        if (s.gate == 3u) {
+            uint kh = h - s.heads;
+            float kmax = 0.0f, vmax = 0.0f;
+            for (uint i = lane; i < s.dk; i += 32u) {
+                kmax = max(kmax, fabs(float(dst_h[i])));
+                vmax = max(vmax, fabs(float(dst_h[width + i])));
+            }
+            kmax = simd_max(kmax);
+            vmax = simd_max(vmax);
+            float ks = (kmax > 0.0f) ? (kmax / 127.0f) : 1.0f;
+            float vs = (vmax > 0.0f) ? (vmax / 127.0f) : 1.0f;
+            float iks = (kmax > 0.0f) ? (127.0f / kmax) : 0.0f;
+            float ivs = (vmax > 0.0f) ? (127.0f / vmax) : 0.0f;
+            device uchar *kvu = reinterpret_cast<device uchar *>(kv);
+            ulong tbase = ulong(time) * gqa_kv_i8_stride(s.nk, s.dk);
+            device char *kd = reinterpret_cast<device char *>(kvu + tbase + ulong(kh) * s.dk);
+            device char *vd = reinterpret_cast<device char *>(kvu + tbase + ulong(s.nk + kh) * s.dk);
+            if (lane == 0u) {
+                device half *sc_ptr = reinterpret_cast<device half *>(kvu + tbase + ulong(2u * width));
+                sc_ptr[kh] = half(ks);
+                sc_ptr[s.nk + kh] = half(vs);
+            }
+            for (uint i = lane; i < s.dk; i += 32u) {
+                kd[i] = char(rint(clamp(float(dst_h[i]) * iks, -127.0f, 127.0f)));
+                vd[i] = char(rint(clamp(float(dst_h[width + i]) * ivs, -127.0f, 127.0f)));
+            }
         }
     }
 }

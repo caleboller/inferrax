@@ -522,11 +522,9 @@ pub(super) fn serve(dir: &Path, raw_args: &[OsString]) -> Result<(), String> {
                     .parse()
                     .map_err(|_| format!("invalid --prefix-cache-entries: {val}"))?;
             }
-            "--kv-cache" => match val.to_ascii_lowercase().as_str() {
-                "fp16" | "f16" | "half" => cfg.kv_fp16 = true,
-                "fp32" | "f32" | "float" => cfg.kv_fp16 = false,
-                _ => return Err(format!("invalid --kv-cache value: {val} (expected fp16 or fp32)")),
-            },
+            "--kv-cache" => {
+                cfg.kv_cache = inferrax::KvCacheMode::parse(val)?;
+            }
             "--quant" | "--model-format" => {
                 if val.eq_ignore_ascii_case("native") || val.eq_ignore_ascii_case("auto") {
                     cfg.target_quant = None;
@@ -615,7 +613,7 @@ pub(super) fn serve(dir: &Path, raw_args: &[OsString]) -> Result<(), String> {
             concurrency: server.concurrency(),
             token_budget: cfg.token_budget,
             spec_label: spec_label_plain,
-            kv_fmt: if cfg.kv_fp16 { "fp16" } else { "fp32" }.to_owned(),
+            kv_fmt: cfg.kv_cache.name().to_owned(),
             expert_budget_bytes: cfg.expert_cache_bytes,
             total_ram_bytes: inferrax::server::total_memory_bytes(),
         };
@@ -694,7 +692,7 @@ pub(super) fn serve(dir: &Path, raw_args: &[OsString]) -> Result<(), String> {
                     server.stats().shared_cache_bytes.max(cfg.shared_cache_bytes)
                 )),
                 st.white_bold(&ui::fmt_bytes(cfg.expert_cache_bytes)),
-                st.cyan_bold(if cfg.kv_fp16 { "fp16" } else { "fp32" }),
+                st.cyan_bold(cfg.kv_cache.name()),
                 st.green_bold(&cfg.prefix_cache_entries.to_string()),
             ),
             String::new(),
@@ -809,7 +807,7 @@ pub(super) fn chat(dir: &Path, raw_args: &[OsString]) -> Result<(), String> {
 
     let mut shared_bytes: usize = 2048 << 20;
     let mut expert_bytes: usize = inferrax::server::default_expert_cache_bytes();
-    let mut kv_fp16 = true;
+    let mut kv_cache = inferrax::KvCacheMode::Fp16;
     let mut max_model_len: Option<usize> = None;
     let mut max_tokens: usize = 2048;
     let mut lookahead: usize = 0;
@@ -878,11 +876,9 @@ pub(super) fn chat(dir: &Path, raw_args: &[OsString]) -> Result<(), String> {
                 thinking = val.to_owned();
             }
             "--system" => system_prompt = Some(val.to_owned()),
-            "--kv-cache" => match val.to_ascii_lowercase().as_str() {
-                "fp16" | "f16" | "half" => kv_fp16 = true,
-                "fp32" | "f32" | "float" => kv_fp16 = false,
-                _ => return Err(format!("invalid --kv-cache value: {val} (expected fp16 or fp32)")),
-            },
+            "--kv-cache" => {
+                kv_cache = inferrax::KvCacheMode::parse(val)?;
+            }
             "--quant" | "--model-format" => {
                 if val.eq_ignore_ascii_case("native") || val.eq_ignore_ascii_case("auto") {
                     target_quant = None;
@@ -930,7 +926,7 @@ pub(super) fn chat(dir: &Path, raw_args: &[OsString]) -> Result<(), String> {
     };
     model.set_shared_cache_bytes(effective_shared);
     model.set_expert_cache_bytes(expert_bytes)?;
-    model.set_kv_fp16(kv_fp16);
+    model.set_kv_cache(kv_cache);
     let formatter = ChatFormatter::load(dir, &model_type, model.eos_ids().to_vec())?;
     let draft = if let Some(dpath) = &draft_dir {
         let mut d = unsafe { DFlash2::open_with_format(dpath, &model, draft_format) }?;

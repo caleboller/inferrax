@@ -1811,35 +1811,36 @@ fn qwen4_sparse_qsa_matches_host_oracle_across_decode_and_batched_prefill() {
     }
     let _ = fs::remove_dir_all(&oracle_dir);
 
-    // 2) Resident GPU QSA decode (step-by-step via Decoder, both FP32 KV and FP16 KV).
-    for kv_fp16 in [false, true] {
+    // 2) Resident GPU QSA decode (step-by-step via Decoder: FP32, FP16, and INT8 KV).
+    for kv_mode in [inferrax::KvCacheMode::Fp32, inferrax::KvCacheMode::Fp16, inferrax::KvCacheMode::Int8] {
         let mut ckpt = f.open();
-        ckpt.set_kv_fp16(kv_fp16);
+        ckpt.set_kv_cache(kv_mode);
         ckpt.set_shared_cache_bytes(256 << 20);
         ckpt.set_expert_cache_bytes(256 << 20).unwrap();
         let mut dec = ckpt.decoder().unwrap();
         let mut cur_logits = serial_prompt(&mut dec, &prompt);
+        let tol = if kv_mode == inferrax::KvCacheMode::Int8 { 5e-2 } else { 2e-2 };
         let max_err = cur_logits.iter().zip(&oracle_logits[0]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         assert!(
-            max_err < 2e-2,
-            "GPU QSA decode prompt logit mismatch (kv_fp16={kv_fp16}): max_err={max_err}, got={cur_logits:?}, want={:?}",
+            max_err < tol,
+            "GPU QSA decode prompt logit mismatch (kv={kv_mode:?}): max_err={max_err}, got={cur_logits:?}, want={:?}",
             oracle_logits[0]
         );
         for step in 0..8 {
             let tok = greedy_token(&cur_logits).unwrap();
-            assert_eq!(tok, oracle_tokens[step], "GPU QSA decode token mismatch at step {step} (kv_fp16={kv_fp16})");
+            assert_eq!(tok, oracle_tokens[step], "GPU QSA decode token mismatch at step {step} (kv={kv_mode:?})");
             if step + 1 < 8 {
                 cur_logits = dec.step(tok).unwrap();
                 let err = cur_logits.iter().zip(&oracle_logits[step + 1]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-                assert!(err < 2e-2, "GPU QSA decode step {step} logit mismatch (kv_fp16={kv_fp16}): err={err}");
+                assert!(err < tol, "GPU QSA decode step {step} logit mismatch (kv={kv_mode:?}): err={err}");
             }
         }
     }
 
-    // 3) Layer-major batched GPU QSA prefill + decode continuation (FP16 KV & FP32 KV).
-    for kv_fp16 in [false, true] {
+    // 3) Layer-major batched GPU QSA prefill + decode continuation (FP32, FP16, and INT8 KV).
+    for kv_mode in [inferrax::KvCacheMode::Fp32, inferrax::KvCacheMode::Fp16, inferrax::KvCacheMode::Int8] {
         let mut warm = f.open();
-        warm.set_kv_fp16(kv_fp16);
+        warm.set_kv_cache(kv_mode);
         warm.set_shared_cache_bytes(256 << 20);
         warm.set_expert_cache_bytes(256 << 20).unwrap();
         let before_waits = warm.metal_waits();
@@ -1850,7 +1851,7 @@ fn qwen4_sparse_qsa_matches_host_oracle_across_decode_and_batched_prefill() {
         assert_sequence(&evs, "qsa", &oracle_tokens);
         assert!(
             prefill_waits <= 45,
-            "expected batched GPU QSA prefill (<= 45 waits, kv_fp16={kv_fp16}), got {prefill_waits}"
+            "expected batched GPU QSA prefill (<= 45 waits, kv={kv_mode:?}), got {prefill_waits}"
         );
     }
 
@@ -2044,27 +2045,38 @@ fn qwen4_wy_nax_deltanet_128_and_qsa_dk256_match_oracle() {
         }
     }
 
-    // 2) Batched GPU prefill (WY-NAX DeltaNet + QSA-NAX dk=256 G=8) + Split-K QSA decode continuation!
-    let mut warm = f.open();
-    warm.set_kv_fp16(true);
-    warm.set_shared_cache_bytes(256 << 20);
-    warm.set_expert_cache_bytes(256 << 20).unwrap();
-    let mut dec = warm.decoder().unwrap();
-    let got_prompt = dec.prefill(&prompt).unwrap();
-    let max_err = got_prompt.iter().zip(&ref_logits[0]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-    assert!(
-        max_err < 3e-2,
-        "WY-NAX DeltaNet / QSA-NAX dk=256 prompt logit mismatch: max_err={max_err}, got={got_prompt:?}, want={:?}",
-        ref_logits[0]
-    );
-    let mut cur = got_prompt;
-    for step in 0..8 {
-        let tok = greedy_token(&cur).unwrap();
-        assert_eq!(tok, ref_tokens[step], "WY-NAX / QSA-NAX decode token mismatch at step {step}");
-        if step + 1 < 8 {
-            cur = dec.step(tok).unwrap();
-            let err = cur.iter().zip(&ref_logits[step + 1]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-            assert!(err < 3e-2, "WY-NAX / QSA-NAX decode step {step} logit mismatch: err={err}, got={cur:?}, want={:?}", ref_logits[step + 1]);
+    // 2) Batched GPU prefill (WY-NAX DeltaNet + QSA-NAX dk=256 G=8) + Split-K QSA decode continuation (FP16 AND INT8 KV)!
+    for kv_mode in [inferrax::KvCacheMode::Fp16, inferrax::KvCacheMode::Int8] {
+        let mut warm = f.open();
+        warm.set_kv_cache(kv_mode);
+        warm.set_shared_cache_bytes(256 << 20);
+        warm.set_expert_cache_bytes(256 << 20).unwrap();
+        let mut dec = warm.decoder().unwrap();
+        let got_prompt = dec.prefill(&prompt).unwrap();
+        let tol = if kv_mode == inferrax::KvCacheMode::Int8 { 8e-2 } else { 3e-2 };
+        let max_err = got_prompt.iter().zip(&ref_logits[0]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(
+            max_err < tol,
+            "WY-NAX DeltaNet / QSA-NAX dk=256 prompt logit mismatch ({kv_mode:?}): max_err={max_err}, got={got_prompt:?}, want={:?}",
+            ref_logits[0]
+        );
+        let mut cur = got_prompt;
+        for step in 0..8 {
+            let tok = greedy_token(&cur).unwrap();
+            assert_eq!(tok, ref_tokens[step], "WY-NAX / QSA-NAX decode token mismatch at step {step} ({kv_mode:?})");
+            if step + 1 < 8 {
+                cur = dec.step(tok).unwrap();
+                let err = cur.iter().zip(&ref_logits[step + 1]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                assert!(err < tol, "WY-NAX / QSA-NAX decode step {step} logit mismatch ({kv_mode:?}): err={err}, got={cur:?}, want={:?}", ref_logits[step + 1]);
+            }
+        }
+        // Also exercise multi-token verify_greedy (gqa_qsa_sparse_split_nax on Metal 4.1 & gqa_qsa_sparse_split_multi on Metal 3.2)!
+        if kv_mode == inferrax::KvCacheMode::Int8 {
+            let mut dec2 = warm.decoder().unwrap();
+            let p_logits = dec2.prefill(&prompt).unwrap();
+            let first = greedy_token(&p_logits).unwrap();
+            let accepted = dec2.verify_greedy(first, &ref_tokens[1..5]).unwrap();
+            assert_eq!(accepted, &ref_tokens[1..6], "QSA INT8 verify_greedy mismatch");
         }
     }
 }
@@ -2241,12 +2253,15 @@ fn qwen4_resident_moe_512_indirect_and_nax64_match_serial() {
 #[test]
 fn qwen4_tree_verify_matches_serial() {
     // Part A: Small PLE + GQA + routed MoE fixture AND small GQA + DeltaNet (dk=2) + packed routed MoE fixture
-    // (tests delta_conv_tree, delta_update_tree, gqa_prepare_tree, gqa_tree_attn, ple_conv_add_tree,
-    // ple_tree_compact, gqa_tree_compact, delta_repair).
-    for (label, f) in [("ple_gqa", Fixture::build(true, true)), ("delta2_gqa", Fixture::packed(true, false))] {
+    // across both FP16 KV and INT8 KV (tests delta_conv_tree, delta_update_tree, gqa_prepare_tree,
+    // gqa_tree_attn, ple_conv_add_tree, ple_tree_compact, gqa_tree_compact, delta_repair).
+    for kv_mode in [inferrax::KvCacheMode::Fp16, inferrax::KvCacheMode::Int8] {
+    for (label_base, f) in [("ple_gqa", Fixture::build(true, true)), ("delta2_gqa", Fixture::packed(true, false))] {
+        let label = format!("{label_base}/{kv_mode:?}");
         let mut ckpt = f.open();
         ckpt.set_shared_cache_bytes(4 << 20);
         ckpt.set_expert_cache_bytes(1 << 20).unwrap();
+        ckpt.set_kv_cache(kv_mode);
         let prompt = [0u32, 1, 0, 1, 1, 0];
         let mut serial = ckpt.decoder().unwrap();
         let mut logits = serial_prompt(&mut serial, &prompt);
@@ -2326,6 +2341,7 @@ fn qwen4_tree_verify_matches_serial() {
                 assert_eq!(cur_tok, greedy_token(&want_l).unwrap(), "{label}/{name} post-tree token mismatch at step {step}");
             }
         }
+    }
     }
 
     // Part B: Production-shape 2-layer fixture (Layer 0: DeltaNet dk=128/dv=128/conv=4,
