@@ -497,14 +497,89 @@ impl Mlp {
                 let xs = same.iter().map(|&(_, row, _, _)| inputs[row]).collect();
                 selected.push(block(&prefix, plane, xs));
             }
-            // Exactly once per selected stacked plane per group, regardless of
-            // how many rows select it. Never inspect unselected expert matrices.
-            for group in &selected {
+            // Partition into already-resident hits (including shared_expert) and
+            // cold misses so background NVMe reader threads load missing experts
+            // in parallel while the GPU computes shared + resident hit experts.
+            let mut hit_idx = Vec::with_capacity(selected.len());
+            let mut miss_idx = Vec::with_capacity(selected.len());
+            for (idx, group) in selected.iter().enumerate() {
                 if let Some(id) = group.expert {
-                    for name in &group.names { c.prefetch_expert(name, id)?; }
+                    if c.expert_triple_ready(&group.names, id) {
+                        hit_idx.push(idx);
+                    } else {
+                        miss_idx.push(idx);
+                    }
+                } else {
+                    hit_idx.push(idx);
                 }
             }
-            let mut values = swiglu(c, &selected)?.into_iter();
+            struct PinGuard<'a>(&'a Checkpoint);
+            impl Drop for PinGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.set_expert_pin(None);
+                }
+            }
+            let values_vec: Vec<Vec<f32>> = if *stacked && !hit_idx.is_empty() && !miss_idx.is_empty() {
+                let pin_prefix = format!("{base}.switch_mlp");
+                c.set_expert_pin(Some(&pin_prefix));
+                let _guard = PinGuard(c);
+                // Schedule ALL missing experts FIRST to wake the full parallel reader pool.
+                for &idx in &miss_idx {
+                    let group = &selected[idx];
+                    if let Some(id) = group.expert {
+                        for name in &group.names {
+                            c.prefetch_expert(name, id)?;
+                        }
+                    }
+                }
+                // Run shared_expert + already-resident hits on GPU while SSD reads misses.
+                let hit_groups: Vec<SwiGlu<'_>> = hit_idx
+                    .iter()
+                    .map(|&idx| SwiGlu {
+                        names: selected[idx].names.clone(),
+                        expert: selected[idx].expert,
+                        inputs: selected[idx].inputs.clone(),
+                    })
+                    .collect();
+                let hit_vals = swiglu(c, &hit_groups)?;
+                let miss_groups: Vec<SwiGlu<'_>> = miss_idx
+                    .iter()
+                    .map(|&idx| SwiGlu {
+                        names: selected[idx].names.clone(),
+                        expert: selected[idx].expert,
+                        inputs: selected[idx].inputs.clone(),
+                    })
+                    .collect();
+                let miss_vals = swiglu(c, &miss_groups)?;
+                drop(_guard);
+                // Reassemble in exact original `selected` order for bit-exact accumulation.
+                let mut slots: Vec<Option<Vec<Vec<f32>>>> = vec![None; selected.len()];
+                let mut hit_it = hit_vals.into_iter();
+                for &idx in &hit_idx {
+                    let n = selected[idx].inputs.len();
+                    slots[idx] = Some(hit_it.by_ref().take(n).collect());
+                }
+                let mut miss_it = miss_vals.into_iter();
+                for &idx in &miss_idx {
+                    let n = selected[idx].inputs.len();
+                    slots[idx] = Some(miss_it.by_ref().take(n).collect());
+                }
+                let mut merged = Vec::with_capacity(selected.iter().map(|g| g.inputs.len()).sum());
+                for chunk in slots.into_iter().flatten() {
+                    merged.extend(chunk);
+                }
+                merged
+            } else {
+                // Exactly once per selected stacked plane per group, regardless of
+                // how many rows select it. Never inspect unselected expert matrices.
+                for group in &selected {
+                    if let Some(id) = group.expert {
+                        for name in &group.names { c.prefetch_expert(name, id)?; }
+                    }
+                }
+                swiglu(c, &selected)?
+            };
+            let mut values = values_vec.into_iter();
             if first {
                 for scale in &scales {
                     let mut row = values.next().ok_or("missing shared projection")?;

@@ -1422,6 +1422,9 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
                 if (tail->hidden && (tail->need_hidden || !head_ok)) {
                     memcpy(tail->hidden, storage + tail_mixed, count * width_bytes);
                 }
+                if (tail->pre_mixer) {
+                    memcpy(tail->pre_mixer, storage + layer.route.streams, count * 4u * width_bytes);
+                }
                 break;
             }
         }

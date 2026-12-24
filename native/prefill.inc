@@ -2379,3 +2379,44 @@ bool emlx_prefill_finish(void *handle, const PrefillFinalDesc *desc, float *out_
         return true;
     }
 }
+
+bool emlx_prefill_read_res(void *handle, uint32_t start_tok, uint32_t count, float *out_res,
+                           char *error, size_t capacity) {
+    @autoreleasepool {
+        EmlxLinear *linear = (__bridge EmlxLinear *)handle;
+        EmlxPrefillArena *a = (EmlxPrefillArena *)linear->prefill_arena;
+        if (!a || !a->cur_p || count == 0 || (size_t)start_tok + count > a->cur_p || !out_res) {
+            report(error, capacity, @"Invalid prefill residual read range");
+            return false;
+        }
+        if (!prefill_drain_pending_moe(linear, a, error, capacity)) return false;
+        size_t ch = 4u * a->width;
+        size_t bytes = (size_t)count * ch * sizeof(float);
+        id<MTLBuffer> tmp = [linear->queue.device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        if (!tmp) {
+            report(error, capacity, @"Could not allocate prefill residual readback buffer");
+            return false;
+        }
+        id<MTLCommandBuffer> cmd = sync_command_buffer(linear->queue);
+        id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+        if (!cmd || !blit) {
+            report(error, capacity, @"Could not create prefill residual blit encoder");
+            return false;
+        }
+        [blit copyFromBuffer:a->res_all
+                sourceOffset:(size_t)start_tok * ch * sizeof(float)
+                    toBuffer:tmp
+           destinationOffset:0
+                        size:bytes];
+        [blit endEncoding];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        linear->waits += 1;
+        if (cmd.status != MTLCommandBufferStatusCompleted) {
+            report(error, capacity, cmd.error.localizedDescription ?: @"Prefill residual readback failed");
+            return false;
+        }
+        memcpy(out_res, tmp.contents, bytes);
+        return true;
+    }
+}

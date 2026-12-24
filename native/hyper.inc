@@ -13,6 +13,7 @@ typedef struct {
     const Projection *lm_head;
     uint32_t *tokens;
     float *hidden;
+    float *pre_mixer;
     float eps;
     bool head_last_only;
     bool need_hidden;

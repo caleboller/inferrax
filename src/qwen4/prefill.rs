@@ -162,6 +162,7 @@ impl Qwen4 {
             Some(&self.cached_final),
             None,
             true,
+            false,
         )? {
             Some(spec) => spec,
             None => return skip("no_final_spec"),
@@ -233,6 +234,10 @@ impl Qwen4 {
         let mut wave_ranges: Vec<(usize, usize, usize, usize)> = Vec::new();
         let mut waves_ffi: Vec<PrefillMoeWave> = Vec::new();
         let mut unique_experts: Vec<u32> = Vec::with_capacity(256);
+        let mut hit_experts: Vec<u32> = Vec::with_capacity(256);
+        let mut miss_experts: Vec<u32> = Vec::with_capacity(256);
+        let mut group_ranges: Vec<(usize, usize)> = Vec::with_capacity(16);
+        let mut ordered_experts: Vec<u32> = Vec::with_capacity(256);
         let mut hot_ids: Vec<u32> = Vec::with_capacity(256);
         let mut counts_tmp: Vec<usize> = Vec::with_capacity(256);
         let mut group_tok_slots: Vec<u32> = Vec::new();
@@ -248,11 +253,20 @@ impl Qwen4 {
         let mut slab_off = 0usize;
         let prof = std::env::var_os("EMLX_PREFILL_PROF").is_some();
         let (mut t_emb, mut t_pre_delta, mut t_pre_gqa, mut t_cpu, mut t_exp, mut t_moe, mut t_fin) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        // Under bounded expert caches that cannot hold the full MoE table (< ~18.5 GiB
+        // for 40L Qwen4-35B), widen outer slab to 16K so 9K–16K prompts stream each
+        // layer's experts from SSD once instead of twice (~2x less SSD I/O).
+        let est_full_experts = num_layers.saturating_mul(256).saturating_mul(3 * 589_824);
+        let default_outer = if cache_budget < est_full_experts {
+            16384
+        } else {
+            PREFILL_OUTER_MAX
+        };
         let outer_max = std::env::var("EMLX_PREFILL_OUTER_MAX")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
             .filter(|&v| v >= 256)
-            .unwrap_or(PREFILL_OUTER_MAX);
+            .unwrap_or(default_outer);
         while slab_off < tokens.len() {
             let p = (tokens.len() - slab_off).min(outer_max);
             let slab_tokens = &tokens[slab_off..slab_off + p];
@@ -498,7 +512,43 @@ impl Qwen4 {
                 let expected_bytes = [expected_gu, expected_gu, expected_dn];
                 let bytes_per_expert = 2usize * expected_gu as usize + expected_dn as usize;
                 let max_exp_per_group = ((cache_budget / 4) / bytes_per_expert).clamp(1, experts);
-                let num_groups = unique_experts.len().div_ceil(max_exp_per_group).max(1);
+
+                // Partition into already-resident hits and missing experts so we can
+                // overlap GPU NAX compute on hits/chunk_g with background NVMe reads of chunk_{g+1}.
+                hit_experts.clear();
+                miss_experts.clear();
+                for &eid_u32 in &unique_experts {
+                    if c.expert_triple_ready_addrs(&switch_names_owned, eid_u32 as usize, expected_bytes) {
+                        hit_experts.push(eid_u32);
+                    } else {
+                        miss_experts.push(eid_u32);
+                    }
+                }
+                ordered_experts.clear();
+                group_ranges.clear();
+                let use_overlap = !miss_experts.is_empty()
+                    && p >= 256
+                    && (hit_experts.len() >= 8 || miss_experts.len() >= 96);
+                if use_overlap {
+                    for chunk in hit_experts.chunks(max_exp_per_group) {
+                        let s = ordered_experts.len();
+                        ordered_experts.extend_from_slice(chunk);
+                        group_ranges.push((s, ordered_experts.len()));
+                    }
+                    let miss_chunk = 64usize.min(max_exp_per_group).max(1);
+                    for chunk in miss_experts.chunks(miss_chunk) {
+                        let s = ordered_experts.len();
+                        ordered_experts.extend_from_slice(chunk);
+                        group_ranges.push((s, ordered_experts.len()));
+                    }
+                } else {
+                    for chunk in unique_experts.chunks(max_exp_per_group) {
+                        let s = ordered_experts.len();
+                        ordered_experts.extend_from_slice(chunk);
+                        group_ranges.push((s, ordered_experts.len()));
+                    }
+                }
+                let num_groups = group_ranges.len().max(1);
                 let single_group = num_groups == 1;
 
                 flat_tok.resize(total_assign, 0);
@@ -545,7 +595,37 @@ impl Qwen4 {
                 };
                 if let Some(t) = tc0 { t_cpu += t.elapsed().as_secs_f64() * 1000.0; }
 
-                for (g_idx, group_exps) in unique_experts.chunks(max_exp_per_group).enumerate() {
+                struct PrefillPinGuard<'a>(&'a Checkpoint);
+                impl Drop for PrefillPinGuard<'_> {
+                    fn drop(&mut self) {
+                        self.0.set_expert_pin(None);
+                    }
+                }
+                let _pin_guard = if num_groups > 1 {
+                    let pin_prefix = switch_names_owned[0]
+                        .strip_suffix(".gate_proj")
+                        .unwrap_or(&switch_names_owned[0]);
+                    c.set_expert_pin(Some(pin_prefix));
+                    Some(PrefillPinGuard(c))
+                } else {
+                    None
+                };
+
+                // If group 0 consists of already-resident hits, kick off group 1 SSD reads immediately!
+                if use_overlap && !hit_experts.is_empty() && group_ranges.len() >= 2 {
+                    let (s0, e0) = group_ranges[0];
+                    let (s1, e1) = group_ranges[1];
+                    if ((e0 - s0) + (e1 - s1)).saturating_mul(bytes_per_expert) <= cache_budget / 3 {
+                        let _ = c.prefetch_experts_3(
+                            &switch_names_owned,
+                            &ordered_experts[s1..e1],
+                            expected_bytes,
+                        );
+                    }
+                }
+
+                for (g_idx, &(gs, ge)) in group_ranges.iter().enumerate() {
+                    let group_exps = &ordered_experts[gs..ge];
                     hot_ids.clear();
                     hot_ids.extend(
                         group_exps
@@ -567,6 +647,20 @@ impl Qwen4 {
                         }
                     };
                     if let Some(t) = te0 { t_exp += t.elapsed().as_secs_f64() * 1000.0; }
+                    // Overlap background NVMe reads of group g+1 with GPU NAX execution of group g!
+                    if g_idx + 1 < group_ranges.len() {
+                        let (ns, ne) = group_ranges[g_idx + 1];
+                        let next_exps = &ordered_experts[ns..ne];
+                        if (group_exps.len() + next_exps.len()).saturating_mul(bytes_per_expert)
+                            <= cache_budget / 3
+                        {
+                            let _ = c.prefetch_experts_3(
+                                &switch_names_owned,
+                                next_exps,
+                                expected_bytes,
+                            );
+                        }
+                    }
                     let flat_addrs: &[u64] = unsafe {
                         std::slice::from_raw_parts(addrs.as_ptr().cast::<u64>(), 256 * 3)
                     };
@@ -757,6 +851,24 @@ impl Qwen4 {
                 if is_last_slab {
                     let last_off = (fin_count as usize - 1) * width;
                     final_hidden = out_buf[last_off..last_off + width].to_vec();
+                }
+            }
+
+            if self.mtp_active() {
+                let ch = 4 * width;
+                let mut res_chunk = Vec::new();
+                let mut pos_in_slab = 0usize;
+                while pos_in_slab < p {
+                    let take = (p - pos_in_slab).min(256);
+                    res_chunk.resize(take * ch, 0.0);
+                    if let Err(e) = gpu.prefill_read_res(pos_in_slab as u32, take as u32, &mut res_chunk) {
+                        poison_all(&mut self.layers);
+                        return Err(e);
+                    }
+                    if let Some(m) = &mut self.mtp {
+                        m.observe_slab_flat(&slab_tokens[pos_in_slab..pos_in_slab + take], &res_chunk);
+                    }
+                    pos_in_slab += take;
                 }
             }
 

@@ -2722,3 +2722,169 @@ fn qwen4_concurrent_shared_prefix_clones_warm_and_coalesces_cold() {
         assert_eq!(warm_out[i], warm_expected[i].1, "warm cloned output mismatch for peer {i}");
     }
 }
+
+#[test]
+fn qwen4_native_mtp_matches_serial_and_speculates() {
+    // Build a 256-wide packed hybrid Qwen4 fixture (full + linear attention, 4-bit routed MoE)
+    // and attach a native Qwen4 MTP head (`language_model.mtp.*`).
+    let f = Fixture::packed(true, false);
+    let cfg_path = f.0.join("config.json");
+    let mut cfg: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    cfg["text_config"]["mtp"] = json!({
+        "hybrid": true,
+        "layer_types": ["full_attention"],
+        "num_hidden_layers": 1,
+        "rope_theta": 10000000
+    });
+    cfg["text_config"]["mtp_num_hidden_layers"] = json!(1);
+    cfg["text_config"]["mtp_use_dedicated_embeddings"] = json!(false);
+    fs::write(&cfg_path, cfg.to_string()).unwrap();
+
+    // Load existing safetensors and append native `language_model.mtp.*` tensors.
+    let st_path = f.0.join("model.safetensors");
+    let orig_bytes = fs::read(&st_path).unwrap();
+    let hdr_len = u64::from_le_bytes(orig_bytes[..8].try_into().unwrap()) as usize;
+    let mut header: serde_json::Map<String, Value> =
+        serde_json::from_slice(&orig_bytes[8..8 + hdr_len]).unwrap();
+    let mut data = orig_bytes[8 + hdr_len..].to_vec();
+    let mut add = |name: &str, dtype: &str, shape: &[usize], bytes: &[u8]| {
+        let start = data.len();
+        data.extend_from_slice(bytes);
+        header.insert(
+            format!("language_model.{name}"),
+            json!({"dtype": dtype, "shape": shape, "data_offsets": [start, data.len()]}),
+        );
+    };
+    let mut add_f32 = |name: &str, shape: &[usize], vals: &[f32]| {
+        assert_eq!(shape.iter().product::<usize>(), vals.len(), "{name}");
+        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        add(name, "F32", shape, &bytes);
+    };
+
+    // MTP pre-FC norms & projections (zero-centered RMSNorm offset + near-identity fc projections).
+    add_f32("mtp.pre_fc_norm_embedding.weight", &[256], &[0.0; 256]);
+    add_f32("mtp.pre_fc_norm_hidden.weight", &[1024], &[0.0; 1024]);
+    let mut fc_e = vec![0.0f32; 256 * 256];
+    let mut fc_h = vec![0.0f32; 256 * 256];
+    for i in 0..256 {
+        fc_e[i * 256 + i] = 0.25;
+        fc_h[i * 256 + i] = 0.75;
+    }
+    add_f32("mtp.fc_embedding.weight", &[256, 256], &fc_e);
+    add_f32("mtp.fc_hidden.weight", &[256, 256], &fc_h);
+
+    // Clone layer 0's attention, hyperconnections, MoE, and final mixer weights into `mtp.*`.
+    let copy_keys: Vec<(String, String)> = header
+        .keys()
+        .filter_map(|k| {
+            if let Some(suf) = k.strip_prefix("language_model.model.layers.0.") {
+                Some((k.clone(), format!("language_model.mtp.layers.0.{suf}")))
+            } else if let Some(suf) = k.strip_prefix("language_model.model.hyper_connection_mixer.") {
+                Some((k.clone(), format!("language_model.mtp.hyper_connection_mixer.{suf}")))
+            } else {
+                None
+            }
+        })
+        .collect();
+    for (src_k, dst_k) in copy_keys {
+        let entry = header[&src_k].clone();
+        let offs = entry["data_offsets"].as_array().unwrap();
+        let s0 = offs[0].as_u64().unwrap() as usize;
+        let s1 = offs[1].as_u64().unwrap() as usize;
+        let start = data.len();
+        data.extend_from_within(s0..s1);
+        header.insert(
+            dst_k,
+            json!({
+                "dtype": entry["dtype"],
+                "shape": entry["shape"],
+                "data_offsets": [start, data.len()]
+            }),
+        );
+    }
+    let mut hdr_str = Value::Object(header).to_string();
+    while !hdr_str.len().is_multiple_of(8) {
+        hdr_str.push(' ');
+    }
+    let mut out_bytes = (hdr_str.len() as u64).to_le_bytes().to_vec();
+    out_bytes.extend_from_slice(hdr_str.as_bytes());
+    out_bytes.extend_from_slice(&data);
+    fs::write(&st_path, out_bytes).unwrap();
+
+    let ckpt = f.open();
+    assert!(ckpt.has_qwen4_mtp(), "expected has_qwen4_mtp() == true");
+    assert!(ckpt.has_builtin_mtp(), "expected has_builtin_mtp() == true");
+
+    let prompt = vec![0u32, 1, 2, 0, 1, 2];
+    let steps = 12usize;
+
+    // Ground-truth serial greedy tokens without MTP.
+    let mut serial_dec = ckpt.decoder().unwrap();
+    let mut logits = serial_dec.prefill(&prompt).unwrap();
+    let mut expected = Vec::with_capacity(steps);
+    for _ in 0..steps {
+        let tok = greedy_token(&logits).unwrap();
+        expected.push(tok);
+        logits = serial_dec.step(tok).unwrap();
+    }
+
+    // Speculative decode using native Qwen4 MTP (depth=3) + prefix cache reuse.
+    let mut sched = Scheduler::with_options(
+        &ckpt,
+        None,
+        inferrax::scheduler::SchedulerOptions {
+            max_sequences: 2,
+            token_budget: 64,
+            lookahead: 3,
+            max_model_len: None,
+            prefix_cache_entries: 4,
+        },
+    )
+    .unwrap();
+    sched.submit("mtp-1", prompt.clone(), steps).unwrap();
+    let mut got1 = Vec::new();
+    for _ in 0..100 {
+        if sched.is_empty() {
+            break;
+        }
+        for ev in sched.tick().unwrap() {
+            assert!(ev.error.is_none(), "mtp-1 error: {:?}", ev.error);
+            if let Some(tok) = ev.token {
+                got1.push(tok);
+            }
+        }
+    }
+    assert!(sched.is_empty());
+    assert_eq!(got1, expected, "Qwen4 native MTP output diverged from serial greedy");
+    let stats = sched.draft_stats();
+    assert!(
+        stats.verified > 0,
+        "expected Qwen4 native MTP to propose and verify drafts, got {stats:?}"
+    );
+
+    // Second request sharing prefix exercises Qwen4Mtp snapshot/restore/clone.
+    let prompt2 = vec![0u32, 1, 2, 0, 1, 2, 1];
+    let mut serial_dec2 = ckpt.decoder().unwrap();
+    let mut logits2 = serial_dec2.prefill(&prompt2).unwrap();
+    let mut expected2 = Vec::with_capacity(8);
+    for _ in 0..8 {
+        let tok = greedy_token(&logits2).unwrap();
+        expected2.push(tok);
+        logits2 = serial_dec2.step(tok).unwrap();
+    }
+    sched.submit("mtp-2", prompt2, 8).unwrap();
+    let mut got2 = Vec::new();
+    for _ in 0..100 {
+        if sched.is_empty() {
+            break;
+        }
+        for ev in sched.tick().unwrap() {
+            assert!(ev.error.is_none(), "mtp-2 error: {:?}", ev.error);
+            if let Some(tok) = ev.token {
+                got2.push(tok);
+            }
+        }
+    }
+    assert!(sched.is_empty());
+    assert_eq!(got2, expected2, "Qwen4 native MTP prefix-cached output diverged");
+}

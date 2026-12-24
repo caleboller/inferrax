@@ -134,6 +134,7 @@ pub(crate) struct ExpertCache {
     free_slices: std::collections::BTreeMap<usize, Vec<(usize, usize)>>,
     free_return: FreeSlabSlices,
     has_unslabbed: bool,
+    pinned_prefix: Option<String>,
 }
 
 impl ExpertCache {
@@ -191,7 +192,35 @@ impl ExpertCache {
             slab_cursors: Vec::new(), slab_live: Vec::new(),
             free_slices: std::collections::BTreeMap::new(), free_return: Arc::new(Mutex::new(Vec::new())),
             has_unslabbed: false,
+            pinned_prefix: None,
         })
+    }
+
+    pub(crate) fn set_pinned_prefix(&mut self, prefix: Option<&str>) {
+        self.pinned_prefix = prefix.map(str::to_owned);
+    }
+
+    fn pick_eviction_victim(&self) -> Option<usize> {
+        if let Some(pin) = self.pinned_prefix.as_deref() {
+            for seg in 0..2 {
+                let mut cur = self.queues[seg].head;
+                while cur != LRU_NONE {
+                    let slot = cur as usize;
+                    cur = self.lru[slot].next;
+                    if let Some(entry) = self.entries[slot].as_ref() {
+                        if !entry.key.starts_with(pin) {
+                            return Some(slot);
+                        }
+                    }
+                }
+            }
+        }
+        let head = if self.queues[0].head != LRU_NONE {
+            self.queues[0].head
+        } else {
+            self.queues[1].head
+        };
+        (head != LRU_NONE).then_some(head as usize)
     }
 
     fn drain_returned(&mut self) {
@@ -508,7 +537,7 @@ impl ExpertCache {
         };
         let mut storage = None;
         while self.reserved > self.budget - bytes {
-            let victim = if self.queues[0].head != LRU_NONE { self.queues[0].head } else { self.queues[1].head } as usize;
+            let Some(victim) = self.pick_eviction_victim() else { break };
             let result = self.resolve(victim);
             let old = self.remove(victim);
             if direct.is_some() && storage.is_none() {
@@ -551,10 +580,9 @@ impl ExpertCache {
             }
             storage = self.reclaim_slab_for(key, bytes)?;
             while self.reserved > self.budget.saturating_sub(bytes) {
-                let victim = if self.queues[0].head != LRU_NONE { self.queues[0].head } else { self.queues[1].head };
-                if victim == LRU_NONE { break; }
-                let result = self.resolve(victim as usize);
-                let _old = self.remove(victim as usize);
+                let Some(victim) = self.pick_eviction_victim() else { break };
+                let result = self.resolve(victim);
+                let _old = self.remove(victim);
                 self.counters.evictions += 1;
                 result?;
             }
@@ -842,6 +870,11 @@ impl ExpertCache {
 
     pub(crate) fn contains(&self, key: &str, expert: usize) -> bool {
         self.lookup(key, expert).is_some()
+    }
+
+    pub(crate) fn is_ready(&self, key: &str, expert: usize) -> bool {
+        let Some(slot) = self.lookup(key, expert) else { return false };
+        matches!(self.entries[slot].as_ref().map(|e| &e.state), Some(State::Ready(_)))
     }
 
     // Enumerate only published Metal allocations. No scheduling, LRU touches
@@ -1487,5 +1520,32 @@ mod tests {
         cache.evict_unslabbed("routed.mxfp4", 19).unwrap();
         assert!(cache.contains("routed.mxfp4", 19), "evict_unslabbed must keep slab-backed entries");
         assert!(cache.slab_enabled());
+    }
+
+    #[test]
+    fn pinned_prefix_protects_active_layer_during_prefetch() {
+        let mut cache = ExpertCache::new(vec![input(&[7u8; 64])], 16).unwrap();
+        // Fill 16 bytes with 2 old-layer entries (8B) and 2 active-layer entries (8B).
+        for e in 0..2 {
+            cache.prefetch("layers.0.switch_mlp.gate_proj", e, vec![(0, 0..4)]).unwrap();
+            assert!(!cache.is_ready("layers.0.switch_mlp.gate_proj", e));
+            let _ = cache.get("layers.0.switch_mlp.gate_proj", e).unwrap().unwrap();
+            assert!(cache.is_ready("layers.0.switch_mlp.gate_proj", e));
+            // Promote layer 0 entries into protected segment queues[1] so layer 1 sits in queues[0].
+            let _ = cache.get("layers.0.switch_mlp.gate_proj", e).unwrap().unwrap();
+        }
+        for e in 0..2 {
+            cache.prefetch("layers.1.switch_mlp.gate_proj", e, vec![(0, 0..4)]).unwrap();
+            let _ = cache.get("layers.1.switch_mlp.gate_proj", e).unwrap().unwrap();
+        }
+        // Pin layer 1 while prefetching 2 more layer 1 misses: must evict layer 0, NEVER layer 1!
+        cache.set_pinned_prefix(Some("layers.1.switch_mlp"));
+        cache.prefetch("layers.1.switch_mlp.gate_proj", 2, vec![(0, 0..4)]).unwrap();
+        cache.prefetch("layers.1.switch_mlp.gate_proj", 3, vec![(0, 0..4)]).unwrap();
+        assert!(cache.is_ready("layers.1.switch_mlp.gate_proj", 0));
+        assert!(cache.is_ready("layers.1.switch_mlp.gate_proj", 1));
+        assert!(!cache.contains("layers.0.switch_mlp.gate_proj", 0));
+        assert!(!cache.contains("layers.0.switch_mlp.gate_proj", 1));
+        cache.set_pinned_prefix(None);
     }
 }

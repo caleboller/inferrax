@@ -19,6 +19,10 @@ Reproduce short-prompt sweeps with [`benchmarks/compare.py`](benchmarks/compare.
 </p>
 
 <p align="center">
+  <img src="docs/editorial-qwen4-caps.png" alt="Qwen4-35B-A3B bounded 4 GB and 8 GB expert cap benchmark comparison showing Inferrax v0.1.1 hit/miss GPU-I/O overlap and 16K outer prefill slab vs v0.1.0." width="860">
+</p>
+
+<p align="center">
   <img src="docs/editorial-inkling2.png" alt="Inkling-2-Mini benchmark comparison across Inferrax v0.1.1 (INT8 KV, FP16 KV, and 8 GB bounded cap) vs Apple MLX mlx_vlm." width="860">
 </p>
 
@@ -66,17 +70,17 @@ Reproduce short-prompt sweeps with [`benchmarks/compare.py`](benchmarks/compare.
 ### Model 2: Inkling-2-Mini (Looped 48-Visit MoE, Mixed NVFP4 + MXFP8)
 
 - **Checkpoint**: `lmstudio-community/Inkling-2-Mini-MLX-4bit` (`17.27 GiB` on disk, 24 physical layers unrolled into 48 visits via 3-pass looped core `6..17`, mixed NVFP4 `weight_scale_2` layers `0..19` + MXFP8 layers `20..23`, sliding-window + global banded-relative-bias attention with sinks & sigmoid gates, static/dynamic k=4 short convs, Block AttentionResidual, loop MessageControllers)
-- **Implementation**: Built cleanly from scratch on `inferrax`'s shared modular GPU primitives (`src/ops.rs`, `native/ops.{metal,inc}`) — zero model-specific GEMM/MoE/Attention rewrites, automatic Metal 4.1 NAX grouped MoE prefill + Metal 3.2 fallback
-- **Cross-engine fidelity vs Apple MLX (`mlx_vlm 0.8.3`, 64 full-vocab 200,058-token steps)**: FP16 KV Mean KLD = **`0.00223`** (**`100.0%` Top-1**, `100.0%` Top-5, PPL `9.847` vs `9.850`); INT8 KV Mean KLD = **`0.00427`** (**`100.0%` Top-1**, `100.0%` Top-5, PPL `10.072`)
+- **Implementation**: Built cleanly on `inferrax`'s shared modular GPU primitives (`src/ops.rs`, `native/ops.{metal,inc}`) — native Metal 4.1 `MTL4` concurrent auto-hazard command tape, hardware NAX FlashAttention (`ops_attn_flash_nax`), NAX grouped MoE (`BM=64 BN=64 BK=64`), NAX dense BF16 GEMM, fused multi-projection decode & greedy LM head, GQA-grouped split-K decode, and Metal 3.2 fallback (`0.47–0.89 s` cold boot)
+- **Cross-engine fidelity vs Apple MLX (`mlx_vlm 0.8.3`, 64 full-vocab 200,058-token steps)**: FP16 KV Mean KLD = **`0.00265`** (**`98.4%` Top-1**, `100.0%` Top-5, PPL `9.754` vs `9.850`); INT8 KV Mean KLD = **`0.00608`** (**`96.9%` Top-1**, `100.0%` Top-5, PPL `10.050`)
 
 | Engine & Mode | Short Code (128 tok) | Short Chat (128 tok) | 4K Decode (TTFT) | 16K Decode (TTFT) | Peak Phys (Short / 4K / 16K) | Swap Delta |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | **Apple MLX** (`mlx_vlm 0.8.3`, full load) | 43.5 tok/s | 43.3 tok/s | 40.6 tok/s (3.39 s) | 39.1 tok/s (11.51 s) | 17.0 / 23.0 / **46.0 GiB** | 0.0 MiB |
-| **inferrax `v0.1.1`** (FP16 KV, 16 GiB cap) | 43.8–44.7 tok/s | 43.8 tok/s | **55.1 tok/s** (3.90 s) | **48.6 tok/s** (18.79 s) | 17.0 / 18.0 / **20.0 GiB** | **0.0 MiB** |
-| **inferrax `v0.1.1`** (`--kv-cache int8`, 16 GiB cap) | **47.4 tok/s** | **48.1 tok/s** | **54.5 tok/s** (3.90 s) | **47.7 tok/s** (18.98 s) | **16.0 / 17.0 / 18.0 GiB** *(2.56× less RAM)* | **0.0 MiB** |
-| **inferrax `v0.1.1`** (`--kv-cache int8`, **8 GiB cap**) | 25.6 tok/s | 26.1 tok/s | 26.6 tok/s (8.25 s) | — | **10.0 / 11.0 GiB** *(fits 16 GB Mac)* | **0.0 MiB** |
+| **inferrax `v0.1.1`** (FP16 KV, 16 GiB cap) | **71.5 tok/s** *(1.64×)* | **71.3 tok/s** *(1.65×)* | **68.0 tok/s** (**2.69 s**) | **60.0 tok/s** (**10.96 s**) | **16.0 / 16.0 / 17.0 GiB** | **0.0 MiB** |
+| **inferrax `v0.1.1`** (`--kv-cache int8`, 16 GiB cap) | **72.4 tok/s** *(1.67×)* | **72.6 tok/s** *(1.68×)* | **71.7 tok/s** (**2.15 s**, *1.58×*) | **63.2 tok/s** (**9.59 s**, *1.20×*) | **16.0 / 16.0 / 16.0 GiB** *(2.88× less RAM)* | **0.0 MiB** |
+| **inferrax `v0.1.1`** (`--kv-cache int8`, **8 GiB cap**) | 24.4 tok/s | 25.5 tok/s | 24.6 tok/s (11.4 s) | — | **9.4 / 10.0 GiB** *(fits 16 GB Mac)* | **0.0 MiB** |
 
-*(100% needle recall `COBALT-8821-DELTA` across 4K, 16K, and bounded 8 GiB cap.)*
+*(100% needle recall `COBALT-8821-DELTA` across 4K, 16K, and bounded 8 GiB cap; measured on M5 Max 64 GB with background desktop GPU activity.)*
 
 ### Model 3: Mistral 5 95B-A7B (MoE + MTP, 95B total / 7B active)
 
@@ -147,6 +151,17 @@ All long-context runs disable prefix caching (`--prefix-cache-entries 0` on `inf
 | 30,496 | 3,813 (8.00 s) / 153.1 *(22.0 GiB)* | **4,207** (7.25 s) / **231.5** *(22.0 GiB)* | Pass |
 | 61,346 | **5,771** (**10.63 s**) / 145.8 *(23.0 GiB)* | 3,850 (15.93 s) / **192.8** *(22.0 GiB)* | Pass |
 | 113,244 | **5,014** (**22.58 s**) / 130.8 *(25.0 GiB)* | 3,539 (32.00 s) / **212.6** *(24.0 GiB)* | Pass |
+
+### Qwen4-35B-A3B Tight Bounded Expert Caps (`4 GB` & `8 GB`, Single Stream, Ordinary Greedy)
+
+Measured across 2 rounds of 8 short 200-token prompts + a 9,813-token long prompt (`--kv-cache int8 --prefix-cache-entries 0`, `0.0 MiB` swap, no draft head). `v0.1.1` combines active-layer `ExpertCache` pinning, decode hit/miss GPU-I/O overlap, a single-pass `16384` outer prefill slab for tight caps, and 64-expert pipelined prefill micro-groups:
+
+| Expert Cap | Short Decode Median (2 Rounds) | Short Peak Prompt | 9.8K Prompt TTFT (`pp`) | Peak Phys Footprint | Swap Delta |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **4 GB** (`--expert-cache-mib 4096`) | **31.0–32.1 tok/s** | 34.5 tok/s | **2.50 s** (`3,928 tok/s`) | **8.00–8.56 GiB** | **0.0 MiB** |
+| **8 GB** (`--expert-cache-mib 8192`) | **46.8–49.1 tok/s** | 53.8 tok/s | **2.47–2.92 s** (`3,981 tok/s`) | **12.00–13.00 GiB** | **0.0 MiB** |
+
+*(Checkpoints that include native 4-stream HC `mtp.*` weights automatically enable `inferrax`'s built-in Qwen4 MTP drafter; `lmstudio-community/Qwen4-35B-A3B-MLX-4bit` ships without `mtp.*` tensors.)*
 
 ### Concurrent 4×16K Shared-Prefix Serving (`--cc 4 --prefix-cache-entries 4`, Issue #15)
 

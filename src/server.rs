@@ -2248,7 +2248,7 @@ impl Server {
                     None => {
                         let mut effective_lookahead = if cfg_for_thread.lookahead > 0 {
                             cfg_for_thread.lookahead
-                        } else if model.has_mistral5_mtp() {
+                        } else if model.has_builtin_mtp() {
                             3
                         } else {
                             0
@@ -2268,7 +2268,7 @@ impl Server {
                             }
                             other => other,
                         };
-                        if effective_lookahead > 0 && model.has_mistral5_mtp() {
+                        if effective_lookahead > 0 && model.has_builtin_mtp() {
                             builtin_mtp_depth = effective_lookahead;
                         }
                         if let Ok(ref mut sched) = s {

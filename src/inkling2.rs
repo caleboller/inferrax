@@ -18,7 +18,7 @@ use serde_json::Value;
 use std::collections::HashSet;
 use std::ffi::c_void;
 
-const PREFILL_CHUNK: usize = 512;
+const PREFILL_CHUNK: usize = 1024;
 const SPLIT_K_PARTS: u32 = 32;
 
 #[derive(Clone, Debug)]
@@ -266,7 +266,9 @@ struct VisitCache {
 impl VisitCache {
     fn new(gpu: &Linear, hidden: usize, nk: usize, hd: usize, sliding: usize, kv_int8: bool) -> Result<Self, String> {
         let is_sliding = sliding > 0;
-        let kv_cap = if is_sliding { sliding } else { 256 };
+        // Ring capacity = sliding + PREFILL_CHUNK so a full prefill chunk never
+        // overwrites ring slots still needed by earlier queries in the same chunk!
+        let kv_cap = if is_sliding { sliding + PREFILL_CHUNK } else { 256 };
         let elem_bytes = if kv_int8 { 1 } else { 2 };
         let kv_bytes = kv_cap * nk * hd * elem_bytes;
         let k_cache = OpsBuffer::new(gpu, kv_bytes, false)?;
@@ -285,10 +287,6 @@ impl VisitCache {
         let c1 = OpsBuffer::new(gpu, kv_conv_bytes, false)?;
         let c2 = OpsBuffer::new(gpu, h_conv_bytes, false)?;
         let c3 = OpsBuffer::new(gpu, h_conv_bytes, false)?;
-        c0.zero(gpu);
-        c1.zero(gpu);
-        c2.zero(gpu);
-        c3.zero(gpu);
         Ok(Self {
             is_sliding,
             nk,
@@ -359,7 +357,7 @@ impl VisitCache {
 struct Scratch {
     cap: usize,
     x_cur: OpsBuffer,
-    x_norm: OpsBuffer,
+    x_norm: [OpsBuffer; 3],
     x_h: OpsBuffer,
     x_sum: OpsBuffer,
     mixed: OpsBuffer,
@@ -387,10 +385,10 @@ struct Scratch {
     prelude_x: OpsBuffer,
     bank: OpsBuffer,
     messages: OpsBuffer,
-    msg_pair: OpsBuffer,
-    msg_hid: OpsBuffer,
-    msg_forget: OpsBuffer,
-    msg_gain: OpsBuffer,
+    msg_pair: [OpsBuffer; 3],
+    msg_hid: [OpsBuffer; 3],
+    msg_forget: [OpsBuffer; 3],
+    msg_gain: [OpsBuffer; 3],
     route_logits: OpsBuffer,
     top_ids: OpsBuffer,
     top_wts: OpsBuffer,
@@ -430,7 +428,11 @@ impl Scratch {
         Ok(Self {
             cap,
             x_cur: OpsBuffer::new(gpu, cap * h * 4, true)?,
-            x_norm: OpsBuffer::new(gpu, cap * h * 4, false)?,
+            x_norm: [
+                OpsBuffer::new(gpu, cap * h * 4, false)?,
+                OpsBuffer::new(gpu, cap * h * 4, false)?,
+                OpsBuffer::new(gpu, cap * h * 4, false)?,
+            ],
             x_h: OpsBuffer::new(gpu, cap * max_dim * 2, false)?,
             x_sum: OpsBuffer::new(gpu, cap * (max_dim / 64).max(1) * 4, false)?,
             mixed: OpsBuffer::new(gpu, 3 * cap * h * 4, false)?,
@@ -458,10 +460,26 @@ impl Scratch {
             prelude_x: OpsBuffer::new(gpu, cap * h * 4, false)?,
             bank: OpsBuffer::new(gpu, max_blocks * cap * h * 4, false)?,
             messages: OpsBuffer::new(gpu, 4 * cap * h * 4, false)?,
-            msg_pair: OpsBuffer::new(gpu, cap * 2 * h * 4, false)?,
-            msg_hid: OpsBuffer::new(gpu, cap * rank * 4, false)?,
-            msg_forget: OpsBuffer::new(gpu, cap * h * 4, false)?,
-            msg_gain: OpsBuffer::new(gpu, cap * h * 4, false)?,
+            msg_pair: [
+                OpsBuffer::new(gpu, cap * 2 * h * 4, false)?,
+                OpsBuffer::new(gpu, cap * 2 * h * 4, false)?,
+                OpsBuffer::new(gpu, cap * 2 * h * 4, false)?,
+            ],
+            msg_hid: [
+                OpsBuffer::new(gpu, cap * rank * 4, false)?,
+                OpsBuffer::new(gpu, cap * rank * 4, false)?,
+                OpsBuffer::new(gpu, cap * rank * 4, false)?,
+            ],
+            msg_forget: [
+                OpsBuffer::new(gpu, cap * h * 4, false)?,
+                OpsBuffer::new(gpu, cap * h * 4, false)?,
+                OpsBuffer::new(gpu, cap * h * 4, false)?,
+            ],
+            msg_gain: [
+                OpsBuffer::new(gpu, cap * h * 4, false)?,
+                OpsBuffer::new(gpu, cap * h * 4, false)?,
+                OpsBuffer::new(gpu, cap * h * 4, false)?,
+            ],
             route_logits: OpsBuffer::new(gpu, cap * cfg.n_experts * 4, false)?,
             top_ids: OpsBuffer::new(gpu, cap * cfg.top_k * 4, true)?,
             top_wts: OpsBuffer::new(gpu, cap * cfg.top_k * 4, true)?,
@@ -818,6 +836,11 @@ impl Inkling2 {
         for &li in &cfg.layer_indices {
             let l = &layers[li];
             visits.push(VisitCache::new(gpu, cfg.hidden, l.nk, l.hd, l.sliding, kv_int8)?);
+        }
+        // Zero all 4*N conv states in ONE single Metal blit command buffer instead of 192 sync waits!
+        {
+            let zero_refs: Vec<&OpsBuffer> = visits.iter().flat_map(|v| v.convs.iter()).collect();
+            OpsBuffer::zero_many(gpu, &zero_refs);
         }
         let scratch = Scratch::new(gpu, &cfg, 1)?;
         let limit = cfg.max_pos.min(131_072);
@@ -1226,68 +1249,199 @@ impl Inkling2 {
                         layer.v_norm.as_ref().unwrap().as_buf(),
                     ]
                 };
-                for p in 0..3 {
-                    let raw_src = src_for_part(p);
-                    let post_ctrl = if has_messages {
-                        let ctrls = layer.controllers.as_ref().unwrap();
-                        Self::encode_controller(
-                            &mut self.tape,
-                            &ctrls[p],
-                            raw_src,
+                if has_messages {
+                    // Breadth-first stage scheduling across Q/K/V MessageControllers:
+                    // runs all 3 pair-norms, all 3 down-projs, all 3 gate-applys, and all 3 RMSNorms
+                    // concurrently in 4 parallel waves (3 barriers instead of 9, 3x GPU occupancy!).
+                    let ctrls = layer.controllers.as_ref().unwrap();
+                    for p in 0..3 {
+                        self.tape.message_pair_norm(
+                            src_for_part(p),
                             self.scratch.messages.at(p * block_bytes),
-                            self.scratch.x_norm.as_buf(),
-                            self.scratch.msg_pair.as_buf(),
-                            self.scratch.msg_hid.as_buf(),
-                            self.scratch.msg_forget.as_buf(),
-                            self.scratch.msg_gain.as_buf(),
+                            self.scratch.msg_pair[p].as_buf(),
                             count,
                             h,
                             eps,
                         );
-                        self.scratch.x_norm.as_buf()
+                    }
+                    for p in 0..3 {
+                        self.tape.project(
+                            ctrls[p].down,
+                            self.scratch.msg_pair[p].as_buf(),
+                            OpsBuf::NULL,
+                            OpsBuf::NULL,
+                            self.scratch.msg_hid[p].as_buf(),
+                            count,
+                            false,
+                        );
+                    }
+                    let mut fused_all = count <= 4;
+                    if fused_all {
+                        for p in 0..3 {
+                            let ok = matches!(
+                                (ctrls[p].forget.bf16_dense_raw(), ctrls[p].gain.bf16_dense_raw()),
+                                (Some((_, _, fr, fc)), Some((_, _, gr, gc)))
+                                    if fr == h && gr == h && fc == gc && fc <= 128 && fc % 4 == 0
+                            );
+                            if !ok {
+                                fused_all = false;
+                                break;
+                            }
+                        }
+                    }
+                    if fused_all {
+                        for p in 0..3 {
+                            let (fb, fo, _, fc) = ctrls[p].forget.bf16_dense_raw().unwrap();
+                            let (gb, go, _, _) = ctrls[p].gain.bf16_dense_raw().unwrap();
+                            self.tape.message_gate_proj_apply(
+                                src_for_part(p),
+                                self.scratch.messages.at(p * block_bytes),
+                                self.scratch.msg_hid[p].as_buf(),
+                                OpsBuf::from_raw(fb, fo),
+                                OpsBuf::from_raw(gb, go),
+                                self.scratch.x_norm[p].as_buf(),
+                                count,
+                                h,
+                                fc,
+                            );
+                        }
                     } else {
-                        raw_src
-                    };
-                    self.tape.rms_norm(
-                        post_ctrl,
-                        None,
-                        Some(norms[p]),
-                        dsts[p],
-                        count,
-                        h,
-                        eps,
-                        0.0,
-                    );
+                        for p in 0..3 {
+                            self.tape.project(
+                                ctrls[p].forget,
+                                self.scratch.msg_hid[p].as_buf(),
+                                OpsBuf::NULL,
+                                OpsBuf::NULL,
+                                self.scratch.msg_forget[p].as_buf(),
+                                count,
+                                false,
+                            );
+                            self.tape.project(
+                                ctrls[p].gain,
+                                self.scratch.msg_hid[p].as_buf(),
+                                OpsBuf::NULL,
+                                OpsBuf::NULL,
+                                self.scratch.msg_gain[p].as_buf(),
+                                count,
+                                false,
+                            );
+                        }
+                        for p in 0..3 {
+                            self.tape.message_gate_apply(
+                                src_for_part(p),
+                                self.scratch.messages.at(p * block_bytes),
+                                self.scratch.msg_forget[p].as_buf(),
+                                self.scratch.msg_gain[p].as_buf(),
+                                self.scratch.x_norm[p].as_buf(),
+                                count * h,
+                            );
+                        }
+                    }
+                    for p in 0..3 {
+                        self.tape.rms_norm(
+                            self.scratch.x_norm[p].as_buf(),
+                            None,
+                            Some(norms[p]),
+                            dsts[p],
+                            count,
+                            h,
+                            eps,
+                            0.0,
+                        );
+                    }
+                } else {
+                    for p in 0..3 {
+                        self.tape.rms_norm(
+                            src_for_part(p),
+                            None,
+                            Some(norms[p]),
+                            dsts[p],
+                            count,
+                            h,
+                            eps,
+                            0.0,
+                        );
+                    }
                 }
                 (dsts[0], dsts[1], dsts[2])
             };
 
-            // 4) Q / R / Gate / Sink / K / V projections + short convs
+            // 4) Q / R / Gate / Sink / K / V projections (fused multi-projection on decode, concurrent NAX on prefill!)
             let xh = self.scratch.x_h.as_buf();
             let xs = self.scratch.x_sum.as_buf();
+            let same_qkv = layer.is_sliding && !has_messages;
             if use_nax {
                 self.tape.prep_half_sum(q_in_buf, xh, xs, count, h);
             }
-            self.tape.project(layer.q_proj, q_in_buf, xh, xs, self.scratch.attn_q.as_buf(), count, use_nax);
-            self.tape.project(layer.r_proj, q_in_buf, xh, xs, self.scratch.attn_r.as_buf(), count, use_nax);
-            self.tape.project(layer.gate_proj, q_in_buf, xh, xs, self.scratch.attn_gate.as_buf(), count, use_nax);
-            self.tape.project(layer.sink_proj, q_in_buf, xh, xs, self.scratch.attn_sink.as_buf(), count, use_nax);
+            if same_qkv {
+                // Sliding layers without messages share q_in_buf across ALL 6 projections (1 fused kernel on decode!).
+                self.tape.project_multi(
+                    &[
+                        (layer.q_proj, self.scratch.attn_q.as_buf()),
+                        (layer.r_proj, self.scratch.attn_r.as_buf()),
+                        (layer.gate_proj, self.scratch.attn_gate.as_buf()),
+                        (layer.sink_proj, self.scratch.attn_sink.as_buf()),
+                        (layer.k_proj, self.scratch.attn_k.as_buf()),
+                        (layer.v_proj, self.scratch.attn_v.as_buf()),
+                    ],
+                    q_in_buf,
+                    xh,
+                    xs,
+                    count,
+                    use_nax,
+                );
+            } else {
+                self.tape.project_multi(
+                    &[
+                        (layer.q_proj, self.scratch.attn_q.as_buf()),
+                        (layer.r_proj, self.scratch.attn_r.as_buf()),
+                        (layer.gate_proj, self.scratch.attn_gate.as_buf()),
+                        (layer.sink_proj, self.scratch.attn_sink.as_buf()),
+                    ],
+                    q_in_buf,
+                    xh,
+                    xs,
+                    count,
+                    use_nax,
+                );
 
-            let same_qkv = layer.is_sliding && !has_messages;
-            if !same_qkv && use_nax {
-                self.tape.prep_half_sum(k_in_buf, xh, xs, count, h);
-            }
-            self.tape.project(layer.k_proj, k_in_buf, xh, xs, self.scratch.attn_k.as_buf(), count, use_nax);
-            if let KvConvWeights::Dynamic { k_proj, .. } = &layer.kv_conv {
-                self.tape.project(*k_proj, k_in_buf, xh, xs, self.scratch.dyn_kw.as_buf(), count, use_nax);
-            }
+                if use_nax {
+                    self.tape.prep_half_sum(k_in_buf, xh, xs, count, h);
+                }
+                if let KvConvWeights::Dynamic { k_proj, .. } = &layer.kv_conv {
+                    self.tape.project_multi(
+                        &[
+                            (layer.k_proj, self.scratch.attn_k.as_buf()),
+                            (*k_proj, self.scratch.dyn_kw.as_buf()),
+                        ],
+                        k_in_buf,
+                        xh,
+                        xs,
+                        count,
+                        use_nax,
+                    );
+                } else {
+                    self.tape.project(layer.k_proj, k_in_buf, xh, xs, self.scratch.attn_k.as_buf(), count, use_nax);
+                }
 
-            if !same_qkv && use_nax {
-                self.tape.prep_half_sum(v_in_buf, xh, xs, count, h);
-            }
-            self.tape.project(layer.v_proj, v_in_buf, xh, xs, self.scratch.attn_v.as_buf(), count, use_nax);
-            if let KvConvWeights::Dynamic { v_proj, .. } = &layer.kv_conv {
-                self.tape.project(*v_proj, v_in_buf, xh, xs, self.scratch.dyn_vw.as_buf(), count, use_nax);
+                if use_nax {
+                    self.tape.prep_half_sum(v_in_buf, xh, xs, count, h);
+                }
+                if let KvConvWeights::Dynamic { v_proj, .. } = &layer.kv_conv {
+                    self.tape.project_multi(
+                        &[
+                            (layer.v_proj, self.scratch.attn_v.as_buf()),
+                            (*v_proj, self.scratch.dyn_vw.as_buf()),
+                        ],
+                        v_in_buf,
+                        xh,
+                        xs,
+                        count,
+                        use_nax,
+                    );
+                } else {
+                    self.tape.project(layer.v_proj, v_in_buf, xh, xs, self.scratch.attn_v.as_buf(), count, use_nax);
+                }
             }
 
             let kv_ch = layer.nk * layer.hd;
@@ -1340,7 +1494,8 @@ impl Inkling2 {
                 }
             }
 
-            // 5) Head prep: L2 clip + scale (+ global log scaling on Q and R) + V unweighted RMSNorm
+            // 5) Head prep: Q & R clip/scale run CONCURRENTLY with K & V short_convs above;
+            // K L2-clip & unweighted V RMSNorm are fused directly into `ops_kv_write` below (0 extra barriers!).
             let (lf, la) = if !layer.is_sliding && self.cfg.log_scaling_floor > 0.0 {
                 (self.cfg.log_scaling_floor, self.cfg.log_scaling_alpha)
             } else {
@@ -1359,32 +1514,6 @@ impl Inkling2 {
                 la,
             );
             self.tape.l2_clip_scale(
-                self.scratch.attn_k_conv.as_buf(),
-                None,
-                count,
-                layer.nk,
-                layer.hd,
-                base_pos,
-                self.cfg.qk_l2_clip,
-                eps,
-                0.0,
-                0.0,
-            );
-            if self.cfg.use_value_norm {
-                self.tape.l2_clip_scale(
-                    self.scratch.attn_v_conv.as_buf(),
-                    None,
-                    count,
-                    layer.nk,
-                    layer.hd,
-                    base_pos,
-                    0.0,
-                    eps,
-                    0.0,
-                    0.0,
-                );
-            }
-            self.tape.l2_clip_scale(
                 self.scratch.attn_r.as_buf(),
                 Some(layer.rel_scale.as_buf()),
                 count,
@@ -1397,7 +1526,7 @@ impl Inkling2 {
                 la,
             );
 
-            // 6) KV cache write (FP16 or INT8) + FlashAttention (banded rel-bias + sink + sigmoid gate)
+            // 6) KV cache write (FP16 or INT8, with fused K L2-clip + V RMSNorm) + FlashAttention
             let attn_p = OpsAttnParams {
                 count: count as u32,
                 base_pos: base_pos as u32,
@@ -1413,6 +1542,8 @@ impl Inkling2 {
                 kv_int8: u32::from(self.kv_int8),
                 scale: (layer.hd as f32).sqrt().recip(),
                 splits: SPLIT_K_PARTS,
+                k_clip_thresh: self.cfg.qk_l2_clip,
+                v_norm_eps: if self.cfg.use_value_norm { eps } else { 0.0 },
             };
             self.tape.kv_write(
                 self.scratch.attn_k_conv.as_buf(),
@@ -1497,16 +1628,16 @@ impl Inkling2 {
                     &ctrls[3],
                     self.scratch.mlp_in.as_buf(),
                     self.scratch.messages.at(3 * block_bytes),
-                    self.scratch.x_norm.as_buf(),
-                    self.scratch.msg_pair.as_buf(),
-                    self.scratch.msg_hid.as_buf(),
-                    self.scratch.msg_forget.as_buf(),
-                    self.scratch.msg_gain.as_buf(),
+                    self.scratch.x_norm[0].as_buf(),
+                    self.scratch.msg_pair[0].as_buf(),
+                    self.scratch.msg_hid[0].as_buf(),
+                    self.scratch.msg_forget[0].as_buf(),
+                    self.scratch.msg_gain[0].as_buf(),
                     count,
                     h,
                     eps,
                 );
-                self.scratch.x_norm.as_buf()
+                self.scratch.x_norm[0].as_buf()
             } else {
                 self.scratch.mlp_in.as_buf()
             };
@@ -1741,29 +1872,42 @@ impl Inkling2 {
                 self.scratch.mlp_in.at(last_off),
                 None,
                 Some(self.final_norm.as_buf()),
-                self.scratch.x_norm.as_buf(),
+                self.scratch.x_norm[0].as_buf(),
                 1,
                 h,
                 eps,
                 0.0,
             );
-            self.tape.project(
-                self.lm_head,
-                self.scratch.x_norm.as_buf(),
-                OpsBuf::NULL,
-                OpsBuf::NULL,
-                self.scratch.logits.as_buf(),
-                1,
-                false,
-            );
-            self.tape.logit_softcap_greedy(
-                self.scratch.logits.as_buf(),
-                self.scratch.win_ids.as_buf(),
-                self.scratch.win_vals.as_buf(),
-                self.cfg.vocab,
-                self.cfg.unpadded_vocab,
-                self.cfg.final_logit_softcap,
-            );
+            if need_logits {
+                self.tape.project(
+                    self.lm_head,
+                    self.scratch.x_norm[0].as_buf(),
+                    OpsBuf::NULL,
+                    OpsBuf::NULL,
+                    self.scratch.logits.as_buf(),
+                    1,
+                    false,
+                );
+                self.tape.logit_softcap_greedy(
+                    self.scratch.logits.as_buf(),
+                    self.scratch.win_ids.as_buf(),
+                    self.scratch.win_vals.as_buf(),
+                    self.cfg.vocab,
+                    self.cfg.unpadded_vocab,
+                    self.cfg.final_logit_softcap,
+                );
+            } else {
+                self.tape.lm_head_greedy(
+                    self.lm_head,
+                    self.scratch.x_norm[0].as_buf(),
+                    self.scratch.win_ids.as_buf(),
+                    self.scratch.win_vals.as_buf(),
+                    self.scratch.logits.as_buf(),
+                    self.cfg.vocab,
+                    self.cfg.unpadded_vocab,
+                    self.cfg.final_logit_softcap,
+                );
+            }
         }
 
         self.tape.execute(gpu, if all_resident { &self.cached_resident_slabs } else { &[] })?;

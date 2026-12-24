@@ -975,7 +975,7 @@ pub(super) fn chat(dir: &Path, raw_args: &[OsString]) -> Result<(), String> {
         None => {
             let mut eff_la = if lookahead > 0 {
                 lookahead
-            } else if model.has_mistral5_mtp() {
+            } else if model.has_builtin_mtp() {
                 3
             } else {
                 0
@@ -995,7 +995,7 @@ pub(super) fn chat(dir: &Path, raw_args: &[OsString]) -> Result<(), String> {
                 }
                 other => other?,
             };
-            if eff_la > 0 && !model.has_mistral5_mtp() {
+            if eff_la > 0 && !model.has_builtin_mtp() {
                 s.set_draft_tokenizer(formatter.tokenizer());
             }
             s
@@ -1005,7 +1005,7 @@ pub(super) fn chat(dir: &Path, raw_args: &[OsString]) -> Result<(), String> {
 
     let spec_str = if draft.is_some() {
         st.badge_green(&format!("DFLASH2 {}", draft_format.name().to_uppercase()))
-    } else if model.has_mistral5_mtp() {
+    } else if model.has_builtin_mtp() {
         let d = if lookahead > 0 { lookahead } else { 3 };
         st.badge_green(&format!("MTP depth={d}"))
     } else {

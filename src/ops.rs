@@ -72,6 +72,15 @@ impl OpsBuffer {
         unsafe { emlx_ops_buf_zero(gpu.handle_ptr(), self.handle, self.bytes) };
     }
 
+    pub fn zero_many(gpu: &Linear, bufs: &[&OpsBuffer]) {
+        if bufs.is_empty() {
+            return;
+        }
+        let ptrs: Vec<*mut c_void> = bufs.iter().map(|b| b.handle).collect();
+        let sizes: Vec<usize> = bufs.iter().map(|b| b.bytes).collect();
+        unsafe { emlx_ops_buf_zero_many(gpu.handle_ptr(), ptrs.as_ptr(), sizes.as_ptr(), bufs.len()) };
+    }
+
     pub fn as_slice<T: Copy>(&self, len: usize) -> &[T] {
         assert!(self.shared, "OpsBuffer::as_slice requires shared buffer");
         assert!(len * std::mem::size_of::<T>() <= self.bytes);
@@ -161,6 +170,8 @@ pub(crate) struct OpsAttnParams {
     pub kv_int8: u32,
     pub scale: f32,
     pub splits: u32,
+    pub k_clip_thresh: f32,
+    pub v_norm_eps: f32,
 }
 
 #[repr(C)]
@@ -263,17 +274,27 @@ const OP_MOE_RUN: u32 = 13;
 const OP_COPY_BUF: u32 = 14;
 const OP_LOGIT_SOFTCAP_GREEDY: u32 = 15;
 const OP_MESSAGE_GATE_PROJ_APPLY: u32 = 16;
+const OP_PROJECT_MULTI: u32 = 17;
+const OP_LM_HEAD_GREEDY: u32 = 18;
 
 unsafe extern "C" {
     fn emlx_ops_buf_new(handle: *mut c_void, bytes: usize, shared: bool) -> *mut c_void;
     fn emlx_ops_buf_contents(buf: *mut c_void) -> *mut c_void;
     fn emlx_ops_buf_gpu_address(buf: *mut c_void) -> u64;
     fn emlx_ops_buf_zero(handle: *mut c_void, buf: *mut c_void, bytes: usize);
+    fn emlx_ops_buf_zero_many(
+        handle: *mut c_void,
+        bufs: *const *mut c_void,
+        bytes: *const usize,
+        count: usize,
+    );
     fn emlx_ops_buf_release(buf: *mut c_void);
     fn emlx_ops_execute(
         handle: *mut c_void,
         cmds: *const OpsCmd,
         cmd_count: usize,
+        extra_projs: *const NativeProjection,
+        extra_count: usize,
         slabs: *const *mut c_void,
         slab_count: usize,
         error: *mut c_char,
@@ -285,11 +306,13 @@ unsafe extern "C" {
 #[derive(Default)]
 pub(crate) struct OpsTape {
     cmds: Vec<OpsCmd>,
+    extra_projs: Vec<NativeProjection>,
 }
 
 impl OpsTape {
     pub fn clear(&mut self) {
         self.cmds.clear();
+        self.extra_projs.clear();
     }
 
     pub fn is_empty(&self) -> bool {
@@ -369,6 +392,43 @@ impl OpsTape {
         c.b[2] = x_sum;
         c.b[3] = out;
         self.cmds.push(c);
+    }
+
+    /// Fused multi-projection for 1..=6 projections sharing ONE input `x`.
+    /// On decode (M <= 4, affine 4-bit g64), executes all projections in ONE Metal
+    /// kernel launch staging `x` once into threadgroup half SRAM; on prefill, runs
+    /// them concurrently with zero inter-projection barriers.
+    pub fn project_multi(
+        &mut self,
+        items: &[(NativeProjection, OpsBuf)],
+        x_f32: OpsBuf,
+        x_h: OpsBuf,
+        x_sum: OpsBuf,
+        count: usize,
+        use_nax: bool,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        if items.len() == 1 {
+            self.project(items[0].0, x_f32, x_h, x_sum, items[0].1, count, use_nax);
+            return;
+        }
+        for chunk in items.chunks(6) {
+            let start = self.extra_projs.len();
+            let mut c = Self::blank(OP_PROJECT_MULTI);
+            c.flags = u32::from(use_nax);
+            c.count = count as u32;
+            c.aux_u32 = ((start as u32) << 8) | (chunk.len() as u32);
+            c.b[0] = x_f32;
+            c.b[1] = x_h;
+            c.b[2] = x_sum;
+            for (k, &(proj, out)) in chunk.iter().enumerate() {
+                self.extra_projs.push(proj);
+                c.b[3 + k] = out;
+            }
+            self.cmds.push(c);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -724,6 +784,35 @@ impl OpsTape {
         self.cmds.push(c);
     }
 
+    /// Fused LM head + optional softcap + tile argmax (avoids writing full logits
+    /// when only the greedy token ID is needed; falls back seamlessly for non-affine4).
+    pub fn lm_head_greedy(
+        &mut self,
+        proj: NativeProjection,
+        x_f32: OpsBuf,
+        win_ids: OpsBuf,
+        win_vals: OpsBuf,
+        logits_fallback: OpsBuf,
+        vocab: usize,
+        unpadded_vocab: usize,
+        softcap: f32,
+    ) {
+        let mut c = Self::blank(OP_LM_HEAD_GREEDY);
+        c.proj = proj;
+        c.b[0] = x_f32;
+        c.b[1] = win_ids;
+        c.b[2] = win_vals;
+        c.b[3] = logits_fallback;
+        c.p = OpsParamsUnion {
+            logit: OpsLogitParams {
+                vocab: vocab as u32,
+                unpadded_vocab: unpadded_vocab as u32,
+                softcap,
+            },
+        };
+        self.cmds.push(c);
+    }
+
     /// Execute the recorded tape inside ONE Metal command buffer (1 GPU wait total).
     pub fn execute(&self, gpu: &Linear, slabs: &[*mut c_void]) -> Result<(), String> {
         if self.cmds.is_empty() {
@@ -735,6 +824,8 @@ impl OpsTape {
                 gpu.handle_ptr(),
                 self.cmds.as_ptr(),
                 self.cmds.len(),
+                if self.extra_projs.is_empty() { ptr::null() } else { self.extra_projs.as_ptr() },
+                self.extra_projs.len(),
                 if slabs.is_empty() { ptr::null() } else { slabs.as_ptr() },
                 slabs.len(),
                 err.as_mut_ptr().cast(),
@@ -1151,6 +1242,7 @@ mod tests {
                     head_dim: hd as u32, kv_cap: total_len as u32, sliding: 0,
                     d_rel: d_rel as u32, rel_extent: rel_extent as u32,
                     has_sink: 1, has_gate: 1, kv_int8, scale, splits,
+                    k_clip_thresh: 0.0, v_norm_eps: 0.0,
                 },
             );
             tape.attn_flash(
@@ -1162,6 +1254,7 @@ mod tests {
                     head_dim: hd as u32, kv_cap: total_len as u32, sliding: 0,
                     d_rel: d_rel as u32, rel_extent: rel_extent as u32,
                     has_sink: 1, has_gate: 1, kv_int8, scale, splits,
+                    k_clip_thresh: 0.0, v_norm_eps: 0.0,
                 },
             );
             tape.execute(&gpu, &[]).unwrap();
@@ -1320,10 +1413,271 @@ mod tests {
                 }
             }
         }
-        assert!(max_abs_diff(out_dec.as_slice::<f32>(count * hidden), &ref_out) < 1e-3);
-        assert!(max_abs_diff(out_grp.as_slice::<f32>(count * hidden), &ref_out) < 1e-3);
-        assert!(max_abs_diff(out_gpu_grp.as_slice::<f32>(count * hidden), &ref_out) < 1e-3);
-        assert!(max_abs_diff(out_dec.as_slice::<f32>(count * hidden), out_grp.as_slice::<f32>(count * hidden)) < 1e-4);
-        assert!(max_abs_diff(out_dec.as_slice::<f32>(count * hidden), out_gpu_grp.as_slice::<f32>(count * hidden)) < 1e-4);
+        let d_dec = max_abs_diff(out_dec.as_slice::<f32>(count * hidden), &ref_out);
+        let d_grp = max_abs_diff(out_grp.as_slice::<f32>(count * hidden), &ref_out);
+        let d_gpu = max_abs_diff(out_gpu_grp.as_slice::<f32>(count * hidden), &ref_out);
+        let d_dec_grp = max_abs_diff(out_dec.as_slice::<f32>(count * hidden), out_grp.as_slice::<f32>(count * hidden));
+        // Both decode and grouped MoE paths use FP16 mid/slot_out (~1e-3 relative precision).
+        let scale_ref = ref_out.iter().map(|v| v.abs()).fold(1.0f32, f32::max);
+        assert!(d_dec < 2e-3 * scale_ref, "d_dec={d_dec} scale={scale_ref}");
+        assert!(d_grp < 2e-3 * scale_ref, "d_grp={d_grp} scale={scale_ref}");
+        assert!(d_gpu < 2e-3 * scale_ref, "d_gpu={d_gpu} scale={scale_ref}");
+        assert!(d_dec_grp < 2e-3 * scale_ref, "d_dec_grp={d_dec_grp} scale={scale_ref}");
+        assert!(max_abs_diff(out_grp.as_slice::<f32>(count * hidden), out_gpu_grp.as_slice::<f32>(count * hidden)) < 1e-4);
+    }
+
+    #[test]
+    fn ops_attn_flash_nax_fp16_int8_sliding_and_gqa3_parity() {
+        let gpu = Linear::new().expect("Metal device");
+        // Exercise both gqa=3 (hd=128, full causal, Inkling-2 global) and gqa=8 (hd=64, sliding=32)
+        // with count=40 (>= 16 triggers Metal 4.1 ops_attn_flash_nax!), banded rel-bias, sinks & gate.
+        let configs = [
+            (6usize, 2usize, 128usize, 0usize, 16usize, 48usize, 40usize),
+            (16usize, 2usize, 64usize, 32usize, 16usize, 32usize, 40usize),
+        ];
+        for &(nq, nk, hd, sliding, d_rel, rel_extent, count) in &configs {
+            let prefix = 24usize;
+            let total = prefix + count;
+            let q_all = det_vec(total * nq * hd, 71 + hd as u32, 0.5);
+            let k_all = det_vec(total * nk * hd, 72 + hd as u32, 0.5);
+            let v_all = det_vec(total * nk * hd, 73 + hd as u32, 0.5);
+            let rq_all = det_vec(total * nq * d_rel, 74 + hd as u32, 0.35);
+            let rel_proj = det_vec(d_rel * rel_extent, 75 + hd as u32, 0.25);
+            let sinks = det_vec(total * nq, 76 + hd as u32, 0.4);
+            let gates = det_vec(total * nq * hd, 77 + hd as u32, 0.6);
+
+            let scale = (hd as f32).sqrt().recip();
+            let mut ref_out = vec![0.0f32; count * nq * hd];
+            for t in 0..count {
+                let qpos = prefix + t;
+                let k_lo = if sliding > 0 && qpos + 1 > sliding { qpos + 1 - sliding } else { 0 };
+                for h in 0..nq {
+                    let kh = h / (nq / nk);
+                    let qv = &q_all[(qpos * nq + h) * hd..(qpos * nq + h + 1) * hd];
+                    let rqv = &rq_all[(qpos * nq + h) * d_rel..(qpos * nq + h + 1) * d_rel];
+                    let sink_v = sinks[qpos * nq + h];
+                    let mut scores = Vec::with_capacity(qpos + 1 - k_lo);
+                    let mut mx = sink_v;
+                    for kp in k_lo..=qpos {
+                        let kv = &k_all[(kp * nk + kh) * hd..(kp * nk + kh + 1) * hd];
+                        let mut s: f32 = qv.iter().zip(kv.iter()).map(|(a, b)| a * b).sum::<f32>() * scale;
+                        let dist = qpos - kp;
+                        if dist < rel_extent {
+                            for r in 0..d_rel {
+                                s += rqv[r] * rel_proj[r * rel_extent + dist];
+                            }
+                        }
+                        mx = mx.max(s);
+                        scores.push(s);
+                    }
+                    let mut denom = (sink_v - mx).exp();
+                    let mut acc = vec![0.0f32; hd];
+                    for (j, &s) in scores.iter().enumerate() {
+                        let kp = k_lo + j;
+                        let w = (s - mx).exp();
+                        denom += w;
+                        let vv = &v_all[(kp * nk + kh) * hd..(kp * nk + kh + 1) * hd];
+                        for d in 0..hd {
+                            acc[d] += w * vv[d];
+                        }
+                    }
+                    for d in 0..hd {
+                        let g = gates[(qpos * nq + h) * hd + d];
+                        let sig = 1.0 / (1.0 + (-g).exp());
+                        ref_out[(t * nq + h) * hd + d] = (acc[d] / denom) * sig;
+                    }
+                }
+            }
+
+            let k_b = upload_f32(&gpu, &k_all);
+            let v_b = upload_f32(&gpu, &v_all);
+            let q_chunk = upload_f32(&gpu, &q_all[prefix * nq * hd..]);
+            let rq_chunk = upload_f32(&gpu, &rq_all[prefix * nq * d_rel..]);
+            let rp_b = upload_f32(&gpu, &rel_proj);
+            let sk_chunk = upload_f32(&gpu, &sinks[prefix * nq..]);
+            let gt_chunk = upload_f32(&gpu, &gates[prefix * nq * hd..]);
+            let kv_cap = if sliding > 0 { sliding + count } else { total };
+
+            for &kv_int8 in &[0u32, 1u32] {
+                let eb = if kv_int8 == 0 { 2usize } else { 1usize };
+                let kc = OpsBuffer::new(&gpu, kv_cap * nk * hd * eb, false).unwrap();
+                let vc = OpsBuffer::new(&gpu, kv_cap * nk * hd * eb, false).unwrap();
+                let ks = OpsBuffer::new(&gpu, kv_cap * nk * 2, false).unwrap();
+                let vs = OpsBuffer::new(&gpu, kv_cap * nk * 2, false).unwrap();
+                let out_b = OpsBuffer::new(&gpu, count * nq * hd * 4, true).unwrap();
+
+                let mut tape = OpsTape::default();
+                tape.kv_write(
+                    k_b.as_buf(), v_b.as_buf(), kc.as_buf(), vc.as_buf(),
+                    Some(ks.as_buf()), Some(vs.as_buf()),
+                    OpsAttnParams {
+                        count: total as u32, base_pos: 0, nq: nq as u32, nk: nk as u32,
+                        head_dim: hd as u32, kv_cap: kv_cap as u32, sliding: sliding as u32,
+                        d_rel: d_rel as u32, rel_extent: rel_extent as u32,
+                        has_sink: 1, has_gate: 1, kv_int8, scale, splits: 1,
+                        k_clip_thresh: 0.0, v_norm_eps: 0.0,
+                    },
+                );
+                tape.attn_flash(
+                    q_chunk.as_buf(), kc.as_buf(), vc.as_buf(), Some(ks.as_buf()), Some(vs.as_buf()),
+                    Some(rq_chunk.as_buf()), Some(rp_b.as_buf()), Some(sk_chunk.as_buf()), Some(gt_chunk.as_buf()),
+                    out_b.as_buf(), None, None,
+                    OpsAttnParams {
+                        count: count as u32, base_pos: prefix as u32, nq: nq as u32, nk: nk as u32,
+                        head_dim: hd as u32, kv_cap: kv_cap as u32, sliding: sliding as u32,
+                        d_rel: d_rel as u32, rel_extent: rel_extent as u32,
+                        has_sink: 1, has_gate: 1, kv_int8, scale, splits: 1,
+                        k_clip_thresh: 0.0, v_norm_eps: 0.0,
+                    },
+                );
+                tape.execute(&gpu, &[]).unwrap();
+                let diff = max_abs_diff(out_b.as_slice::<f32>(ref_out.len()), &ref_out);
+                let tol = if kv_int8 == 0 { 3e-3 } else { 2e-2 };
+                assert!(
+                    diff < tol,
+                    "ops_attn_flash_nax (nq={nq} nk={nk} hd={hd} sl={sliding} int8={kv_int8}) diff={diff} > {tol}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ops_affine4_multi_decode_greedy_head_and_bf16_k4_parity() {
+        use crate::linear::Affine;
+        use safetensors::Dtype;
+        let gpu = Linear::new().expect("Metal device");
+        let cols = 768usize; // non-512 multiple (768 = 12 * 64 = 3 * 256), matches Inkling-2's 2304 pattern!
+        let ng = cols / 64;
+        let x_data = det_vec(cols, 91, 0.7);
+        let x_b = upload_f32(&gpu, &x_data);
+
+        // Build 6 distinct Affine 4-bit g64 projections (varying row counts including narrow 16 & 63)
+        let row_counts = [128usize, 63, 96, 16, 64, 48];
+        let mut packed_bufs = Vec::new();
+        let mut projs = Vec::new();
+        let mut y_bufs = Vec::new();
+        let mut refs = Vec::new();
+
+        for (pi, &rows) in row_counts.iter().enumerate() {
+            let mut w_u32 = vec![0u32; rows * (cols / 8)];
+            let mut sc_bf16 = vec![0u16; rows * ng];
+            let mut bi_bf16 = vec![0u16; rows * ng];
+            let mut ref_y = vec![0.0f32; rows];
+            for r in 0..rows {
+                let mut acc = 0.0f32;
+                for g in 0..ng {
+                    let sc = 0.05 + 0.01 * (((r + g + pi * 7) % 11) as f32);
+                    let bi = -0.35 + 0.03 * (((r * 3 + g + pi) % 9) as f32);
+                    let sc_u16 = (sc.to_bits() >> 16) as u16;
+                    let bi_u16 = (bi.to_bits() >> 16) as u16;
+                    sc_bf16[r * ng + g] = sc_u16;
+                    bi_bf16[r * ng + g] = bi_u16;
+                    let sc_f = f32::from_bits((sc_u16 as u32) << 16);
+                    let bi_f = f32::from_bits((bi_u16 as u32) << 16);
+                    for wi in 0..8 {
+                        let mut word = 0u32;
+                        for k in 0..8 {
+                            let nib = ((r * 13 + g * 7 + wi * 5 + k * 3 + pi * 17) & 15) as u32;
+                            word |= nib << (k * 4);
+                            let val = (nib as f32) * sc_f + bi_f;
+                            acc += val * x_data[g * 64 + wi * 8 + k];
+                        }
+                        w_u32[r * (cols / 8) + g * 8 + wi] = word;
+                    }
+                }
+                ref_y[r] = acc;
+            }
+            let w_bytes: Vec<u8> = w_u32.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let s_bytes: Vec<u8> = sc_bf16.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let b_bytes: Vec<u8> = bi_bf16.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let aff = Affine { bits: 4, group: 64, dtype: Dtype::BF16, scales: &s_bytes, biases: &b_bytes };
+            let total_b = w_bytes.len() + s_bytes.len() + b_bytes.len() + 512;
+            let pk = gpu.pack(cols, &w_bytes, Some(aff), total_b).unwrap();
+            let mat = crate::checkpoint::Matrix {
+                dtype: Dtype::U32,
+                rows,
+                width: cols,
+                data: &w_bytes,
+                affine: Some(aff),
+                native_quant: None,
+                packed: Some(&pk),
+                quant: None,
+            };
+            projs.push(NativeProjection::matrix(&mat).unwrap());
+            packed_bufs.push(pk);
+            y_bufs.push(OpsBuffer::new(&gpu, rows * 4, true).unwrap());
+            refs.push(ref_y);
+        }
+
+        // 1) Fused project_multi (6 projections in 1 kernel launch)
+        let items: Vec<(NativeProjection, OpsBuf)> = projs
+            .iter()
+            .zip(y_bufs.iter())
+            .map(|(&p, y)| (p, y.as_buf()))
+            .collect();
+        let mut tape = OpsTape::default();
+        tape.project_multi(&items, x_b.as_buf(), OpsBuf::NULL, OpsBuf::NULL, 1, false);
+        tape.execute(&gpu, &[]).unwrap();
+        for (pi, &rows) in row_counts.iter().enumerate() {
+            let got = y_bufs[pi].as_slice::<f32>(rows);
+            let diff = max_abs_diff(got, &refs[pi]);
+            assert!(diff < 2e-2, "project_multi[{pi}] diff={diff}");
+        }
+
+        // 2) Fused lm_head_greedy (on proj 0, 128 rows, unpadded=120, softcap=30.0)
+        let unpadded = 120usize;
+        let softcap = 30.0f32;
+        let n_tiles = (unpadded + 511) / 512;
+        let wids = OpsBuffer::new(&gpu, n_tiles * 4, true).unwrap();
+        let wvals = OpsBuffer::new(&gpu, n_tiles * 4, true).unwrap();
+        let lg_fb = OpsBuffer::new(&gpu, row_counts[0] * 4, true).unwrap();
+        tape.clear();
+        tape.lm_head_greedy(
+            projs[0], x_b.as_buf(), wids.as_buf(), wvals.as_buf(), lg_fb.as_buf(),
+            row_counts[0], unpadded, softcap,
+        );
+        tape.execute(&gpu, &[]).unwrap();
+        let (exp_i, exp_v) = refs[0][..unpadded]
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (i as u32, (v / softcap).tanh() * softcap))
+            .fold((0u32, f32::NEG_INFINITY), |(bi, bv), (i, v)| {
+                if v > bv || (v == bv && i < bi) { (i, v) } else { (bi, bv) }
+            });
+        assert_eq!(wids.as_slice::<u32>(1)[0], exp_i);
+        assert!((wvals.as_slice::<f32>(1)[0] - exp_v).abs() < 2e-2);
+
+        // 3) High-occupancy ops_dense_bf16_decode_k4 (rows=64, cols=768 BF16)
+        let drows = 64usize;
+        let dw_f32 = det_vec(drows * cols, 99, 0.5);
+        let dw_bf16: Vec<u16> = dw_f32.iter().map(|v| (v.to_bits() >> 16) as u16).collect();
+        let dw_bytes: Vec<u8> = dw_bf16.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let dpk = gpu.pack(cols, &dw_bytes, None, dw_bytes.len() + 256).unwrap();
+        let dmat = crate::checkpoint::Matrix {
+            dtype: Dtype::BF16,
+            rows: drows,
+            width: cols,
+            data: &dw_bytes,
+            affine: None,
+            native_quant: None,
+            packed: Some(&dpk),
+            quant: None,
+        };
+        let dproj = NativeProjection::matrix(&dmat).unwrap();
+        let dy_b = OpsBuffer::new(&gpu, drows * 4, true).unwrap();
+        tape.clear();
+        tape.project(dproj, x_b.as_buf(), OpsBuf::NULL, OpsBuf::NULL, dy_b.as_buf(), 1, false);
+        tape.execute(&gpu, &[]).unwrap();
+        let mut ref_dy = vec![0.0f32; drows];
+        for r in 0..drows {
+            let mut acc = 0.0f32;
+            for c in 0..cols {
+                let w = f32::from_bits((dw_bf16[r * cols + c] as u32) << 16);
+                acc += w * x_data[c];
+            }
+            ref_dy[r] = acc;
+        }
+        let ddiff = max_abs_diff(dy_b.as_slice::<f32>(drows), &ref_dy);
+        assert!(ddiff < 2e-3, "dense_bf16_decode_k4 diff={ddiff}");
     }
 }

@@ -133,6 +133,14 @@ unsafe extern "C" {
         error: *mut c_char,
         capacity: usize,
     ) -> bool;
+    fn emlx_prefill_read_res(
+        handle: *mut c_void,
+        start_tok: u32,
+        count: u32,
+        out_res: *mut f32,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> bool;
 }
 
 impl Linear {
@@ -217,6 +225,27 @@ impl Linear {
                 self.handle.as_ptr(),
                 desc,
                 out_hidden.as_mut_ptr(),
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        };
+        if ok { Ok(()) } else { Err(metal_error(&err)) }
+    }
+
+    pub(crate) fn prefill_read_res(
+        &self,
+        start_tok: u32,
+        count: u32,
+        out_res: &mut [f32],
+    ) -> Result<(), String> {
+        let mut err = [0u8; 4096];
+        // SAFETY: out_res holds count * 4 * width floats.
+        let ok = unsafe {
+            emlx_prefill_read_res(
+                self.handle.as_ptr(),
+                start_tok,
+                count,
+                out_res.as_mut_ptr(),
                 err.as_mut_ptr().cast(),
                 err.len(),
             )

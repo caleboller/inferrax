@@ -382,19 +382,25 @@ impl Decoder<'_> {
     pub(crate) fn has_builtin_mtp(&self) -> bool {
         match &self.state {
             State::Mistral5(s) => s.has_mtp(),
+            State::Qwen4(s) => s.has_mtp(),
             _ => false,
         }
     }
 
     pub(crate) fn enable_mtp(&mut self) {
-        if let State::Mistral5(s) = &mut self.state {
-            s.enable_mtp();
+        match &mut self.state {
+            State::Mistral5(s) => s.enable_mtp(),
+            State::Qwen4(s) => s.enable_mtp(),
+            _ => {}
         }
     }
 
     pub(crate) fn propose_mtp(&mut self, anchor_token: u32, max_drafts: usize) -> Result<Vec<u32>, String> {
+        let head = self.head().to_owned();
+        let vocab = self.vocab;
         match &mut self.state {
             State::Mistral5(s) => s.propose_mtp(self.checkpoint, anchor_token, max_drafts),
+            State::Qwen4(s) => s.propose_mtp(self.checkpoint, &head, vocab, anchor_token, max_drafts),
             _ => Ok(Vec::new()),
         }
     }
@@ -480,8 +486,10 @@ impl Decoder<'_> {
             let submitted = tokens.len() - 1;
             let result = hidden.next().expect("one mixer result per active window");
             let mut captured = Vec::new();
+            let mut pre_mixer = Vec::new();
             let ids = result.and_then(|out| {
                 captured = out.captured;
+                pre_mixer = out.pre_mixer;
                 if let Some(toks) = out.greedy {
                     return Ok(toks);
                 }
@@ -519,6 +527,7 @@ impl Decoder<'_> {
             }
             let State::Qwen4(state) = &mut decoder.state else { unreachable!() };
             state.accept(c, snapshot, &tokens[..keep])?;
+            state.observe_mtp(tokens, &pre_mixer, keep);
             decoder.finish_advance(start + keep);
             Ok((ids, submitted, 0, captured))
         }).collect()
@@ -688,6 +697,7 @@ impl Decoder<'_> {
         loop {
             let mut remaining = Qwen4::BATCH_ROWS;
             let mut active = Vec::new();
+            let mut active_tokens: Vec<&[u32]> = Vec::new();
             let mut destinations = Vec::new();
             let mut all_final_emit = true;
             for ((((decoder, _), tokens), result), &emit) in rows.iter_mut().zip(&mut pending).zip(&mut results).zip(emits) {
@@ -697,6 +707,7 @@ impl Decoder<'_> {
                 let (span, rest) = tokens.split_at(remaining.min(Qwen4::BATCH_TOKENS).min(tokens.len()));
                 if !emit || !rest.is_empty() { all_final_emit = false; }
                 active.push((state, span, *end - tokens.len(), decoder.multimodal.as_deref()));
+                active_tokens.push(span);
                 destinations.push(result);
                 *tokens = rest;
                 remaining -= span.len();
@@ -705,9 +716,10 @@ impl Decoder<'_> {
             if active.is_empty() { break; }
             let greedy_head = all_final_emit.then_some((head.as_str(), true));
             let outputs = Qwen4::forward_batch_capturing(checkpoint, &mut active, capture_layers, greedy_head);
-            for (result, output) in destinations.into_iter().zip(outputs) {
+            for (((state, _, _, _), span), (result, output)) in active.into_iter().zip(active_tokens).zip(destinations.into_iter().zip(outputs)) {
                 match output {
                     Ok(mut out) => if let Ok((_, slot, cap_slot, tok_slot)) = result {
+                        state.observe_mtp(span, &out.pre_mixer, span.len());
                         if let Some(mut toks) = out.greedy {
                             *tok_slot = toks.pop();
                         }

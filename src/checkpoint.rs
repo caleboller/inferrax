@@ -1334,6 +1334,83 @@ impl Checkpoint {
         cache.borrow_mut().schedule(base, index, ranges, Some((self.gpu()?, lanes)))
     }
 
+    /// Pin an active layer's expert key prefix against eviction while overlapping
+    /// GPU compute on resident hits with background SSD prefetch of misses.
+    pub(crate) fn set_expert_pin(&self, prefix: Option<&str>) {
+        if let Some(cache) = &self.experts {
+            cache.borrow_mut().set_pinned_prefix(prefix);
+        }
+    }
+
+    /// Non-blocking check whether all 3 planes (gate/up/down) of a stacked expert
+    /// are already resident and ready in `ExpertCache`.
+    pub(crate) fn expert_triple_ready(&self, names: &[String; 3], id: usize) -> bool {
+        let Some(cache) = &self.experts else { return true };
+        let ro = cache.borrow();
+        names.iter().all(|name| ro.is_ready(name, id))
+    }
+
+    /// Non-blocking check whether all 3 planes of a stacked expert are ready with
+    /// exact expected slabbed Metal byte lengths.
+    pub(crate) fn expert_triple_ready_addrs(
+        &self,
+        names: &[String; 3],
+        id: usize,
+        expected_bytes: [u32; 3],
+    ) -> bool {
+        let Some(cache) = &self.experts else { return false };
+        let ro = cache.borrow();
+        if !ro.slab_enabled() || id >= crate::experts::MAX_RESIDENT_EXPERTS {
+            return false;
+        }
+        for (j, name) in names.iter().enumerate() {
+            let ok = ro
+                .ready_addrs(name)
+                .is_some_and(|arr| arr[id].0 != 0 && arr[id].1 == expected_bytes[j]);
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Non-blocking prefetch of missing planes for a 3-plane MoE layer into the
+    /// background reader pool, overlapping NVMe reads with GPU execution of hits.
+    pub(crate) fn prefetch_experts_3(
+        &self,
+        switch_names: &[String; 3],
+        unique_ids: &[u32],
+        expected_bytes: [u32; 3],
+    ) -> Result<(), String> {
+        let Some(cache) = &self.experts else { return Ok(()) };
+        let missing: Vec<(usize, usize)> = {
+            let ro = cache.borrow();
+            if !ro.slab_enabled() {
+                return Ok(());
+            }
+            let per_exp = (expected_bytes[0] as usize)
+                .saturating_add(expected_bytes[1] as usize)
+                .saturating_add(expected_bytes[2] as usize);
+            if unique_ids.len().saturating_mul(per_exp) > ro.budget() / 3 {
+                return Ok(());
+            }
+            let mut out = Vec::new();
+            for &id_u32 in unique_ids {
+                let id = id_u32 as usize;
+                for (j, name) in switch_names.iter().enumerate() {
+                    if !ro.contains(name, id) {
+                        out.push((j, id));
+                    }
+                }
+            }
+            out
+        };
+        for &(j, id) in missing.iter().take(768) {
+            self.prefetch_expert(&switch_names[j], id)?;
+        }
+        Ok(())
+    }
+
     /// Check if ALL `n_experts` of a 3-projection (`gate`/`up`/`down`) MoE layer are already
     /// resident in slabbed Metal memory. Enables 1-command-buffer / 1-wait decode across all layers.
     pub(crate) fn try_all_experts_resident_vec(
@@ -1910,6 +1987,35 @@ impl Checkpoint {
         self.text()["model_type"] == "mistral_large5"
             && self.has("language_model.mtp.eagle_linear.weight")
             && self.has("language_model.mtp.layers.0.self_attn.qkv_proj.weight")
+    }
+
+    pub(crate) fn qwen4_mtp_prefix(&self) -> Option<&'static str> {
+        if self.text()["model_type"] != "qwen4_moe_text" {
+            return None;
+        }
+        for prefix in ["language_model.mtp", "model.mtp", "mtp"] {
+            if self.has(&format!("{prefix}.pre_fc_norm_embedding.weight"))
+                && self.has(&format!("{prefix}.pre_fc_norm_hidden.weight"))
+                && self.has(&format!("{prefix}.fc_embedding.weight"))
+                && self.has(&format!("{prefix}.fc_hidden.weight"))
+                && self.has(&format!("{prefix}.hyper_connection_mixer.hc_norm.weight"))
+                && self.has(&format!("{prefix}.hyper_connection_mixer.input_mix_weight_down.weight"))
+                && self.has(&format!("{prefix}.hyper_connection_mixer.input_mix_weight_up.weight"))
+                && (self.has(&format!("{prefix}.layers.0.self_attn.q_proj.weight"))
+                    || self.has(&format!("{prefix}.layers.0.linear_attn.in_proj_qkv.weight")))
+            {
+                return Some(prefix);
+            }
+        }
+        None
+    }
+
+    pub fn has_qwen4_mtp(&self) -> bool {
+        self.qwen4_mtp_prefix().is_some()
+    }
+
+    pub fn has_builtin_mtp(&self) -> bool {
+        self.has_mistral5_mtp() || self.has_qwen4_mtp()
     }
 
     pub(crate) fn linears<const N: usize>(

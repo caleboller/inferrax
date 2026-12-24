@@ -85,13 +85,15 @@ pub(crate) fn norm(c: &Checkpoint, name: &str, x: &[f32], eps: f32, offset: f32)
 
 impl Layer {
     pub(crate) fn new(c: &Checkpoint, model: &str, index: usize) -> Result<Self, String> {
-        let base = format!("{model}.layers.{index}");
+        Self::new_with_cfg(c, c.text(), format!("{model}.layers.{index}"), index)
+    }
+
+    pub(crate) fn new_with_cfg(c: &Checkpoint, cfg: &Value, base: String, index: usize) -> Result<Self, String> {
         if c.has(&format!("{base}.mlp.experts.gate_up_proj"))
             || c.has(&format!("{base}.mlp.experts.gate_up_proj.weight"))
         {
             return Err(format!("{base}: fused HF experts unsupported; expected split gate/up/down projections"));
         }
-        let cfg = c.text();
         let attention = if is_linear(cfg, index)? {
             Attention::Linear {
                 config: DeltaConfig::new(cfg, &format!("{base}.linear_attn"))?,

@@ -2,6 +2,7 @@
 //! QSA reduces to causal attention while every visible token fits in the budget.
 
 mod math;
+mod mtp;
 mod prefill;
 
 use crate::checkpoint::Checkpoint;
@@ -17,10 +18,12 @@ pub(crate) struct BatchOut {
     pub hidden: Vec<Vec<f32>>,
     pub captured: Vec<Vec<f32>>,
     pub greedy: Option<Vec<u32>>,
+    pub pre_mixer: Vec<Vec<f32>>,
 }
 
 pub(crate) struct Qwen4Template {
     layers: Vec<Layer>,
+    mtp: Option<mtp::Qwen4Mtp>,
     embed_base: &'static str,
     final_base: &'static str,
     head: &'static str,
@@ -35,6 +38,7 @@ pub(crate) struct Qwen4Template {
 
 pub(crate) struct Qwen4 {
     layers: Vec<Layer>,
+    mtp: Option<mtp::Qwen4Mtp>,
     embed_base: &'static str,
     pub(crate) final_base: &'static str,
     pub(crate) head: &'static str,
@@ -78,6 +82,7 @@ pub(crate) struct Qwen4PromptSnap {
     qk_slots: Vec<u32>,
     ple_bufs: Option<crate::linear::BufferSnapshot>,
     ple_meta: Vec<(NGrams, ShortConv, u32)>,
+    mtp: Option<mtp::Qwen4MtpSnap>,
 }
 
 struct PleMeta {
@@ -156,8 +161,18 @@ impl Qwen4 {
                 layers.push(Layer { block, ple, meta: l.meta.clone() });
             }
             if ok {
+                let mtp = match &tpl.mtp {
+                    Some(m) => match m.clone_fresh(c)? {
+                        Some(cloned) => Some(cloned),
+                        None => mtp::Qwen4Mtp::try_new(
+                            c, tpl.width, tpl.eps, tpl.limit, tpl.embed_base, tpl.embed_id, tpl.lm_head_id,
+                        )?,
+                    },
+                    None => None,
+                };
                 return Ok(Self {
                     layers,
+                    mtp,
                     embed_base: tpl.embed_base,
                     final_base: tpl.final_base,
                     head: tpl.head,
@@ -258,6 +273,7 @@ impl Qwen4 {
         ];
         let lm_head_id = c.entry_id(&format!("{head}.weight"));
         let cached_final = Rc::new(std::cell::Cell::new(None));
+        let mtp = mtp::Qwen4Mtp::try_new(c, width, eps, limit, embed_base, embed_id, lm_head_id)?;
         if layers.iter_mut().all(|l| l.block.resident_state().is_some()) {
             let mut tpl_layers = Vec::with_capacity(layers.len());
             let mut all_ok = true;
@@ -267,13 +283,51 @@ impl Qwen4 {
                 tpl_layers.push(Layer { block, ple, meta: l.meta.clone() });
             }
             if all_ok {
+                let tpl_mtp = match &mtp {
+                    Some(m) => m.clone_fresh(c)?,
+                    None => None,
+                };
                 c.set_qwen4_template(Rc::new(Qwen4Template {
-                    layers: tpl_layers, embed_base, final_base, head, embed_id, final_ids, lm_head_id,
+                    layers: tpl_layers, mtp: tpl_mtp, embed_base, final_base, head, embed_id, final_ids, lm_head_id,
                     cached_final: cached_final.clone(), width, eps, limit,
                 }));
             }
         }
-        Ok(Self { layers, embed_base, final_base, head, embed_id, final_ids, lm_head_id, cached_final, log_pool: LogPool::new(), embed_buf: Vec::new(), width, eps, limit, rope_delta: 0 })
+        Ok(Self { layers, mtp, embed_base, final_base, head, embed_id, final_ids, lm_head_id, cached_final, log_pool: LogPool::new(), embed_buf: Vec::new(), width, eps, limit, rope_delta: 0 })
+    }
+
+    pub(crate) fn has_mtp(&self) -> bool {
+        self.mtp.is_some()
+    }
+
+    pub(crate) fn enable_mtp(&mut self) {
+        if let Some(m) = &mut self.mtp {
+            m.enable();
+        }
+    }
+
+    pub(crate) fn mtp_active(&self) -> bool {
+        self.mtp.as_ref().is_some_and(|m| m.active)
+    }
+
+    pub(crate) fn observe_mtp(&mut self, tokens: &[u32], pre_mixer: &[Vec<f32>], keep: usize) {
+        if let Some(m) = &mut self.mtp {
+            m.observe(tokens, pre_mixer, keep);
+        }
+    }
+
+    pub(crate) fn propose_mtp(
+        &mut self,
+        c: &Checkpoint,
+        head: &str,
+        vocab: usize,
+        anchor_token: u32,
+        max_drafts: usize,
+    ) -> Result<Vec<u32>, String> {
+        let Some(m) = &mut self.mtp else {
+            return Ok(Vec::new());
+        };
+        m.propose(c, head, vocab, anchor_token, max_drafts)
     }
 
     pub(crate) fn context_limit(&self) -> usize { self.limit }
@@ -285,6 +339,9 @@ impl Qwen4 {
                 st.set_rope_delta(delta);
             }
         }
+        if let Some(m) = &mut self.mtp {
+            m.set_rope_delta(delta);
+        }
     }
 
     pub(crate) fn set_context_limit(&mut self, limit: usize) {
@@ -293,6 +350,9 @@ impl Qwen4 {
             if let Some(st) = l.block.resident_state() {
                 st.set_max_pos(limit);
             }
+        }
+        if let Some(m) = &mut self.mtp {
+            m.set_context_limit(limit);
         }
     }
 
@@ -342,7 +402,11 @@ impl Qwen4 {
         } else {
             Some(gpu.clone_buffers(&ple_ptrs)?)
         };
-        Some(Qwen4PromptSnap { pos, rope_delta: self.rope_delta, delta_bufs, qk_slots, ple_bufs, ple_meta })
+        let mtp = match &mut self.mtp {
+            Some(m) => Some(m.snapshot(c)?),
+            None => None,
+        };
+        Some(Qwen4PromptSnap { pos, rope_delta: self.rope_delta, delta_bufs, qk_slots, ple_bufs, ple_meta, mtp })
     }
 
     pub(crate) fn restore_prompt_snapshot(&mut self, c: &Checkpoint, snap: &Qwen4PromptSnap) -> bool {
@@ -391,6 +455,11 @@ impl Qwen4 {
                     p.gpu_pos = *gp;
                 }
                 ple_i += 1;
+            }
+        }
+        if let (Some(m), Some(ms)) = (&mut self.mtp, &snap.mtp) {
+            if !m.restore(c, ms) {
+                return false;
             }
         }
         true
@@ -452,6 +521,9 @@ impl Qwen4 {
             }
         }
         cloned.rope_delta = self.rope_delta;
+        if let Some(m) = &mut self.mtp {
+            cloned.mtp = Some(m.clone_live(c)?);
+        }
         Some(cloned)
     }
 
@@ -583,7 +655,7 @@ impl Qwen4 {
             if crate::interrupted() { return Err("interrupted".into()); }
             let end = count.min(i + State::MAX_DEPTH);
             let final_spec = if end == count {
-                build_final_spec(c, final_base, final_ids, lm_head_id, Some(&cached_final), greedy_head, final_cap_slot.is_some())?
+                build_final_spec(c, final_base, final_ids, lm_head_id, Some(&cached_final), greedy_head, final_cap_slot.is_some(), self.mtp_active())?
             } else {
                 None
             };
@@ -638,7 +710,7 @@ impl Qwen4 {
                     captures[t][slot * width..(slot + 1) * width].copy_from_slice(v);
                 }
             }
-            return Ok(Some(BatchOut { hidden: out.hidden, captured: captures, greedy: out.tokens }));
+            return Ok(Some(BatchOut { hidden: out.hidden, captured: captures, greedy: out.tokens, pre_mixer: out.pre_mixer }));
         }
         let xs: Vec<&[f32]> = streams.iter().map(Vec::as_slice).collect();
         let mixed = mixers(c, final_base, &xs, eps, false)?;
@@ -648,7 +720,8 @@ impl Qwen4 {
                 captures[t][slot * width..(slot + 1) * width].copy_from_slice(v);
             }
         }
-        Ok(Some(BatchOut { hidden, captured: captures, greedy: None }))
+        let pre_mixer = if self.mtp_active() { streams } else { Vec::new() };
+        Ok(Some(BatchOut { hidden, captured: captures, greedy: None, pre_mixer }))
     }
 
     pub(crate) fn restore(&mut self, snapshot: Snapshot) {
@@ -770,9 +843,10 @@ impl Qwen4 {
             let embed_res = state.embed_into_at(c, tokens[0], *start, *mm, &mut embed_buf);
             if let Ok(()) = embed_res {
                 let eps = state.eps;
+                let need_pre = state.mtp_active();
                 let final_spec = build_final_spec(
                     c, final_base, state.final_ids, state.lm_head_id,
-                    Some(&state.cached_final), greedy_head, final_cap_slot.is_some(),
+                    Some(&state.cached_final), greedy_head, final_cap_slot.is_some(), need_pre,
                 ).ok().flatten();
                 let mrope_buf = mm.and_then(|m| {
                     m.chunk_needs_mrope(*start, 1)
@@ -821,7 +895,7 @@ impl Qwen4 {
                                 captured[0][slot * width..(slot + 1) * width].copy_from_slice(h0);
                             }
                         }
-                        return vec![Ok(BatchOut { hidden: out.hidden, captured, greedy: out.tokens })];
+                        return vec![Ok(BatchOut { hidden: out.hidden, captured, greedy: out.tokens, pre_mixer: out.pre_mixer })];
                     }
                     Ok((advanced, mut batch, layer_caps, None)) if advanced > 0 && batch.len() == 1 => {
                         let row = batch.pop().unwrap();
@@ -876,6 +950,7 @@ impl Qwen4 {
         let mut span_errors = vec![None; rows.len()];
         let mut fused_hidden: Vec<Option<Vec<Vec<f32>>>> = vec![None; rows.len()];
         let mut fused_greedy: Vec<Option<Vec<u32>>> = vec![None; rows.len()];
+        let mut fused_pre_mixer: Vec<Option<Vec<Vec<f32>>>> = vec![None; rows.len()];
         for i in 0..count {
             if crate::interrupted() {
                 return rows.iter().map(|_| Err("interrupted".into())).collect();
@@ -931,12 +1006,13 @@ impl Qwen4 {
                         qsa_blk_pos: qsa_blk_buf.as_deref(),
                         axis_bits: *bits,
                     });
+                    let need_pre = group.iter().any(|&(r, _, _, _, _)| rows[r].0.mtp_active());
                     let mut layers: Vec<_> = rows.iter_mut().enumerate()
                         .filter(|(r, _)| group.iter().any(|g| g.0 == *r))
                         .map(|(_, (state, tokens, _, _))| (&mut state.layers[i..end], &tokens[..len])).collect();
                     let xs: Vec<_> = group.iter().flat_map(|&(r, _, _, _, _)| streams[r][..len].iter().filter_map(|x| x.as_deref().ok())).collect();
                     let final_spec = if end == count {
-                        build_final_spec(c, final_base, final_ids, lm_head_id, Some(&cached_final), greedy_head, final_cap_slot.is_some()).ok().flatten()
+                        build_final_spec(c, final_base, final_ids, lm_head_id, Some(&cached_final), greedy_head, final_cap_slot.is_some(), need_pre).ok().flatten()
                     } else { None };
                     match routed_span(c, &mut layers, &xs, start, eps, i, cap_ids, final_spec, mrope, None) {
                         Ok((0, _, _, _)) => continue, // no submission, eligible for the ordinary path
@@ -968,6 +1044,8 @@ impl Qwen4 {
                             if let Some(out) = final_out {
                                 let hidden_empty = out.hidden.is_empty();
                                 let mut hidden_it = out.hidden.into_iter();
+                                let pre_empty = out.pre_mixer.is_empty();
+                                let mut pre_it = out.pre_mixer.into_iter();
                                 let last_only = greedy_head.is_some_and(|(_, lo)| lo);
                                 let mut tok_it = out.tokens.map(Vec::into_iter);
                                 for &(r, _, _, _, _) in group {
@@ -982,6 +1060,11 @@ impl Qwen4 {
                                         }
                                     }
                                     fused_hidden[r] = Some(h);
+                                    fused_pre_mixer[r] = Some(if pre_empty {
+                                        Vec::new()
+                                    } else {
+                                        pre_it.by_ref().take(len).collect()
+                                    });
                                     if let Some(it) = tok_it.as_mut() {
                                         let take = if last_only { 1 } else { len };
                                         fused_greedy[r] = Some(it.by_ref().take(take).collect());
@@ -1083,9 +1166,9 @@ impl Qwen4 {
         // The last mixer is stateless too. When all rows completed the fused
         // GPU tail, return directly without another wait.
         if fused_hidden.iter().all(Option::is_some) && span_errors.iter().all(Option::is_none) {
-            return fused_hidden.into_iter().zip(captures).zip(fused_greedy)
-                .map(|((hidden, captured), greedy)| Ok(BatchOut {
-                    hidden: hidden.unwrap(), captured, greedy,
+            return fused_hidden.into_iter().zip(captures).zip(fused_greedy).zip(fused_pre_mixer)
+                .map(|(((hidden, captured), greedy), pm)| Ok(BatchOut {
+                    hidden: hidden.unwrap(), captured, greedy, pre_mixer: pm.unwrap_or_default(),
                 })).collect();
         }
         let base = final_base;
@@ -1095,33 +1178,45 @@ impl Qwen4 {
             let xs: Vec<_> = streams.iter().flatten().filter_map(|x| x.as_deref().ok()).collect();
             if let Ok(outputs) = mixers(c, base, &xs, rows[0].0.eps, false) {
                 let mut outputs = outputs.into_iter().map(|(x, _)| x);
-                return streams.iter().zip(captures).map(|(span, mut cap)| {
+                let mtp_flags: Vec<bool> = rows.iter().map(|(s, _, _, _)| s.mtp_active()).collect();
+                return streams.into_iter().zip(captures).zip(mtp_flags).map(|((span, mut cap), want_pm)| {
                     let out: Vec<Vec<f32>> = outputs.by_ref().take(span.len()).collect();
                     if let Some(slot) = final_cap_slot {
                         for (t, h) in out.iter().enumerate() {
                             cap[t][slot * width..(slot + 1) * width].copy_from_slice(h);
                         }
                     }
-                    Ok(BatchOut { hidden: out, captured: cap, greedy: None })
+                    let pre_mixer = if want_pm {
+                        span.into_iter().map(Result::unwrap).collect()
+                    } else {
+                        Vec::new()
+                    };
+                    Ok(BatchOut { hidden: out, captured: cap, greedy: None, pre_mixer })
                 }).collect();
             }
         }
-        rows.iter().zip(streams).zip(span_errors).zip(captures).zip(fused_hidden).zip(fused_greedy)
-            .map(|((((((state, _, start, _), span), error), mut cap), fh), fg)| {
+        rows.iter().zip(streams).zip(span_errors).zip(captures).zip(fused_hidden).zip(fused_greedy).zip(fused_pre_mixer)
+            .map(|(((((((state, _, start, _), span), error), mut cap), fh), fg), fpm)| {
                 if let Some(error) = error { return Err(error); }
                 if let Some(hidden) = fh {
-                    return Ok(BatchOut { hidden, captured: cap, greedy: fg });
+                    return Ok(BatchOut { hidden, captured: cap, greedy: fg, pre_mixer: fpm.unwrap_or_default() });
                 }
+                let want_pm = state.mtp_active();
+                let mut pre_mixer = if want_pm { Vec::with_capacity(span.len()) } else { Vec::new() };
                 // Attribute failures to the original position, not the whole tile.
                 let out = (*start..).zip(span).enumerate().map(|(t, (pos, row))| {
-                    let h = row.and_then(|residual| mixer(c, base, &residual, state.eps, false).map(|(x, _)| x))
+                    let residual = row.map_err(|e| format!("position {pos}: {e}"))?;
+                    let (h, _) = mixer(c, base, &residual, state.eps, false)
                         .map_err(|e| format!("position {pos}: {e}"))?;
+                    if want_pm {
+                        pre_mixer.push(residual);
+                    }
                     if let Some(slot) = final_cap_slot {
                         cap[t][slot * width..(slot + 1) * width].copy_from_slice(&h);
                     }
                     Ok(h)
                 }).collect::<Result<Vec<_>, String>>()?;
-                Ok(BatchOut { hidden: out, captured: cap, greedy: None })
+                Ok(BatchOut { hidden: out, captured: cap, greedy: None, pre_mixer })
             }).collect()
     }
 }
@@ -1130,19 +1225,20 @@ fn build_final_spec<'a>(c: &'a Checkpoint, base: &str, ids: [Option<usize>; 3],
                         lm_head_id: Option<usize>,
                         cache_slot: Option<&std::cell::Cell<Option<(u64, u64, bool, CachedFinalBindings)>>>,
                         greedy_head: Option<(&str, bool)>,
-                        need_hidden: bool)
+                        need_hidden: bool,
+                        need_pre_mixer: bool)
     -> Result<Option<FinalSpec<'a>>, String>
 {
     let want_std_head = greedy_head.is_some_and(|(h, _)| h == "language_model.lm_head" || h == "lm_head");
     let cacheable = cache_slot.is_some()
-        && (base == "language_model.model.hyper_connection_mixer" || base == "model.hyper_connection_mixer")
+        && base.ends_with(".hyper_connection_mixer")
         && (greedy_head.is_none() || want_std_head);
     let (sid, sgen) = c.shared_identity();
     if cacheable {
         if let Some((cid, cgen, has_head, bindings)) = cache_slot.unwrap().get() {
             if cid == sid && cgen == sgen && has_head == want_std_head {
                 let head_last_only = greedy_head.is_some_and(|(_, lo)| lo);
-                return Ok(Some(FinalSpec::Cached { bindings, head_last_only, need_hidden }));
+                return Ok(Some(FinalSpec::Cached { bindings, head_last_only, need_hidden, need_pre_mixer }));
             }
         }
     }
@@ -1195,12 +1291,12 @@ fn build_final_spec<'a>(c: &'a Checkpoint, base: &str, ids: [Option<usize>; 3],
                         width,
                     };
                     cache_slot.unwrap().set(Some((sid, sgen, want_std_head, bindings)));
-                    return Ok(Some(FinalSpec::Cached { bindings, head_last_only, need_hidden }));
+                    return Ok(Some(FinalSpec::Cached { bindings, head_last_only, need_hidden, need_pre_mixer }));
                 }
             }
         }
     }
-    Ok(Some(FinalSpec::Dynamic { down, up, norm, norm_buf, lm_head, head_last_only, need_hidden }))
+    Ok(Some(FinalSpec::Dynamic { down, up, norm, norm_buf, lm_head, head_last_only, need_hidden, need_pre_mixer }))
 }
 
 fn mixer(c: &Checkpoint, base: &str, streams: &[f32], eps: f32, inject: bool)
@@ -1213,7 +1309,7 @@ fn mixers(c: &Checkpoint, base: &str, streams: &[&[f32]], eps: f32, inject: bool
     -> Result<Vec<(Vec<f32>, Option<Vec<f32>>)>, String>
 {
     if !inject && c.supports_resident_projections() {
-        if let Ok(Some(spec)) = build_final_spec(c, base, [None; 3], None, None, None, true) {
+        if let Ok(Some(spec)) = build_final_spec(c, base, [None; 3], None, None, None, true, false) {
             if let Ok(gpu) = c.gpu() {
                 if let Some(outputs) = crate::linear::attention::final_mixer(gpu, &spec, streams, eps)? {
                     return Ok(outputs.into_iter().map(|x| (x, None)).collect());
