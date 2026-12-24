@@ -13,7 +13,12 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::ops::Range;
+use std::os::unix::io::AsRawFd;
 use std::path::{Component, Path, PathBuf};
+
+unsafe extern "C" {
+    pub(crate) fn emlx_rdadvise_batch(fds: *const i32, offs: *const i64, lens: *const i32, count: usize);
+}
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -58,6 +63,7 @@ pub struct Checkpoint {
     mmap_metal: RefCell<HashMap<(usize, usize, usize), Packed>>,
     shards: Vec<Mmap>,
     sources: Vec<File>,
+    prefetched_pages: RefCell<Vec<Vec<u64>>>,
     experts: Option<RefCell<ExpertCache>>,
     shared_budget: usize,
     shared_used: Cell<usize>,
@@ -241,7 +247,7 @@ impl Checkpoint {
         Ok(Self { dir: dir.to_path_buf(), config, eos, entries, entry_index, entry_names, aux_buffers: RefCell::new(HashMap::new()),
             qwen4_template: RefCell::new(None),
             mmap_metal: RefCell::new(HashMap::new()),
-            shards, sources, experts: None, prism, gpu: OnceCell::new(),
+            shards, sources, prefetched_pages: RefCell::new(Vec::new()), experts: None, prism, gpu: OnceCell::new(),
             shared_budget: 0, shared_used: Cell::new(0),
             shared_id: NEXT_SHARED_ID.fetch_add(1, Ordering::Relaxed), shared_generation: 0,
             kv_fp16: false, target_quant: None, quant_lm_head: false, act_quant: ActQuantMode::Auto })
@@ -943,6 +949,76 @@ impl Checkpoint {
         self.row_matrix_into(m, base, row, dst)
     }
 
+    /// Issue batched macOS `F_RDADVISE` async NVMe readahead for a list of
+    /// `(entry_id, base, row)` lookups across mmap'd safetensors shards (weights
+    /// plus affine scales/biases), skipping any 16 KiB VM page already prefetched
+    /// during this session (zero redundant syscalls on warm/repeated lookups).
+    pub(crate) fn prefetch_rows_by_id(&self, items: &[(usize, &str, usize)]) {
+        if items.is_empty() {
+            return;
+        }
+        let mut seen = self.prefetched_pages.borrow_mut();
+        if seen.len() < self.shards.len() {
+            seen.resize_with(self.shards.len(), Vec::new);
+            for (i, m) in self.shards.iter().enumerate() {
+                let n_pages = m.len().div_ceil(16_384);
+                seen[i] = vec![0u64; n_pages.div_ceil(64)];
+            }
+        }
+        let mut fds = Vec::new();
+        let mut offs = Vec::new();
+        let mut lens = Vec::new();
+        let mut push_slice = |shard: usize, base_off: usize, total_bytes: usize, rows: usize, row: usize| {
+            if rows == 0 || row >= rows || total_bytes == 0 || shard >= self.sources.len() {
+                return;
+            }
+            let stride = total_bytes / rows;
+            if stride == 0 {
+                return;
+            }
+            let off = base_off + row * stride;
+            let pg0 = off >> 14;
+            let pg1 = (off + stride - 1) >> 14;
+            let bits = &mut seen[shard];
+            let mut any_new = false;
+            for pg in pg0..=pg1 {
+                let wi = pg >> 6;
+                let mask = 1u64 << (pg & 63);
+                if wi < bits.len() && (bits[wi] & mask) == 0 {
+                    bits[wi] |= mask;
+                    any_new = true;
+                }
+            }
+            if any_new {
+                fds.push(self.sources[shard].as_raw_fd());
+                offs.push(off as i64);
+                lens.push(stride.min(i32::MAX as usize) as i32);
+            }
+        };
+        for &(id, base, row) in items {
+            let Some(entry) = self.entries.get(id) else { continue };
+            let rows = entry.shape.first().copied().unwrap_or(0);
+            if rows == 0 || row >= rows {
+                continue;
+            }
+            if entry.dtype == Dtype::U32 && entry.affine.get().is_none() {
+                let _ = self.matrix_entry(entry, base, None);
+            }
+            push_slice(entry.shard, entry.range.start, entry.range.len(), rows, row);
+            if let Some(af) = entry.affine.get() {
+                push_slice(af.scales.0, af.scales.1.start, af.scales.1.len(), rows, row);
+                push_slice(af.biases.0, af.biases.1.start, af.biases.1.len(), rows, row);
+            }
+        }
+        drop(seen);
+        if !fds.is_empty() {
+            // SAFETY: valid slices of identical length `fds.len()`.
+            unsafe {
+                emlx_rdadvise_batch(fds.as_ptr(), offs.as_ptr(), lens.as_ptr(), fds.len());
+            }
+        }
+    }
+
     pub fn linear(&self, base: &str, x: &[f32]) -> Result<Vec<f32>, String> {
         self.project_many(&[(base, None, x)]).map(|mut v| v.remove(0))
     }
@@ -1377,6 +1453,7 @@ impl Checkpoint {
                                 let _ = if scan_mode { rw.get_scan(name, id)? } else { rw.get(name, id)? };
                             }
                         } else {
+                            rw.evict_unslabbed(name, id)?;
                             missing.push((j, id));
                         }
                     }
@@ -1411,6 +1488,99 @@ impl Checkpoint {
             }
         }
         Ok(true)
+    }
+
+    /// Returns `(plane_base, num_experts, is_mxfp4)` for all stacked MoE expert planes
+    /// if and only if the ENTIRE set fits comfortably within the slabbed expert cache
+    /// budget (<= 95% of budget, >= 256 MiB cache). Used for non-blocking idle background
+    /// pre-warming so boot time stays instant while subsequent prefills/decodes see 0 misses.
+    pub(crate) fn prewarmable_expert_planes(&self) -> Vec<(String, usize, bool)> {
+        if std::env::var_os("EMLX_NO_PREWARM").is_some() {
+            return Vec::new();
+        }
+        let Some(cache) = &self.experts else { return Vec::new() };
+        let budget = {
+            let ro = cache.borrow();
+            if !ro.slab_enabled() || ro.budget() < (256 << 20) {
+                return Vec::new();
+            }
+            ro.budget()
+        };
+        let mut planes: Vec<(String, usize, bool)> = Vec::new();
+        let mut total_bytes: usize = 0;
+        for (idx, name) in self.entry_names.iter().enumerate() {
+            let Some(base) = name.strip_suffix(".weight") else { continue };
+            if !base.contains(".switch_mlp.") {
+                continue;
+            }
+            let entry = &self.entries[idx];
+            if entry.shape.len() != 3 || entry.shape[0] == 0 || entry.shape[0] > crate::experts::MAX_RESIDENT_EXPERTS {
+                continue;
+            }
+            let n_exp = entry.shape[0];
+            if let Ok(Some(pb)) = self.mxfp4_plane_bytes(base) {
+                total_bytes = total_bytes.saturating_add((pb as usize).saturating_mul(n_exp));
+                planes.push((base.to_owned(), n_exp, true));
+            } else if let Ok(pb) = self.expert_plane_bytes(base) {
+                total_bytes = total_bytes.saturating_add((pb as usize).saturating_mul(n_exp));
+                planes.push((base.to_owned(), n_exp, false));
+            }
+        }
+        if planes.is_empty() || total_bytes == 0 || total_bytes > budget.saturating_sub(budget / 20) {
+            return Vec::new();
+        }
+        planes.sort_by(|a, b| a.0.cmp(&b.0));
+        planes
+    }
+
+    /// Incrementally pre-warm up to `max_loads` missing expert planes using the
+    /// parallel reader pool. Returns `true` while more planes remain to be checked.
+    pub(crate) fn prewarm_expert_step(
+        &self,
+        planes: &[(String, usize, bool)],
+        cursor: &mut (usize, usize),
+        max_loads: usize,
+    ) -> bool {
+        let Some(cache) = &self.experts else { return false };
+        let mut batch: Vec<(usize, usize)> = Vec::with_capacity(max_loads);
+        {
+            let ro = cache.borrow();
+            while cursor.0 < planes.len() && batch.len() < max_loads {
+                let (ref base, n_exp, _) = planes[cursor.0];
+                let e = cursor.1;
+                if e >= n_exp {
+                    cursor.0 += 1;
+                    cursor.1 = 0;
+                    continue;
+                }
+                cursor.1 += 1;
+                if !ro.contains(base, e) {
+                    batch.push((cursor.0, e));
+                }
+            }
+        }
+        if batch.is_empty() {
+            return cursor.0 < planes.len();
+        }
+        let mut scheduled: Vec<(usize, usize)> = Vec::with_capacity(batch.len());
+        for &(pi, e) in &batch {
+            let (ref base, _, is_mxfp4) = planes[pi];
+            let ok = if is_mxfp4 {
+                self.prefetch_mxfp4_expert(base, e).is_ok()
+            } else {
+                self.prefetch_expert(base, e).is_ok()
+            };
+            if ok {
+                scheduled.push((pi, e));
+            }
+        }
+        {
+            let mut rw = cache.borrow_mut();
+            for &(pi, e) in &scheduled {
+                let _ = rw.get_scan(&planes[pi].0, e);
+            }
+        }
+        cursor.0 < planes.len()
     }
 
     pub(crate) fn expert_plane_bytes(&self, base: &str) -> Result<u32, String> {

@@ -36,11 +36,12 @@ static bool plan_cached(const CachedExperts *cache, size_t count, size_t cursor,
         limit = MIN(limit, *top);
     }
     bool has_tbl = s.hidden && cache->table_buf != NULL;
+    size_t match_elems = MAX(slots, (size_t)1024u);
     return (has_tbl || region(&cursor, s.experts + 1, 3 * sizeof(uint64_t), limit, &p->table)) &&
         region(&cursor, slots, sizeof(uint32_t), limit, &p->ids) &&
         region(&cursor, slots, sizeof(float), limit, &p->scores) &&
         region(&cursor, slots, 3 * sizeof(uint64_t), limit, &p->selected) &&
-        (count == 1 || !s.hidden || region(&cursor, slots, sizeof(uint32_t), limit, &p->matches)) &&
+        (count == 1 || !s.hidden || region(&cursor, match_elems, sizeof(uint32_t), limit, &p->matches)) &&
         region(&cursor, 2, sizeof(uint32_t), limit, &p->status);
 }
 
@@ -86,7 +87,7 @@ static bool encode_cached(EmlxLinear *linear, id<MTLCommandBuffer> command,
                           id<MTLComputeCommandEncoder> *encoder_ref, ProfCtx *prof,
                           CachedExperts *cache, const RoutePlan *route,
                           const SharedGate4 *shared_gate, id<MTLResource> shared_buf,
-                          bool defer_combine, size_t count, size_t stop, ExpertPlan *p) {
+                          bool defer_combine, bool x_h_ready, size_t count, size_t stop, ExpertPlan *p) {
     if (prof && prof->detailed) prof_stage(prof, command, encoder_ref, ProfMoeSelect);
     id<MTLComputeCommandEncoder> encoder = *encoder_ref;
     if (@available(macOS 13.0, *)) {
@@ -127,24 +128,35 @@ static bool encode_cached(EmlxLinear *linear, id<MTLCommandBuffer> command,
     [encoder setBuffer:staging offset:route->jobs[3].result atIndex:8];
     [encoder setBuffer:staging offset:p->selected atIndex:9];
     bool fast_sel = s.experts == 256 && s.k <= 8 && count >= 1;
-    bool fused_sel_match = fast_sel && s.hidden && count >= 2 && count <= 8 &&
+    bool fused_sel_match = fast_sel && s.hidden && count >= 2 && count <= 16 &&
         linear->pipelines[ResidentSelectMatch256].maxTotalThreadsPerThreadgroup >= count * SimdWidth;
     bool is_serial = (encoder.dispatchType == MTLDispatchTypeSerial);
-    bool overlap_shared = !is_serial && s.hidden && (count == 1 || (s.hidden % 2 == 0 && count >= 2));
+    bool use_compact_ind = fused_sel_match && s.flags == 0u && s.hidden == 512u &&
+        s.width >= 1024u && (s.width % 512u) == 0u &&
+        linear->pipelines[ResidentPairedGateUpLo].maxTotalThreadsPerThreadgroup >= 128 &&
+        linear->pipelines[ResidentPairedDownLo].maxTotalThreadsPerThreadgroup >= 128;
+    bool use_nax_gu = false;
+    bool use_nax_dn = use_compact_ind && x_h_ready && count >= 5 && linear->resident_down_nax &&
+        linear->nax_scratch && (s.hidden % 256u == 0u) && (s.width % 64u == 0u) &&
+        linear->resident_down_nax.maxTotalThreadsPerThreadgroup >= 64;
+    bool nax_mid = false;
+    bool overlap_shared = !is_serial && s.hidden &&
+        (count == 1 || (s.hidden % 2 == 0 && count >= 2 && count <= 4));
     {
-        SharedGate4 zero_sg = {0};
-        const SharedGate4 *sg_ptr = (shared_gate && shared_gate->enabled) ? shared_gate : &zero_sg;
+        SharedGate4 sg_cfg = (shared_gate && shared_gate->enabled) ? *shared_gate : (SharedGate4){0};
+        sg_cfg.pad = (overlap_shared ? 1u : 0u) | (use_compact_ind ? 4u : 0u)
+                   | (use_nax_gu ? 8u : 0u) | (nax_mid ? 16u : 0u) | (use_nax_dn ? 32u : 0u);
         if (fused_sel_match) {
             id<MTLComputePipelineState> sel = linear->pipelines[ResidentSelectMatch256];
             [encoder setComputePipelineState:sel];
-            [encoder setBytes:sg_ptr length:sizeof(*sg_ptr) atIndex:10];
+            [encoder setBytes:&sg_cfg length:sizeof(sg_cfg) atIndex:10];
             [encoder setBuffer:staging offset:route->jobs[6].input atIndex:11];
             [encoder setBuffer:staging offset:p->matches atIndex:12];
             [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(count * SimdWidth, 1, 1)];
         } else if (fast_sel) {
             id<MTLComputePipelineState> sel = linear->pipelines[ResidentSelect256];
             [encoder setComputePipelineState:sel];
-            [encoder setBytes:sg_ptr length:sizeof(*sg_ptr) atIndex:10];
+            [encoder setBytes:&sg_cfg length:sizeof(sg_cfg) atIndex:10];
             [encoder setBuffer:staging offset:route->jobs[6].input atIndex:11];
             [encoder dispatchThreadgroups:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(SimdWidth, 1, 1)];
         } else {
@@ -170,7 +182,7 @@ static bool encode_cached(EmlxLinear *linear, id<MTLCommandBuffer> command,
                 [encoder setBuffer:staging offset:p->status + sizeof(uint32_t) atIndex:7];
                 [encoder dispatchThreadgroups:MTLSizeMake(sh_rows, sh_groups, 1)
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            } else if ((s.flags & 2u) == 0u && count == 1 && s.width >= 1024 && s.width % 1024 == 0 &&
+            } else if ((s.flags & 2u) == 0u && count <= 16 && s.width >= 1024 && s.width % 1024 == 0 &&
                 linear->pipelines[ResidentSharedGateUpK4].maxTotalThreadsPerThreadgroup >= 128) {
                 id<MTLComputePipelineState> sh = linear->pipelines[ResidentSharedGateUpK4];
                 [encoder setComputePipelineState:sh];
@@ -181,7 +193,7 @@ static bool encode_cached(EmlxLinear *linear, id<MTLCommandBuffer> command,
                 [encoder setBuffer:staging offset:stop atIndex:5];
                 [encoder setBytes:&cnt_u32 length:sizeof(cnt_u32) atIndex:6];
                 [encoder setBuffer:staging offset:p->status + sizeof(uint32_t) atIndex:7];
-                [encoder dispatchThreadgroups:MTLSizeMake(sh_rows, 1, 1)
+                [encoder dispatchThreadgroups:MTLSizeMake(sh_rows, sh_groups, 1)
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else if ((s.flags & 2u) == 0u && count >= 2 && s.width >= 512 && s.width % 512 == 0 &&
                        linear->pipelines[ResidentSharedGateUpK2].maxTotalThreadsPerThreadgroup >= 64) {
@@ -319,7 +331,8 @@ static bool encode_cached(EmlxLinear *linear, id<MTLCommandBuffer> command,
 
         id<MTLComputePipelineState> downComb = linear->pipelines[ResidentDownCombine];
         size_t dthreads = (size_t)(s.k + 1) * SimdWidth;
-        size_t dgroups = (s.hidden == 512 && (s.width & 1u) == 0u) ? (s.width / 2) : s.width;
+        size_t dgroups = (s.hidden == 512 && s.width >= 1024 && (s.width & 3u) == 0u) ? (s.width / 4)
+                       : (s.hidden == 512 && (s.width & 1u) == 0u) ? (s.width / 2) : s.width;
         [encoder setComputePipelineState:downComb];
         [encoder setBytes:&s length:sizeof(s) atIndex:0];
         [encoder setBuffer:staging offset:p->selected atIndex:1];
@@ -345,42 +358,125 @@ static bool encode_cached(EmlxLinear *linear, id<MTLCommandBuffer> command,
     [encoder setBuffer:staging offset:p->matches atIndex:2];
     [encoder setBuffer:staging offset:p->status atIndex:5];
     [encoder setBuffer:staging offset:p->status + sizeof(uint32_t) atIndex:7];
-    {
-        // High-occupancy R=1 S=2 x-once gate+up beats R=2 across all M=2..8 (-130..-417us).
-        bool use_gu4 = (s.width % 512 != 0) && (s.hidden % 2 == 0) && count >= 2;
-        uint32_t skip_sh = overlap_shared ? 1u : 0u;
-        id<MTLComputePipelineState> gu = linear->pipelines[use_gu4 ? ResidentPairedGateUp4 : ResidentPairedGateUp];
-        size_t threads = gu.maxTotalThreadsPerThreadgroup >= 128 ? 128 : SimdWidth;
-        size_t gu_rows = use_gu4 ? (s.hidden / 2) : s.hidden;
-        [encoder setComputePipelineState:gu];
-        [encoder setBuffer:staging offset:route->jobs[6].input atIndex:3];
+    uint32_t compact = 0u;
+    if (use_compact_ind) {
+        // Zero-dead-TG indirect dispatch: SIMT Lo (1..2) + Mid (3..4) + Hi (5..16) reading L2-hot
+        // half mixed_h (+327680) when x_h_ready; Mid + Hi also emit half hidden_h (+0) so
+        // 4 KB SRAM zero-prep resident_down_nax runs on ALL cnt >= 3 experts with ZERO prep overhead!
+        const size_t mixed_h_off = 327680u;
+        bool gu_xh = x_h_ready && (linear->nax_scratch != nil);
+        uint32_t lo_mode = gu_xh ? 1u : 0u;
+        uint32_t mh_mode = (gu_xh ? 1u : 0u) | (use_nax_dn ? 2u : 0u);
+        if (gu_xh) [encoder setBuffer:linear->nax_scratch offset:mixed_h_off atIndex:3];
+        else       [encoder setBuffer:staging offset:route->jobs[6].input atIndex:3];
         [encoder setBuffer:staging offset:p->hidden atIndex:4];
-        [encoder setBytes:&skip_sh length:sizeof(skip_sh) atIndex:6];
-        [encoder dispatchThreads:MTLSizeMake(gu_rows * SimdWidth, count * (s.k + 1), 1)
-             threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+        [encoder setBytes:&lo_mode length:sizeof(lo_mode) atIndex:6];
+        [encoder setComputePipelineState:linear->pipelines[ResidentPairedGateUpLo]];
+        [encoder dispatchThreadgroupsWithIndirectBuffer:staging
+                                   indirectBufferOffset:p->matches
+                                  threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        if (count >= 3) {
+            [encoder setBytes:&mh_mode length:sizeof(mh_mode) atIndex:6];
+            [encoder setBuffer:use_nax_dn ? linear->nax_scratch : staging offset:0 atIndex:8];
+            [encoder setComputePipelineState:linear->pipelines[ResidentPairedGateUpMid]];
+            [encoder dispatchThreadgroupsWithIndirectBuffer:staging
+                                       indirectBufferOffset:p->matches + 4u * sizeof(uint32_t)
+                                      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+        if (count >= 5) {
+            [encoder setBytes:&mh_mode length:sizeof(mh_mode) atIndex:6];
+            [encoder setBuffer:use_nax_dn ? linear->nax_scratch : staging offset:0 atIndex:8];
+            [encoder setComputePipelineState:linear->pipelines[ResidentPairedGateUpHi]];
+            [encoder dispatchThreadgroupsWithIndirectBuffer:staging
+                                       indirectBufferOffset:p->matches + 8u * sizeof(uint32_t)
+                                      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
         if (prof && prof->detailed) { prof_stage(prof, command, encoder_ref, ProfMoeDown); encoder = *encoder_ref; }
-        else staging_barrier(linear, encoder);
-    }
-    {
-        bool use_r4_lp = (count >= 4 && s.hidden == 512 && (s.width & 3u) == 0u);
-        id<MTLComputePipelineState> dn = linear->pipelines[use_r4_lp ? ResidentPairedDownR4 : ResidentPairedDown];
-        size_t threads = dn.maxTotalThreadsPerThreadgroup >= 128 ? 128 : SimdWidth;
-        size_t dn_rows = use_r4_lp ? (size_t)(s.width / 4)
-                       : (s.hidden == 512 && (s.width & 1u) == 0u) ? (size_t)(s.width / 2)
-                       : (size_t)(s.width / 4);
-        [encoder setComputePipelineState:dn];
+        else if (use_nax_dn && !is_serial) {
+            id<MTLResource> res2[2] = { staging, linear->nax_scratch };
+            [encoder memoryBarrierWithResources:res2 count:2];
+        } else {
+            staging_barrier(linear, encoder);
+        }
+
         [encoder setBytes:&s length:sizeof(s) atIndex:0];
         [encoder setBuffer:staging offset:p->selected atIndex:1];
         [encoder setBuffer:staging offset:p->matches atIndex:2];
-        [encoder setBuffer:staging offset:p->hidden atIndex:3];
         [encoder setBuffer:staging offset:p->output atIndex:4];
         [encoder setBuffer:staging offset:p->status atIndex:5];
         [encoder setBuffer:staging offset:p->status + sizeof(uint32_t) atIndex:7];
-        [encoder dispatchThreads:MTLSizeMake(dn_rows * SimdWidth, count * (s.k + 1), 1)
-             threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+        if (use_nax_dn) {
+            uint32_t bkt5 = 5u, bkt3 = 3u;
+            [encoder setComputePipelineState:linear->resident_down_nax];
+            [encoder setBuffer:linear->nax_scratch offset:0 atIndex:3];
+            [encoder setBytes:&bkt5 length:sizeof(bkt5) atIndex:6];
+            [encoder dispatchThreadgroupsWithIndirectBuffer:staging
+                                       indirectBufferOffset:p->matches + 20u * sizeof(uint32_t)
+                                      threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [encoder setBytes:&bkt3 length:sizeof(bkt3) atIndex:6];
+            [encoder dispatchThreadgroupsWithIndirectBuffer:staging
+                                       indirectBufferOffset:p->matches + 16u * sizeof(uint32_t)
+                                      threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        }
+        [encoder setBuffer:staging offset:p->hidden atIndex:3];
+        [encoder setComputePipelineState:linear->pipelines[ResidentPairedDownLo]];
+        [encoder dispatchThreadgroupsWithIndirectBuffer:staging
+                                   indirectBufferOffset:p->matches + 12u * sizeof(uint32_t)
+                                  threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        if (!use_nax_dn && count >= 3) {
+            [encoder setComputePipelineState:linear->pipelines[ResidentPairedDownMid]];
+            [encoder dispatchThreadgroupsWithIndirectBuffer:staging
+                                       indirectBufferOffset:p->matches + 16u * sizeof(uint32_t)
+                                      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+        if (!use_nax_dn && count >= 5) {
+            [encoder setComputePipelineState:linear->pipelines[ResidentPairedDownHi]];
+            [encoder dispatchThreadgroupsWithIndirectBuffer:staging
+                                       indirectBufferOffset:p->matches + 20u * sizeof(uint32_t)
+                                      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
         if (!defer_combine) {
             if (prof && prof->detailed) { prof_stage(prof, command, encoder_ref, ProfMoeCombine); encoder = *encoder_ref; }
             else staging_barrier(linear, encoder);
+        }
+    } else {
+        {
+            bool use_gu4 = (s.width % 512 != 0) && (s.hidden % 2 == 0) && count >= 2;
+            uint32_t gu_mode = overlap_shared ? 1u : 0u;
+            id<MTLComputePipelineState> gu = linear->pipelines[use_gu4 ? ResidentPairedGateUp4 : ResidentPairedGateUp];
+            size_t threads = gu.maxTotalThreadsPerThreadgroup >= 128 ? 128 : SimdWidth;
+            size_t gu_rows = use_gu4 ? (s.hidden / 2) : s.hidden;
+            [encoder setComputePipelineState:gu];
+            [encoder setBuffer:staging offset:route->jobs[6].input atIndex:3];
+            [encoder setBuffer:staging offset:p->hidden atIndex:4];
+            [encoder setBytes:&gu_mode length:sizeof(gu_mode) atIndex:6];
+            [encoder dispatchThreads:MTLSizeMake(gu_rows * SimdWidth, count * (s.k + 1), 1)
+                 threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+            if (prof && prof->detailed) { prof_stage(prof, command, encoder_ref, ProfMoeDown); encoder = *encoder_ref; }
+            else staging_barrier(linear, encoder);
+        }
+        {
+            bool use_r4_lp = (count >= 2 && s.hidden == 512 && s.width >= 1024 && (s.width & 3u) == 0u);
+            id<MTLComputePipelineState> dn = linear->pipelines[use_r4_lp ? ResidentPairedDownR4 : ResidentPairedDown];
+            size_t threads = dn.maxTotalThreadsPerThreadgroup >= 128 ? 128 : SimdWidth;
+            size_t dn_rows = use_r4_lp ? (size_t)(s.width / 4)
+                           : (s.hidden == 512 && (s.width & 1u) == 0u) ? (size_t)(s.width / 2)
+                           : (size_t)(s.width / 4);
+            [encoder setComputePipelineState:dn];
+            [encoder setBytes:&s length:sizeof(s) atIndex:0];
+            [encoder setBuffer:staging offset:p->selected atIndex:1];
+            [encoder setBuffer:staging offset:p->matches atIndex:2];
+            [encoder setBuffer:staging offset:p->hidden atIndex:3];
+            [encoder setBuffer:staging offset:p->output atIndex:4];
+            [encoder setBuffer:staging offset:p->status atIndex:5];
+            [encoder setBytes:&compact length:sizeof(compact) atIndex:6];
+            [encoder setBuffer:staging offset:p->status + sizeof(uint32_t) atIndex:7];
+            [encoder dispatchThreads:MTLSizeMake(dn_rows * SimdWidth, count * (s.k + 1), 1)
+                 threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+            if (!defer_combine) {
+                if (prof && prof->detailed) { prof_stage(prof, command, encoder_ref, ProfMoeCombine); encoder = *encoder_ref; }
+                else staging_barrier(linear, encoder);
+            }
         }
     }
     if (!defer_combine) {

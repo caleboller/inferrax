@@ -168,6 +168,27 @@ impl Decoder<'_> {
         ok
     }
 
+    /// Deep-clone this live decoder's GPU state buffers into an independent decoder
+    /// at the exact current position (single Metal blit). Returns `None` if unsupported.
+    pub(crate) fn clone_live(&mut self) -> Option<Self> {
+        let pos = self.position?;
+        if pos == 0 {
+            return None;
+        }
+        let cloned_state = match &mut self.state {
+            State::Qwen4(s) => State::Qwen4(s.clone_live(self.checkpoint, pos)?),
+            State::Mistral5(_) | State::Qwen35(_) => return None,
+        };
+        Some(Self {
+            checkpoint: self.checkpoint,
+            state: cloned_state,
+            vocab: self.vocab,
+            position: Some(pos),
+            limit: self.limit,
+            multimodal: None,
+        })
+    }
+
     /// Advance the recurrent, convolution and KV caches by one token. The result
     /// contains a finite logit for each vocabulary entry, before sampling.
     pub fn step(&mut self, token: u32) -> Result<Vec<f32>, String> {
@@ -204,6 +225,121 @@ impl Decoder<'_> {
         if drafts.len() >= Qwen4::BATCH_ROWS { return Err("too many draft tokens".into()); }
         let tokens: Vec<_> = std::iter::once(input).chain(drafts.iter().copied()).collect();
         Self::verify_chunks(&mut [(self, &tokens)]).pop().ok_or("missing verification result")?.map(|(ids, _, _)| ids)
+    }
+
+    /// Process a topological speculative tree (`tokens[0]` = pending anchor,
+    /// `parents[0] = -1`, `0 <= parents[i] < i` for `i >= 1`), returning the
+    /// accepted greedy path plus one target correction or bonus token.
+    pub fn verify_tree_greedy(&mut self, tokens: &[u32], parents: &[i8]) -> Result<Vec<u32>, String> {
+        if tokens.len() == 1 {
+            return self.greedy(tokens).map(|id| vec![id]);
+        }
+        self.verify_tree_capturing(tokens, parents, None).map(|(ids, _, _, _)| ids)
+    }
+
+    pub(crate) fn verify_tree_capturing(
+        &mut self,
+        tokens: &[u32],
+        parents: &[i8],
+        capture_layers: Option<&[usize]>,
+    ) -> Result<(Vec<u32>, usize, usize, Vec<Vec<f32>>), String> {
+        if tokens.len() != parents.len() || !(2..=Qwen4::BATCH_ROWS).contains(&tokens.len()) {
+            return Err("invalid speculative tree window".into());
+        }
+        let c = self.checkpoint;
+        let vocab = self.vocab;
+        let head = self.head().to_owned();
+        let end = self.check_chunk(tokens)?;
+        let start = end - tokens.len();
+        let tree = crate::linear::attention::TreeMeta::from_parents(parents)?;
+        let snapshot = {
+            let State::Qwen4(s) = &mut self.state else { return Err("tree verification requires Qwen4".into()) };
+            let snap = s.save(c, start, tokens.len())?;
+            if snap.is_some() { self.position = None; }
+            snap
+        };
+        let Some(snapshot) = snapshot else {
+            let (end1, h1, cap1, pre1) = self.forward_chunk_capturing(&tokens[..1], capture_layers, true)?;
+            let id = match pre1 {
+                Some(tok) => tok,
+                None => c.greedy_head(&head, vocab, &[&h1])?.pop().ok_or("missing greedy head output")?,
+            };
+            self.finish_advance(end1);
+            return Ok((vec![id], 0, 0, cap1));
+        };
+        if !snapshot.recorded {
+            self.restore(start, snapshot);
+            let (end1, h1, cap1, pre1) = self.forward_chunk_capturing(&tokens[..1], capture_layers, true)?;
+            let id = match pre1 {
+                Some(tok) => tok,
+                None => c.greedy_head(&head, vocab, &[&h1])?.pop().ok_or("missing greedy head output")?,
+            };
+            self.finish_advance(end1);
+            return Ok((vec![id], 0, 0, cap1));
+        }
+        let submitted = tokens.len() - 1;
+        let out_res = {
+            let State::Qwen4(s) = &mut self.state else { unreachable!() };
+            s.forward_tree_capturing(c, tokens, &tree, start, capture_layers, Some((&head, false)))
+        };
+        let mut captured = Vec::new();
+        let target_ids: Result<Vec<u32>, String> = match out_res {
+            Ok(Some(out)) => {
+                captured = out.captured;
+                if let Some(toks) = out.greedy {
+                    Ok(toks)
+                } else {
+                    let refs: Vec<&[f32]> = out.hidden.iter().map(Vec::as_slice).collect();
+                    let mut ids = Vec::with_capacity(refs.len());
+                    for tile in refs.chunks((4_194_304 / vocab).min(Qwen4::BATCH_ROWS)) {
+                        ids.extend(c.greedy_head(&head, vocab, tile)?);
+                    }
+                    Ok(ids)
+                }
+            }
+            Ok(None) => Err("tree verification unsupported on current state".into()),
+            Err(e) => Err(e),
+        };
+        let target_ids = match target_ids {
+            Ok(ids) if ids.len() == tokens.len() => ids,
+            _ => {
+                self.restore(start, snapshot);
+                let (end1, h1, cap1, pre1) = self.forward_chunk_capturing(&tokens[..1], capture_layers, true)?;
+                let id = match pre1 {
+                    Some(tok) => tok,
+                    None => c.greedy_head(&head, vocab, &[&h1])?.pop().ok_or("missing greedy head output")?,
+                };
+                self.finish_advance(end1);
+                return Ok((vec![id], submitted, 1, cap1));
+            }
+        };
+        // Walk from root (node 0) following target greedy predictions along tree edges.
+        let mut path: Vec<u32> = Vec::with_capacity(tokens.len());
+        let mut emitted: Vec<u32> = Vec::with_capacity(tokens.len());
+        let mut accepted_inputs: Vec<u32> = Vec::with_capacity(tokens.len());
+        let mut cur = 0usize;
+        path.push(0);
+        accepted_inputs.push(tokens[0]);
+        loop {
+            let pred = target_ids[cur];
+            emitted.push(pred);
+            if let Some(child) = (cur + 1..tokens.len()).find(|&j| parents[j] as usize == cur && tokens[j] == pred) {
+                path.push(child as u32);
+                accepted_inputs.push(tokens[child]);
+                cur = child;
+            } else {
+                break;
+            }
+        }
+        let path_captured = if capture_layers.is_some() && captured.len() == tokens.len() {
+            path.iter().map(|&idx| std::mem::take(&mut captured[idx as usize])).collect()
+        } else {
+            Vec::new()
+        };
+        let State::Qwen4(state) = &mut self.state else { unreachable!() };
+        state.accept_tree(c, snapshot, &accepted_inputs, &path)?;
+        self.finish_advance(start + path.len());
+        Ok((emitted, submitted, 0, path_captured))
     }
 
     pub(crate) fn can_verify(&mut self) -> bool {

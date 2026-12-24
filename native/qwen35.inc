@@ -16,6 +16,7 @@ typedef struct {
     id<MTLComputePipelineState> hadamard_1024_h;
     id<MTLComputePipelineState> hadamard_2048_h;
     id<MTLComputePipelineState> f32_to_half;
+    id<MTLComputePipelineState> f32_to_half_sum;
     id<MTLComputePipelineState> greedy_tiles;
     id<MTLComputePipelineState> prefill_delta_conv;
     id<MTLComputePipelineState> prefill_delta_prepare;
@@ -29,6 +30,8 @@ typedef struct {
     id<MTLComputePipelineState> dense_k4[8];
     id<MTLComputePipelineState> q2_nax;
     id<MTLComputePipelineState> q2_swiglu_nax;
+    id<MTLComputePipelineState> prefill_u4_nax;
+    id<MTLComputePipelineState> prefill_q8_nax;
 } Q35Pipelines;
 
 @interface EmlxQ35Arena : NSObject {
@@ -43,6 +46,7 @@ typedef struct {
     id<MTLBuffer> h_buf;       // M * hidden * 4 (private)
     id<MTLBuffer> h_rot;       // M * hidden * 4 (private)
     id<MTLBuffer> x_h;         // M * max(hidden, max_z, inter) * 2 (private)
+    id<MTLBuffer> x_sum;       // M * (max(hidden, max_z, inter) / 64) * 4 (private, for u4/q8 prefill)
     id<MTLBuffer> qkv;         // M * max_qkv * 4 (private)
     id<MTLBuffer> k_buf;       // M * max_kv * 4 (private)
     id<MTLBuffer> v_buf;       // M * max_kv * 4 (private)
@@ -65,7 +69,7 @@ typedef struct {
 @implementation EmlxQ35Arena
 - (void)dealloc {
     id<MTLBuffer> all[] = {
-        x_stage, x_buf, h_buf, h_rot, x_h, qkv, k_buf, v_buf, z_or_out, z_rot,
+        x_stage, x_buf, h_buf, h_rot, x_h, x_sum, qkv, k_buf, v_buf, z_or_out, z_rot,
         a_buf, b_buf, mlp_g, mlp_u, attn_out, gqa_q_h,
         logits, winners, stop_zero, invalid_buf, mrope_buf
     };
@@ -163,7 +167,7 @@ static EmlxQ35State *q35_ensure_pipelines(EmlxLinear *linear, char *error, size_
         @"q35_add_residual", @"q35_swiglu_vec",
         @"q35_hadamard_512", @"q35_hadamard_1024", @"q35_hadamard_2048",
         @"q35_hadamard_512_h", @"q35_hadamard_1024_h", @"q35_hadamard_2048_h",
-        @"prefill_f32_to_half_bulk", @"m5_greedy_tiles",
+        @"prefill_f32_to_half_bulk", @"prefill_f32_to_half_sum", @"m5_greedy_tiles",
         @"prefill_delta_conv", @"prefill_delta_prepare", @"prefill_delta_update",
         @"prefill_delta_gate", @"prefill_gqa_prepare", @"prefill_gqa_prepare_mrope"
     };
@@ -173,7 +177,7 @@ static EmlxQ35State *q35_ensure_pipelines(EmlxLinear *linear, char *error, size_
         &st->p.add_residual, &st->p.swiglu_vec,
         &st->p.hadamard_512, &st->p.hadamard_1024, &st->p.hadamard_2048,
         &st->p.hadamard_512_h, &st->p.hadamard_1024_h, &st->p.hadamard_2048_h,
-        &st->p.f32_to_half, &st->p.greedy_tiles,
+        &st->p.f32_to_half, &st->p.f32_to_half_sum, &st->p.greedy_tiles,
         &st->p.prefill_delta_conv, &st->p.prefill_delta_prepare, &st->p.prefill_delta_update,
         &st->p.prefill_delta_gate, &st->p.prefill_gqa_prepare, &st->p.prefill_gqa_prepare_mrope
     };
@@ -237,6 +241,14 @@ static EmlxQ35State *q35_ensure_pipelines(EmlxLinear *linear, char *error, size_
         if (fnFlash) {
             st->p.prefill_gqa_flash_nax = [device newComputePipelineStateWithFunction:fnFlash error:nil];
         }
+        id<MTLFunction> fnU4Nax = [fast newFunctionWithName:@"prefill_u4_nax"];
+        if (fnU4Nax) {
+            st->p.prefill_u4_nax = [device newComputePipelineStateWithFunction:fnU4Nax error:nil];
+        }
+        id<MTLFunction> fnQ8Nax = [fast newFunctionWithName:@"prefill_q8_nax"];
+        if (fnQ8Nax) {
+            st->p.prefill_q8_nax = [device newComputePipelineStateWithFunction:fnQ8Nax error:nil];
+        }
     }
     linear->q35 = st;
     return st;
@@ -278,6 +290,7 @@ static bool q35_ensure_arena(EmlxLinear *linear, EmlxQ35State *st, const Q35RunC
     na->h_buf       = [dev newBufferWithLength:need_m * hidden * sizeof(float) options:priv];
     na->h_rot       = [dev newBufferWithLength:need_m * hidden * sizeof(float) options:priv];
     na->x_h         = [dev newBufferWithLength:need_m * max_half_cols * sizeof(uint16_t) options:priv];
+    na->x_sum       = [dev newBufferWithLength:MAX((size_t)256u, need_m * ((max_half_cols + 63u) / 64u) * sizeof(float)) options:priv];
     na->qkv         = [dev newBufferWithLength:need_m * max_qkv * sizeof(float) options:priv];
     na->k_buf       = [dev newBufferWithLength:need_m * max_kv * sizeof(float) options:priv];
     na->v_buf       = [dev newBufferWithLength:need_m * max_kv * sizeof(float) options:priv];
@@ -294,7 +307,7 @@ static bool q35_ensure_arena(EmlxLinear *linear, EmlxQ35State *st, const Q35RunC
     na->winners     = [dev newBufferWithLength:vocab_tiles * 2u * sizeof(uint32_t) options:shrd];
     na->stop_zero   = [dev newBufferWithLength:256 options:shrd];
     na->invalid_buf = [dev newBufferWithLength:256 options:shrd];
-    if (!na->x_stage || !na->x_buf || !na->h_buf || !na->h_rot || !na->x_h || !na->qkv || !na->k_buf ||
+    if (!na->x_stage || !na->x_buf || !na->h_buf || !na->h_rot || !na->x_h || !na->x_sum || !na->qkv || !na->k_buf ||
         !na->v_buf || !na->z_or_out || !na->z_rot || !na->a_buf || !na->b_buf ||
         !na->mlp_g || !na->mlp_u || !na->attn_out || !na->gqa_q_h ||
         !na->logits || !na->winners ||
@@ -321,7 +334,7 @@ static inline void q35_barrier2(id<MTLComputeCommandEncoder> encoder, id<MTLBuff
 
 static inline void q35_barrier_all(id<MTLComputeCommandEncoder> encoder, EmlxQ35Arena *a) {
     if (encoder.dispatchType == MTLDispatchTypeSerial) return;
-    id<MTLResource> r[] = {a->x_buf, a->h_buf, a->h_rot, a->x_h, a->qkv, a->k_buf, a->v_buf,
+    id<MTLResource> r[] = {a->x_buf, a->h_buf, a->h_rot, a->x_h, a->x_sum, a->qkv, a->k_buf, a->v_buf,
                            a->z_or_out, a->z_rot, a->a_buf, a->b_buf, a->mlp_g, a->mlp_u, a->attn_out};
     [encoder memoryBarrierWithResources:r count:sizeof(r) / sizeof(*r)];
 }
@@ -409,7 +422,7 @@ static void q35_encode_add_norm(const Q35Pipelines *p, id<MTLComputeCommandEncod
 
 static bool q35_encode_q2(const Q35Pipelines *p, id<MTLComputeCommandEncoder> enc,
                           const Projection *job, id<MTLBuffer> x_buf, size_t x_off,
-                          id<MTLBuffer> x_h_buf, bool use_nax,
+                          id<MTLBuffer> x_h_buf, id<MTLBuffer> x_sum_buf, bool use_nax,
                           id<MTLBuffer> y_buf, size_t y_off, size_t count) {
     if (job->layout.quant_fmt != 0u) {
         if (!job->packed || !p->linear) return false;
@@ -430,6 +443,111 @@ static bool q35_encode_q2(const Q35Pipelines *p, id<MTLComputeCommandEncoder> en
     id<MTLBuffer> wb = nil;
     size_t w_off = 0, s_off = 0, b_off = 0;
     if (!m5_bind_proj_direct(job, &wb, &w_off, &s_off, &b_off)) return false;
+    Layout s = job->layout;
+    if (s.bits == 0u) {
+        if (s.cols % 512u == 0u) {
+            Q35ProjShape ps = {s.cols, (uint32_t)job->rows, (uint32_t)count, s.format};
+            [enc setBuffer:x_buf offset:x_off atIndex:0];
+            [enc setBuffer:wb offset:w_off atIndex:1];
+            [enc setBuffer:y_buf offset:y_off atIndex:2];
+            [enc setBytes:&ps length:sizeof(ps) atIndex:3];
+            for (size_t done = 0; done < count;) {
+                size_t left = count - done;
+                size_t tile = MIN(left, (size_t)8);
+                size_t groups = left / tile;
+                if (done) {
+                    [enc setBufferOffset:x_off + done * s.cols * sizeof(float) atIndex:0];
+                    [enc setBufferOffset:y_off + done * job->rows * sizeof(float) atIndex:2];
+                }
+                [enc setComputePipelineState:p->dense_k4[tile - 1]];
+                [enc dispatchThreadgroups:MTLSizeMake(job->rows, groups, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                done += groups * tile;
+            }
+            return true;
+        }
+        if (!p->linear) return false;
+        s.lane_tile = (uint32_t)job->rows;
+        [enc setComputePipelineState:p->linear->pipelines[Dense]];
+        [enc setBuffer:x_buf offset:x_off atIndex:0];
+        [enc setBuffer:wb offset:w_off atIndex:1];
+        [enc setBuffer:y_buf offset:y_off atIndex:2];
+        [enc setBytes:&s length:sizeof(s) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(job->rows, count, 1)
+            threadsPerThreadgroup:MTLSizeMake(SimdWidth, 1, 1)];
+        return true;
+    }
+    // General MLX affine weights (4-bit/8-bit/3-bit/6-bit, BF16/F16/F32 scales) inside the single CB!
+    if (s.bits != 2u || s.group != 128u) {
+        if (!p->linear) return false;
+        bool u4_lanes = (s.bits == 4u && s.group == 64u && s.format == 2u && (s.cols % 256u) == 0u);
+        bool u8_fast  = (s.bits == 8u && s.group == 64u && s.format == 2u && (s.cols % 256u) == 0u);
+        bool u3_fast  = (s.bits == 3u && s.group == 64u && s.format == 2u && (s.cols % 256u) == 0u);
+        if (use_nax && x_h_buf && x_sum_buf && (u4_lanes || u8_fast)) {
+            id<MTLComputePipelineState> nax_pso = u4_lanes ? p->prefill_u4_nax : p->prefill_q8_nax;
+            if (nax_pso) {
+                PrefillGemmParams gp = {(uint32_t)count, (uint32_t)job->rows, s.cols, s.format};
+                [enc setComputePipelineState:nax_pso];
+                [enc setBuffer:x_h_buf offset:0 atIndex:0];
+                [enc setBuffer:x_sum_buf offset:0 atIndex:1];
+                [enc setBuffer:wb offset:w_off atIndex:2];
+                [enc setBuffer:wb offset:s_off atIndex:3];
+                [enc setBuffer:wb offset:b_off atIndex:4];
+                [enc setBuffer:y_buf offset:y_off atIndex:5];
+                [enc setBytes:&gp length:sizeof(gp) atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake((job->rows + 63u) / 64u, (count + 63u) / 64u, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                return true;
+            }
+        }
+        s.lane_tile = (uint32_t)job->rows;
+        [enc setBuffer:x_buf offset:x_off atIndex:0];
+        [enc setBuffer:wb offset:w_off atIndex:1];
+        [enc setBuffer:y_buf offset:y_off atIndex:2];
+        [enc setBytes:&s length:sizeof(s) atIndex:3];
+        [enc setBuffer:wb offset:s_off atIndex:4];
+        [enc setBuffer:wb offset:b_off atIndex:5];
+        if (!u4_lanes && !u8_fast && !u3_fast) {
+            id<MTLComputePipelineState> pso = p->linear->pipelines[Affine];
+            [enc setComputePipelineState:pso];
+            size_t threads = (job->rows > 512 && pso.maxTotalThreadsPerThreadgroup >= 128) ? 128 : SimdWidth;
+            [enc dispatchThreads:MTLSizeMake(job->rows * SimdWidth, count, 1)
+           threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+            return true;
+        }
+        for (size_t done = 0; done < count;) {
+            size_t left = count - done;
+            size_t tile = MIN(left, (size_t)8);
+            size_t groups = left / tile;
+            size_t row_div = 1;
+            id<MTLComputePipelineState> pso = nil;
+            if (u4_lanes) {
+                bool pairs = (job->rows >= 1024 && (job->rows % 2u) == 0u);
+                bool quads = (pairs && tile >= 2 && job->rows > 32768 && (job->rows % 4u) == 0u);
+                pso = p->linear->pipelines[quads ? (AffineQuads + (tile - 1))
+                                                 : ((pairs ? AffinePairs : AffineLanes) + (tile - 1))];
+                row_div = quads ? 4 : (pairs ? 2 : 1);
+            } else if (u8_fast) {
+                bool bpairs = (job->rows >= 512 && (job->rows % 2u) == 0u);
+                pso = p->linear->pipelines[(bpairs ? AffineBytePairs : AffineByte) + (tile - 1)];
+                row_div = bpairs ? 2 : 1;
+            } else {
+                bool q3pairs = (job->rows >= 256 && (job->rows % 2u) == 0u);
+                pso = p->linear->pipelines[(q3pairs ? Affine3BitPairs : Affine3Bit) + (tile - 1)];
+                row_div = q3pairs ? 2 : 1;
+            }
+            [enc setComputePipelineState:pso];
+            if (done) {
+                [enc setBufferOffset:x_off + done * s.cols * sizeof(float) atIndex:0];
+                [enc setBufferOffset:y_off + done * job->rows * sizeof(float) atIndex:2];
+            }
+            size_t threads = (job->rows > 512 && pso.maxTotalThreadsPerThreadgroup >= 128) ? 128 : SimdWidth;
+            [enc dispatchThreads:MTLSizeMake((job->rows / row_div) * SimdWidth, groups, 1)
+           threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+            done += groups * tile;
+        }
+        return true;
+    }
     Q35ProjShape ps = {job->layout.cols, (uint32_t)job->rows, (uint32_t)count, job->layout.format};
     if (use_nax && p->q2_nax && x_h_buf && (job->layout.cols % 128u) == 0u) {
         [enc setComputePipelineState:p->q2_nax];
@@ -506,6 +624,9 @@ static bool q35_encode_q2_swiglu(const Q35Pipelines *p, id<MTLComputeCommandEnco
 static bool q35_encode_dense(const Q35Pipelines *p, id<MTLComputeCommandEncoder> enc,
                              const Projection *job, id<MTLBuffer> x_buf, id<MTLBuffer> y_buf,
                              size_t count) {
+    if (job->layout.quant_fmt != 0u || job->layout.bits != 0u || (job->layout.cols % 512u) != 0u) {
+        return q35_encode_q2(p, enc, job, x_buf, 0, nil, nil, false, y_buf, 0, count);
+    }
     id<MTLBuffer> wb = nil;
     size_t w_off = 0, s_off = 0, b_off = 0;
     if (!m5_bind_proj_direct(job, &wb, &w_off, &s_off, &b_off)) return false;
@@ -530,12 +651,23 @@ static bool q35_encode_dense(const Q35Pipelines *p, id<MTLComputeCommandEncoder>
     return true;
 }
 
-static void q35_cast_half(const Q35Pipelines *p, id<MTLComputeCommandEncoder> enc,
-                          id<MTLBuffer> src, id<MTLBuffer> dst, size_t elems) {
-    uint32_t n4 = (uint32_t)(elems >> 2);
+static void q35_cast_half_sum(const Q35Pipelines *p, id<MTLComputeCommandEncoder> enc,
+                              id<MTLBuffer> src, id<MTLBuffer> dst_h, id<MTLBuffer> dst_sum,
+                              uint32_t count, uint32_t cols) {
+    if (dst_sum && p->f32_to_half_sum && (cols % 64u) == 0u) {
+        PrefillCastParams cp = {count, cols, 0u, 0u, 0.0f};
+        [enc setComputePipelineState:p->f32_to_half_sum];
+        [enc setBuffer:src offset:0 atIndex:0];
+        [enc setBuffer:dst_h offset:0 atIndex:1];
+        [enc setBuffer:dst_sum offset:0 atIndex:2];
+        [enc setBytes:&cp length:sizeof(cp) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(cols / 64u, count, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        return;
+    }
+    uint32_t n4 = (uint32_t)(((size_t)count * cols) >> 2);
     [enc setComputePipelineState:p->f32_to_half];
     [enc setBuffer:src offset:0 atIndex:0];
-    [enc setBuffer:dst offset:0 atIndex:1];
+    [enc setBuffer:dst_h offset:0 atIndex:1];
     [enc setBytes:&n4 length:sizeof(n4) atIndex:2];
     [enc dispatchThreads:MTLSizeMake(n4, 1, 1)
    threadsPerThreadgroup:MTLSizeMake(MIN((size_t)256, (size_t)n4), 1, 1)];
@@ -714,16 +846,16 @@ bool emlx_qwen35_forward(void *handle,
                         q35_barrier(encoder, a->h_rot);
                     }
                     if (use_nax) {
-                        q35_cast_half(p, encoder, proj_in, a->x_h, count * hidden);
-                        q35_barrier(encoder, a->x_h);
+                        q35_cast_half_sum(p, encoder, proj_in, a->x_h, a->x_sum, (uint32_t)count, (uint32_t)hidden);
+                        q35_barrier2(encoder, a->x_h, a->x_sum);
                     }
                 }
             }
 
             if (L->is_linear) {
                 // 2a. GatedDeltaNet projections concurrently!
-                if (!q35_encode_q2(p, encoder, &L->p0, proj_in, 0, a->x_h, use_nax, a->qkv, 0, count) ||
-                    !q35_encode_q2(p, encoder, &L->p1, proj_in, 0, a->x_h, use_nax, a->z_or_out, 0, count) ||
+                if (!q35_encode_q2(p, encoder, &L->p0, proj_in, 0, a->x_h, use_prism ? nil : a->x_sum, use_nax, a->qkv, 0, count) ||
+                    !q35_encode_q2(p, encoder, &L->p1, proj_in, 0, a->x_h, use_prism ? nil : a->x_sum, use_nax, a->z_or_out, 0, count) ||
                     !q35_encode_dense(p, encoder, &L->p2, a->h_buf, a->b_buf, count) ||
                     !q35_encode_dense(p, encoder, &L->p3, a->h_buf, a->a_buf, count)) {
                     [encoder endEncoding];
@@ -827,20 +959,20 @@ bool emlx_qwen35_forward(void *handle,
                         q35_barrier(encoder, a->z_or_out);
                     }
                     if (use_nax) {
-                        q35_cast_half(p, encoder, out_in, a->x_h, count * gdn_v);
-                        q35_barrier(encoder, a->x_h);
+                        q35_cast_half_sum(p, encoder, out_in, a->x_h, a->x_sum, (uint32_t)count, (uint32_t)gdn_v);
+                        q35_barrier2(encoder, a->x_h, a->x_sum);
                     }
                 }
-                if (!q35_encode_q2(p, encoder, &L->p4, out_in, 0, a->x_h, use_nax, a->attn_out, 0, count)) {
+                if (!q35_encode_q2(p, encoder, &L->p4, out_in, 0, a->x_h, use_prism ? nil : a->x_sum, use_nax, a->attn_out, 0, count)) {
                     [encoder endEncoding];
                     report(error, capacity, @"Qwen3.5 linear_attn.out_proj must be packed");
                     return false;
                 }
             } else {
                 // 2a. Full GQA q_proj, k_proj, v_proj concurrently!
-                if (!q35_encode_q2(p, encoder, &L->p0, proj_in, 0, a->x_h, use_nax, a->qkv, 0, count) ||
-                    !q35_encode_q2(p, encoder, &L->p1, proj_in, 0, a->x_h, use_nax, a->k_buf, 0, count) ||
-                    !q35_encode_q2(p, encoder, &L->p2, proj_in, 0, a->x_h, use_nax, a->v_buf, 0, count)) {
+                if (!q35_encode_q2(p, encoder, &L->p0, proj_in, 0, a->x_h, use_prism ? nil : a->x_sum, use_nax, a->qkv, 0, count) ||
+                    !q35_encode_q2(p, encoder, &L->p1, proj_in, 0, a->x_h, use_prism ? nil : a->x_sum, use_nax, a->k_buf, 0, count) ||
+                    !q35_encode_q2(p, encoder, &L->p2, proj_in, 0, a->x_h, use_prism ? nil : a->x_sum, use_nax, a->v_buf, 0, count)) {
                     [encoder endEncoding];
                     report(error, capacity, @"Qwen3.5 self_attn q/k/v_proj must be packed");
                     return false;
@@ -941,11 +1073,11 @@ bool emlx_qwen35_forward(void *handle,
                         q35_barrier(encoder, a->z_or_out);
                     }
                     if (use_nax) {
-                        q35_cast_half(p, encoder, out_in, a->x_h, count * gqa_o);
-                        q35_barrier(encoder, a->x_h);
+                        q35_cast_half_sum(p, encoder, out_in, a->x_h, a->x_sum, (uint32_t)count, (uint32_t)gqa_o);
+                        q35_barrier2(encoder, a->x_h, a->x_sum);
                     }
                 }
-                if (!q35_encode_q2(p, encoder, &L->p3, out_in, 0, a->x_h, use_nax, a->attn_out, 0, count)) {
+                if (!q35_encode_q2(p, encoder, &L->p3, out_in, 0, a->x_h, use_prism ? nil : a->x_sum, use_nax, a->attn_out, 0, count)) {
                     [encoder endEncoding];
                     report(error, capacity, @"Qwen3.5 self_attn.o_proj must be packed");
                     return false;
@@ -978,24 +1110,26 @@ bool emlx_qwen35_forward(void *handle,
                         q35_barrier(encoder, a->h_rot);
                     }
                     if (use_nax) {
-                        q35_cast_half(p, encoder, mlp_in, a->x_h, count * hidden);
-                        q35_barrier(encoder, a->x_h);
+                        q35_cast_half_sum(p, encoder, mlp_in, a->x_h, a->x_sum, (uint32_t)count, (uint32_t)hidden);
+                        q35_barrier2(encoder, a->x_h, a->x_sum);
                     }
                 }
             }
 
             // 5. Dense SwiGLU MLP: fused NAX gate+up+SiLU (prefill) or fused SIMT gate+up+SiLU (decode)
-            bool quant_mlp = (L->gate_proj.layout.quant_fmt != 0u || L->up_proj.layout.quant_fmt != 0u);
-            if (use_nax && p->q2_swiglu_nax && !quant_mlp) {
+            bool q2_mlp = (L->gate_proj.layout.quant_fmt == 0u && L->up_proj.layout.quant_fmt == 0u &&
+                           L->gate_proj.layout.bits == 2u && L->gate_proj.layout.group == 128u &&
+                           L->up_proj.layout.bits == 2u && L->up_proj.layout.group == 128u);
+            if (use_nax && p->q2_swiglu_nax && q2_mlp) {
                 if (!q35_encode_q2_swiglu_nax(p, encoder, &L->gate_proj, &L->up_proj, a->x_h, a->mlp_g, count)) {
                     [encoder endEncoding];
                     report(error, capacity, @"Qwen3.5 mlp gate/up must be packed");
                     return false;
                 }
                 q35_barrier(encoder, a->mlp_g);
-            } else if (use_nax || quant_mlp) {
-                if (!q35_encode_q2(p, encoder, &L->gate_proj, mlp_in, 0, a->x_h, use_nax, a->mlp_g, 0, count) ||
-                    !q35_encode_q2(p, encoder, &L->up_proj, mlp_in, 0, a->x_h, use_nax, a->mlp_u, 0, count)) {
+            } else if (use_nax || !q2_mlp) {
+                if (!q35_encode_q2(p, encoder, &L->gate_proj, mlp_in, 0, a->x_h, use_prism ? nil : a->x_sum, use_nax, a->mlp_g, 0, count) ||
+                    !q35_encode_q2(p, encoder, &L->up_proj, mlp_in, 0, a->x_h, use_prism ? nil : a->x_sum, use_nax, a->mlp_u, 0, count)) {
                     [encoder endEncoding];
                     report(error, capacity, @"Qwen3.5 mlp gate/up must be packed");
                     return false;
@@ -1033,11 +1167,11 @@ bool emlx_qwen35_forward(void *handle,
                     q35_barrier(encoder, a->mlp_u);
                 }
                 if (use_nax) {
-                    q35_cast_half(p, encoder, down_in, a->x_h, count * inter);
-                    q35_barrier(encoder, a->x_h);
+                    q35_cast_half_sum(p, encoder, down_in, a->x_h, a->x_sum, (uint32_t)count, (uint32_t)inter);
+                    q35_barrier2(encoder, a->x_h, a->x_sum);
                 }
             }
-            if (!q35_encode_q2(p, encoder, &L->down_proj, down_in, 0, a->x_h, use_nax, a->attn_out, 0, count)) {
+            if (!q35_encode_q2(p, encoder, &L->down_proj, down_in, 0, a->x_h, use_prism ? nil : a->x_sum, use_nax, a->attn_out, 0, count)) {
                 [encoder endEncoding];
                 report(error, capacity, @"Qwen3.5 mlp.down_proj must be packed");
                 return false;
@@ -1061,7 +1195,7 @@ bool emlx_qwen35_forward(void *handle,
             if (cfg->do_greedy) {
                 id<MTLBuffer> head_in = final_fused_h ? a->h_rot : norm_dst;
                 q35_barrier(encoder, head_in);
-                if (!q35_encode_q2(p, encoder, &cfg->lm_head, head_in, 0, nil, false, a->logits, 0, 1u)) {
+                if (!q35_encode_q2(p, encoder, &cfg->lm_head, head_in, 0, nil, nil, false, a->logits, 0, 1u)) {
                     [encoder endEncoding];
                     report(error, capacity, @"Qwen3.5 lm_head must be packed");
                     return false;

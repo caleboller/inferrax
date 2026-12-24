@@ -14,10 +14,11 @@ use crate::quant::{QuantFormat, QuantMatrix};
 use memmap2::{Mmap, MmapOptions};
 use safetensors::{Dtype, SafeTensors};
 use serde_json::Value;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::{c_char, c_void};
 use std::fs::File;
 use std::ops::Range;
+use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::ptr::{self, NonNull};
 use std::time::Instant;
@@ -146,6 +147,263 @@ pub struct DFlash2Stats {
     pub weight_bytes: usize,
 }
 
+/// Topological speculative draft tree rooted at the pending anchor token (`tokens[0]`).
+/// `parents[0] = -1`, `0 <= parents[i] < i` for `i >= 1`, ordered in non-increasing
+/// priority so any prefix `..k` (`1 <= k <= tokens.len()`) remains a valid tree.
+#[derive(Debug, Clone)]
+pub struct DraftTree {
+    pub tokens: Vec<u32>,
+    pub parents: Vec<i8>,
+    pub depths: Vec<u8>,
+    pub node_probs: Vec<f32>,
+    pub is_suffix: Vec<bool>,
+}
+
+const SUFFIX_BUCKETS_3: usize = 65_536;
+const SUFFIX_BUCKETS_2: usize = 32_768;
+const SUFFIX_WAYS_3: usize = 4;
+const SUFFIX_WAYS_2: usize = 4;
+
+#[inline]
+fn suffix_hash3(a: u32, b: u32, c: u32) -> usize {
+    let mut h = (a as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ (b as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+        ^ (c as u64).wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    ((h ^ (h >> 27)) as usize) & (SUFFIX_BUCKETS_3 - 1)
+}
+
+#[inline]
+fn suffix_hash2(a: u32, b: u32) -> usize {
+    let mut h = (a as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ (b as u64).wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    ((h ^ (h >> 27)) as usize) & (SUFFIX_BUCKETS_2 - 1)
+}
+
+/// Fast O(1) lazy 2-gram + 3-gram suffix index over a single request's prompt
+/// and generated output tokens (~1.9 MiB when active; 0 bytes when unused).
+struct SuffixIndex {
+    history: Vec<u32>,
+    buckets3: Vec<[u32; SUFFIX_WAYS_3]>,
+    counts3: Vec<[u8; SUFFIX_WAYS_3]>,
+    buckets2: Vec<[u32; SUFFIX_WAYS_2]>,
+    counts2: Vec<[u8; SUFFIX_WAYS_2]>,
+    indexed: usize,
+}
+
+impl SuffixIndex {
+    fn new() -> Self {
+        Self {
+            history: Vec::new(),
+            buckets3: Vec::new(),
+            counts3: Vec::new(),
+            buckets2: Vec::new(),
+            counts2: Vec::new(),
+            indexed: 0,
+        }
+    }
+
+    fn push(&mut self, tokens: &[u32]) {
+        self.history.extend_from_slice(tokens);
+    }
+
+    fn push_i32(&mut self, tokens: &[i32]) {
+        self.history.reserve(tokens.len());
+        for &t in tokens {
+            if let Ok(u) = u32::try_from(t) {
+                self.history.push(u);
+            }
+        }
+    }
+
+    fn truncate(&mut self, len: usize) {
+        if len < self.history.len() {
+            self.history.truncate(len);
+            // Force lazy rebuild only if tables were already materialized.
+            if !self.buckets3.is_empty() {
+                self.buckets3.fill([u32::MAX; SUFFIX_WAYS_3]);
+                self.counts3.fill([0u8; SUFFIX_WAYS_3]);
+                self.buckets2.fill([u32::MAX; SUFFIX_WAYS_2]);
+                self.counts2.fill([0u8; SUFFIX_WAYS_2]);
+            }
+            self.indexed = 0;
+        }
+    }
+
+    fn ensure_indexed(&mut self) {
+        // Index up to history.len() - 1 so every stored position `p` has a valid
+        // successor `history[p + 1]` and never self-matches the live anchor tip.
+        let limit = self.history.len().saturating_sub(1);
+        if limit < 2 || self.indexed >= limit {
+            return;
+        }
+        if self.buckets3.is_empty() {
+            self.buckets3 = vec![[u32::MAX; SUFFIX_WAYS_3]; SUFFIX_BUCKETS_3];
+            self.counts3 = vec![[0u8; SUFFIX_WAYS_3]; SUFFIX_BUCKETS_3];
+            self.buckets2 = vec![[u32::MAX; SUFFIX_WAYS_2]; SUFFIX_BUCKETS_2];
+            self.counts2 = vec![[0u8; SUFFIX_WAYS_2]; SUFFIX_BUCKETS_2];
+            self.indexed = 0;
+        }
+        let start = self.indexed.max(1);
+        for p in start..limit {
+            let t0 = self.history[p - 1];
+            let t1 = self.history[p];
+            let h2 = suffix_hash2(t0, t1);
+            let b2 = &mut self.buckets2[h2];
+            let c2 = &mut self.counts2[h2];
+            // Deduplicate identical 2-grams in-place and track saturated frequency so
+            // repeating boilerplate never evicts rare earlier needles AND common English
+            // 2-grams ("in the", "of the") are filtered from 2-gram fallback.
+            let mut hit2 = SUFFIX_WAYS_2 - 1;
+            let mut new_cnt = 1u8;
+            for w in 0..SUFFIX_WAYS_2 {
+                let q = b2[w];
+                if q == u32::MAX {
+                    hit2 = w;
+                    break;
+                }
+                if q >= 1 && self.history[q as usize] == t1 && self.history[q as usize - 1] == t0 {
+                    hit2 = w;
+                    new_cnt = c2[w].saturating_add(1);
+                    break;
+                }
+            }
+            for w in (1..=hit2).rev() {
+                b2[w] = b2[w - 1];
+                c2[w] = c2[w - 1];
+            }
+            b2[0] = p as u32;
+            c2[0] = new_cnt;
+            if p >= 2 {
+                let tm = self.history[p - 2];
+                let h3 = suffix_hash3(tm, t0, t1);
+                let b3 = &mut self.buckets3[h3];
+                let c3 = &mut self.counts3[h3];
+                let mut hit3 = SUFFIX_WAYS_3 - 1;
+                let mut new_cnt3 = 1u8;
+                for w in 0..SUFFIX_WAYS_3 {
+                    let q = b3[w];
+                    if q == u32::MAX {
+                        hit3 = w;
+                        break;
+                    }
+                    if q >= 2
+                        && self.history[q as usize] == t1
+                        && self.history[q as usize - 1] == t0
+                        && self.history[q as usize - 2] == tm
+                    {
+                        hit3 = w;
+                        new_cnt3 = c3[w].saturating_add(1);
+                        break;
+                    }
+                }
+                for w in (1..=hit3).rev() {
+                    b3[w] = b3[w - 1];
+                    c3[w] = c3[w - 1];
+                }
+                b3[0] = p as u32;
+                c3[0] = new_cnt3;
+            }
+        }
+        self.indexed = limit;
+    }
+
+    /// Return up to 2 best distinct continuations `(next_token, next_pos, match_len, freq)`
+    /// matching the trailing n-gram of `ctx`. 2-gram fallback only triggers for genuinely rare
+    /// 2-grams (`freq <= 2`) so common English bigrams never override neural proposals.
+    fn lookup(&self, ctx: &[u32], allow_rare2: bool, out: &mut [(u32, u32, usize, u8); 2]) -> usize {
+        let m = ctx.len();
+        if m < 2 || self.buckets3.is_empty() || self.history.len() < 3 {
+            return 0;
+        }
+        let hist = &self.history;
+        let max_p = hist.len() - 1; // exclusive: p + 1 < hist.len()
+        let mut best: [(u32, u32, usize, u8); 2] = [(0, u32::MAX, 0, 0); 2];
+        let mut n_found = 0usize;
+
+        let consider = |p: usize, base_len: usize, freq: u8, best: &mut [(u32, u32, usize, u8); 2], n_found: &mut usize| {
+            if p >= max_p || p + 1 < base_len {
+                return;
+            }
+            // Extend match backwards up to 12 tokens.
+            let mut mlen = base_len;
+            let cap = m.min(p + 1).min(12);
+            while mlen < cap && hist[p - mlen] == ctx[m - 1 - mlen] {
+                mlen += 1;
+            }
+            let next_tok = hist[p + 1];
+            let next_pos = (p + 1) as u32;
+            // Check if next_tok already recorded; keep higher (mlen, next_pos).
+            for slot in &mut best[..*n_found] {
+                if slot.0 == next_tok {
+                    if mlen > slot.2 || (mlen == slot.2 && next_pos > slot.1) {
+                        *slot = (next_tok, next_pos, mlen, freq);
+                    }
+                    return;
+                }
+            }
+            if *n_found < 2 {
+                best[*n_found] = (next_tok, next_pos, mlen, freq);
+                *n_found += 1;
+            } else {
+                let worst = if best[0].2 < best[1].2 || (best[0].2 == best[1].2 && best[0].1 < best[1].1) {
+                    0
+                } else {
+                    1
+                };
+                if mlen > best[worst].2 || (mlen == best[worst].2 && next_pos > best[worst].1) {
+                    best[worst] = (next_tok, next_pos, mlen, freq);
+                }
+            }
+        };
+
+        if m >= 3 {
+            let (a, b, c) = (ctx[m - 3], ctx[m - 2], ctx[m - 1]);
+            let h3 = suffix_hash3(a, b, c);
+            let b3 = &self.buckets3[h3];
+            let c3 = &self.counts3[h3];
+            for w in 0..SUFFIX_WAYS_3 {
+                let raw_p = b3[w];
+                if raw_p == u32::MAX {
+                    break;
+                }
+                let p = raw_p as usize;
+                if p >= 2 && p < max_p && hist[p] == c && hist[p - 1] == b && hist[p - 2] == a {
+                    consider(p, 3, c3[w].max(1), &mut best, &mut n_found);
+                }
+            }
+        }
+        if n_found == 0 && allow_rare2 {
+            let (b, c) = (ctx[m - 2], ctx[m - 1]);
+            let h2 = suffix_hash2(b, c);
+            let b2 = &self.buckets2[h2];
+            let c2 = &self.counts2[h2];
+            for w in 0..SUFFIX_WAYS_2 {
+                let raw_p = b2[w];
+                if raw_p == u32::MAX {
+                    break;
+                }
+                let p = raw_p as usize;
+                if p >= 1 && p < max_p && hist[p] == c && hist[p - 1] == b {
+                    let freq = c2[w];
+                    if freq >= 1 && freq <= 2 {
+                        consider(p, 2, freq, &mut best, &mut n_found);
+                    }
+                    break;
+                }
+            }
+        }
+        if n_found == 2 && (best[1].2 > best[0].2 || (best[1].2 == best[0].2 && best[1].1 > best[0].1)) {
+            best.swap(0, 1);
+        }
+        out[..n_found].copy_from_slice(&best[..n_found]);
+        n_found
+    }
+}
+
 /// Shared, immutable DFlash2 draft model bound to a target checkpoint's GPU context.
 pub struct DFlash2 {
     handle: NonNull<c_void>,
@@ -159,7 +417,9 @@ pub struct DFlash2 {
     embed_id: Option<usize>,
     head_id: Option<usize>,
     mask_embedding: Vec<f32>,
+    _file: File,
     mmap: Mmap,
+    prefetched_pages: RefCell<Vec<u64>>,
     pred_cb: Range<usize>,
     succ_cb: Range<usize>,
     use_selector: bool,
@@ -174,22 +434,23 @@ pub struct DFlash2 {
     total_ms: Cell<f64>,
 }
 
-/// Online model-agnostic renewal-reward estimator for speculative depth control.
-/// Learns both a smooth linear verification latency fallback `v(j) = v0 + v1 * j`
-/// and empirical per-depth latencies `ema_v[j]` (capturing non-linear MoE / NAX
-/// regime knees automatically across dense/MoE targets and draft bit-widths).
+/// Online model-agnostic renewal-reward estimator for speculative depth / tree-size control.
+/// Learns both a smooth piecewise-sublinear verification latency fallback
+/// (exact linear `v0 + v1 * j` for `j <= 5`, bending to `0.30 * v1` marginal slope for
+/// `j = 6..15` where Apple Silicon NAX GEMM and resident MoE amortize extra rows)
+/// and empirical per-size latencies `ema_v[0..16]`.
 #[derive(Clone, Copy)]
 struct DepthModel {
     v0_ms: f32,
     v1_ms: f32,
-    // Damped sufficient statistics for EWLS fit of verify_ms ~ v0 + v1 * j.
+    // Damped sufficient statistics for EWLS fit of verify_ms ~ v0 + v1 * j (j <= 5).
     s_w: f32,
     s_j: f32,
     s_j2: f32,
     s_y: f32,
     s_jy: f32,
-    ema_v: [f32; 8],
-    seen_v: [f32; 8],
+    ema_v: [f32; 16],
+    seen_v: [f32; 16],
     ema_toks: f32,
     ema_ms: f32,
     last_draft_ms: f32,
@@ -198,17 +459,17 @@ struct DepthModel {
 impl DepthModel {
     fn new(weight_bits: u32) -> Self {
         let init_draft = match weight_bits {
-            4 => 1.05f32,
-            8 => 1.25f32,
-            _ => 1.75f32,
+            4 => 0.85f32,
+            8 => 1.10f32,
+            _ => 1.65f32,
         };
-        // Weak prior centered on typical Apple Silicon Metal 4 MoE verify curve (v0=5.3, v1=1.08).
-        // Decays away over ~10 rounds so actual target measurements quickly dominate.
-        let v0 = 5.3f32;
-        let v1 = 1.08f32;
-        let w = 2.0f32;
-        let j_mean = 2.0f32;
-        let j_var = 2.0f32;
+        // Weak prior centered on Apple Silicon Metal 4.1 MoE verify curve (v0=6.1, v1=0.98).
+        // Low prior weight (w=1.0) lets real target measurements dominate within ~3 rounds.
+        let v0 = 6.1f32;
+        let v1 = 0.98f32;
+        let w = 1.0f32;
+        let j_mean = 3.0f32;
+        let j_var = 4.0f32;
         let s_j = w * j_mean;
         let s_j2 = w * (j_mean * j_mean + j_var);
         let s_y = w * (v0 + v1 * j_mean);
@@ -221,46 +482,82 @@ impl DepthModel {
             s_j2,
             s_y,
             s_jy,
-            ema_v: [0.0; 8],
-            seen_v: [0.0; 8],
-            ema_toks: 2.3,
-            ema_ms: init_draft + v0 + v1 * 1.8,
+            ema_v: [0.0; 16],
+            seen_v: [0.0; 16],
+            ema_toks: 3.3,
+            ema_ms: init_draft + v0 + v1 * 7.0,
             last_draft_ms: init_draft,
         }
     }
 
+    #[inline]
+    fn shape_basis(j: usize) -> f32 {
+        let jf = j as f32;
+        if j <= 7 {
+            jf
+        } else {
+            // Reflects the real Apple Silicon 2-wave hardware step at count = 9 (j = 8)
+            // where hc_down/hc_up/MoE/QSA-NAX double from 1 to 2 tile waves (+~4.0 ms).
+            7.0 + 5.5 + 1.15 * (jf - 8.0)
+        }
+    }
+
     fn verify_cost_ms(&self, j: usize) -> f32 {
-        let lin = self.v0_ms + self.v1_ms * (j as f32);
+        let base_prior = self.v0_ms + self.v1_ms * Self::shape_basis(j);
         if j < self.ema_v.len() && self.seen_v[j] > 0.0 {
             let alpha = self.seen_v[j] / (self.seen_v[j] + 1.5);
-            alpha * self.ema_v[j] + (1.0 - alpha) * lin
-        } else {
-            lin
+            return alpha * self.ema_v[j] + (1.0 - alpha) * base_prior;
         }
+        // Only anchor unseen sizes within the same hardware wave regime (j >= 8 anchors to k >= 8)
+        // so the real +~4ms 2-wave cliff at count = 9 is never masked by j <= 7 timings.
+        if j >= 8 && j < self.ema_v.len() {
+            let mut best_k: Option<usize> = None;
+            let mut best_dist = usize::MAX;
+            for k in 8..self.ema_v.len() {
+                if self.seen_v[k] > 0.0 {
+                    let d = k.abs_diff(j);
+                    if d < best_dist {
+                        best_dist = d;
+                        best_k = Some(k);
+                    }
+                }
+            }
+            if let Some(k) = best_k {
+                let delta = 0.78 * (j as f32 - k as f32);
+                let anchored = (self.ema_v[k] + delta).max(self.v0_ms);
+                let alpha = self.seen_v[k] / (self.seen_v[k] + 2.5);
+                return alpha * anchored + (1.0 - alpha) * base_prior;
+            }
+        }
+        base_prior
     }
 
     fn observe_verify(&mut self, verified: usize, accepted: usize, verify_ms: f32) {
         if !verify_ms.is_finite() || verify_ms <= 0.1 || verify_ms > 60.0 {
             return;
         }
-        let j = verified as f32;
-        let lin = self.v0_ms + self.v1_ms * j;
-        // Reject severe cold-cache-miss or background-contention spikes (> 1.75x linear model)
-        // from latency fit so noisy runs cannot invert the depth cost curve.
-        if verify_ms <= (lin * 1.75).max(12.0) {
-            let decay = 0.92f32;
-            self.s_w = self.s_w * decay + 1.0;
-            self.s_j = self.s_j * decay + j;
-            self.s_j2 = self.s_j2 * decay + j * j;
-            self.s_y = self.s_y * decay + verify_ms;
-            self.s_jy = self.s_jy * decay + j * verify_ms;
-            let det = self.s_w * self.s_j2 - self.s_j * self.s_j;
-            if det > 0.25 {
-                let v0 = (self.s_j2 * self.s_y - self.s_j * self.s_jy) / det;
-                let v1 = (self.s_w * self.s_jy - self.s_j * self.s_y) / det;
-                if v0.is_finite() && v1.is_finite() {
-                    self.v0_ms = v0.clamp(0.5, 40.0);
-                    self.v1_ms = v1.clamp(0.02, 5.0);
+        let expected = self.verify_cost_ms(verified);
+        let warmup = self.s_w < 6.0 || (verified < self.seen_v.len() && self.seen_v[verified] < 2.0);
+        // Reject extreme cold-cache-miss or background-contention spikes (> 1.9x model,
+        // or > 38 ms during warmup) without dropping legitimate high-depth MoE verify latencies.
+        let cap = if warmup { (expected * 2.5).max(38.0) } else { (expected * 1.9).max(20.0) };
+        if verify_ms <= cap {
+            if verified <= 7 {
+                let j = verified as f32;
+                let decay = 0.92f32;
+                self.s_w = self.s_w * decay + 1.0;
+                self.s_j = self.s_j * decay + j;
+                self.s_j2 = self.s_j2 * decay + j * j;
+                self.s_y = self.s_y * decay + verify_ms;
+                self.s_jy = self.s_jy * decay + j * verify_ms;
+                let det = self.s_w * self.s_j2 - self.s_j * self.s_j;
+                if det > 0.25 {
+                    let v0 = (self.s_j2 * self.s_y - self.s_j * self.s_jy) / det;
+                    let v1 = (self.s_w * self.s_jy - self.s_j * self.s_y) / det;
+                    if v0.is_finite() && v1.is_finite() {
+                        self.v0_ms = v0.clamp(0.5, 40.0);
+                        self.v1_ms = v1.clamp(0.02, 5.0);
+                    }
                 }
             }
             if verified < self.ema_v.len() {
@@ -297,7 +594,8 @@ pub struct Session {
     depth_model: DepthModel,
     ema_chosen: f32,
     full_accept_streak: u8,
-    last_probs: [f32; 8],
+    last_probs: [f32; 16],
+    last_is_suffix: [bool; 16],
     last_proposed: usize,
     seen_max_regular: u32,
     tail_start: u32,
@@ -306,6 +604,7 @@ pub struct Session {
     topk_ids: Vec<u32>,
     topk_vals: Vec<f32>,
     ph: Vec<f32>,
+    suffix: SuffixIndex,
 }
 
 impl Drop for DFlash2 {
@@ -854,6 +1153,8 @@ impl DFlash2 {
             embed_id,
             head_id,
             mask_embedding,
+            _file: file,
+            prefetched_pages: RefCell::new(vec![0u64; mmap.len().div_ceil(16_384).div_ceil(64)]),
             mmap,
             pred_cb,
             succ_cb,
@@ -930,6 +1231,11 @@ impl DFlash2 {
         self.block_size().saturating_sub(1)
     }
 
+    /// Maximum draft tokens in a single speculative verification tree (15 drafts + 1 root = 16 rows).
+    pub fn max_tree_drafts(&self) -> usize {
+        15
+    }
+
     pub fn stats(&self) -> DFlash2Stats {
         DFlash2Stats {
             calls: self.calls.get(),
@@ -976,12 +1282,13 @@ impl DFlash2 {
             pending: Vec::new(),
             concat_dim: self.target_layer_ids.len() * hidden,
             window: self.cfg.window as usize,
-            sharp: 1.25,
+            sharp: 1.0,
             est_draft_ms: depth_model.last_draft_ms,
             depth_model,
             ema_chosen: max_d as f32,
             full_accept_streak: 0,
-            last_probs: [0.0; 8],
+            last_probs: [0.0; 16],
+            last_is_suffix: [false; 16],
             last_proposed: 0,
             seen_max_regular: 0,
             tail_start,
@@ -990,6 +1297,7 @@ impl DFlash2 {
             topk_ids: vec![0u32; max_d * k],
             topk_vals: vec![0.0f32; max_d * k],
             ph: vec![0.0f32; rank],
+            suffix: SuffixIndex::new(),
         })
     }
 
@@ -1195,15 +1503,7 @@ impl DFlash2 {
             let max_reg = session.seen_max_regular as usize;
             let tail = session.tail_start as usize;
             let tail_len = self.vocab_size - tail;
-            if max_reg < 32_768 && 32_768 + tail_len + 256 <= self.vocab_size {
-                (32_768u32, session.tail_start)
-            } else if max_reg < 49_152 && 49_152 + tail_len + 256 <= self.vocab_size {
-                (49_152u32, session.tail_start)
-            } else if max_reg < 65_536 && 65_536 + tail_len + 256 <= self.vocab_size {
-                (65_536u32, session.tail_start)
-            } else if max_reg < 81_920 && 81_920 + tail_len + 256 <= self.vocab_size {
-                (81_920u32, session.tail_start)
-            } else if max_reg < 98_304 && 98_304 + tail_len + 256 <= self.vocab_size {
+            if max_reg < 98_304 && 98_304 + tail_len + 256 <= self.vocab_size {
                 (98_304u32, session.tail_start)
             } else if max_reg < 147_456 && 147_456 + tail_len + 256 <= self.vocab_size {
                 (147_456u32, session.tail_start)
@@ -1316,6 +1616,606 @@ impl DFlash2 {
         Ok(tokens)
     }
 
+    /// Ingest any buffered target context for `session` and build a hybrid
+    /// DFlash2 + Prompt/Output Suffix speculative draft tree rooted at `anchor`
+    /// with up to `1 + max_draft_nodes.min(15)` total nodes (`<= 16`).
+    ///
+    /// Runs the 5-layer DFlash2 GPU step once (unchanged `block_len <= 8`),
+    /// then lazily expands the best-first probability tree combining DFlash2's
+    /// neural candidate selector with exact O(1) prompt/output suffix n-gram
+    /// continuations, sized dynamically via exact linearity-of-expectation Dinkelbach.
+    pub fn propose_tree(
+        &self,
+        session: &mut Session,
+        target: &Checkpoint,
+        head_name: &str,
+        anchor: u32,
+        max_draft_nodes: usize,
+        stop_ids: &[i32],
+    ) -> Result<DraftTree, String> {
+        let max_drafts_cap = max_draft_nodes.min(self.max_tree_drafts());
+        let max_nodes = 1 + max_drafts_cap;
+        if max_drafts_cap == 0 {
+            return Ok(DraftTree {
+                tokens: vec![anchor],
+                parents: vec![-1],
+                depths: vec![0],
+                node_probs: vec![1.0],
+                is_suffix: vec![false],
+            });
+        }
+        if anchor as usize >= self.vocab_size {
+            return Err("DFlash2 anchor token outside vocabulary".into());
+        }
+        let started = Instant::now();
+        let drafts = max_drafts_cap.min(self.max_drafts());
+        let block_len = 1 + drafts;
+        let hidden = self.cfg.hidden as usize;
+        let concat_dim = session.concat_dim;
+        let pending_rows = session.pending.len() / concat_dim;
+
+        let keep_ctx = session.window.saturating_sub(1);
+        if pending_rows > keep_ctx {
+            let drop_rows = pending_rows - keep_ctx;
+            session.pending.drain(..drop_rows * concat_dim);
+            session.fed += drop_rows;
+        }
+        let mut remaining = session.pending.len() / concat_dim;
+        let mut offset_rows = 0usize;
+
+        if remaining > 8 {
+            let bulk = remaining - 8;
+            let mut error = [0_u8; 4096];
+            // SAFETY: pending slice covers bulk * concat_dim f32 values.
+            let ok = unsafe {
+                emlx_dflash2_ingest(
+                    self.linear_ptr,
+                    self.handle.as_ptr(),
+                    session.state.as_ptr(),
+                    session.pending.as_ptr(),
+                    session.fed as u32,
+                    bulk as u32,
+                    error.as_mut_ptr().cast(),
+                    error.len(),
+                )
+            };
+            if !ok {
+                return Err(metal_error(&error));
+            }
+            session.fed += bulk;
+            offset_rows = bulk;
+            remaining -= bulk;
+            self.ingest_tokens.set(self.ingest_tokens.get() + bulk);
+        }
+
+        let anchor_emb = match self.embed_id {
+            Some(id) => target.row_by_id(id, self.embed_base, anchor as usize)?,
+            None => target.row(self.embed_base, anchor as usize)?,
+        };
+        if anchor_emb.len() != hidden {
+            return Err("DFlash2 anchor embedding width mismatch".into());
+        }
+        session.block_embeds.clear();
+        session.block_embeds.extend_from_slice(&anchor_emb);
+        for _ in 1..block_len {
+            session.block_embeds.extend_from_slice(&self.mask_embedding);
+        }
+
+        let head_m = match self.head_id {
+            Some(id) if head_name == self.head_base => target.projection_matrix_by_id(id, head_name)?,
+            _ => target.projection_matrix(head_name, None)?,
+        };
+        if head_m.rows != self.vocab_size || head_m.width != hidden {
+            return Err(format!("DFlash2 target head {head_name} shape mismatch"));
+        }
+        let native_head = NativeProjection::matrix(&head_m)?;
+        let k = self.cfg.selector_top_k as usize;
+        let rank = self.cfg.selector_rank as usize;
+        let mut out_hidden = if native_head.is_packed() {
+            Vec::new()
+        } else {
+            vec![0.0f32; drafts * hidden]
+        };
+        session.out_proj.resize(drafts * rank, 0.0);
+        session.topk_ids.resize(drafts * k, 0);
+        session.topk_vals.resize(drafts * k, 0.0);
+        let mut used_gpu_head = false;
+        let mut error = [0_u8; 4096];
+
+        let tail_ptr = if remaining > 0 {
+            // SAFETY: offset_rows * concat_dim <= session.pending.len().
+            unsafe { session.pending.as_ptr().add(offset_rows * concat_dim) }
+        } else {
+            ptr::null()
+        };
+        session.observe_tokens(&[anchor]);
+        let (head_prefix, head_tail_start) = if self.vocab_subset && self.vocab_size >= 163_840 {
+            let max_reg = session.seen_max_regular as usize;
+            let tail = session.tail_start as usize;
+            let tail_len = self.vocab_size - tail;
+            if max_reg < 65_536 && 65_536 + tail_len + 256 <= self.vocab_size {
+                (65_536u32, session.tail_start)
+            } else if max_reg < 73_728 && 73_728 + tail_len + 256 <= self.vocab_size {
+                (73_728u32, session.tail_start)
+            } else if max_reg < 98_304 && 98_304 + tail_len + 256 <= self.vocab_size {
+                (98_304u32, session.tail_start)
+            } else if max_reg < 147_456 && 147_456 + tail_len + 256 <= self.vocab_size {
+                (147_456u32, session.tail_start)
+            } else {
+                (0u32, 0u32)
+            }
+        } else {
+            (0u32, 0u32)
+        };
+        let out_hidden_ptr = if out_hidden.is_empty() { ptr::null_mut() } else { out_hidden.as_mut_ptr() };
+        // SAFETY: all buffers live across synchronous GPU completion.
+        let ok = unsafe {
+            emlx_dflash2_step(
+                self.linear_ptr,
+                self.handle.as_ptr(),
+                session.state.as_ptr(),
+                tail_ptr,
+                session.fed as u32,
+                remaining as u32,
+                session.block_embeds.as_ptr(),
+                block_len as u32,
+                &native_head,
+                head_prefix,
+                head_tail_start,
+                out_hidden_ptr,
+                session.out_proj.as_mut_ptr(),
+                session.topk_ids.as_mut_ptr(),
+                session.topk_vals.as_mut_ptr(),
+                &mut used_gpu_head,
+                error.as_mut_ptr().cast(),
+                error.len(),
+            )
+        };
+        if !ok {
+            return Err(metal_error(&error));
+        }
+        session.fed += remaining;
+        session.pending.clear();
+        self.ingest_tokens.set(self.ingest_tokens.get() + remaining);
+
+        if !all_finite(&session.out_proj[..drafts * rank]) {
+            return Err("non-finite DFlash2 selector projection".into());
+        }
+        if !used_gpu_head {
+            if out_hidden.is_empty() {
+                return Err("DFlash2 GPU head fallback requires host hidden buffer".into());
+            }
+            if !all_finite(&out_hidden) {
+                return Err("non-finite DFlash2 draft hidden state".into());
+            }
+            let jobs: Vec<_> = out_hidden
+                .chunks_exact(hidden)
+                .map(|row| (head_name, None, row))
+                .collect();
+            let logits = target.project_many(&jobs)?;
+            for (p, row) in logits.iter().enumerate() {
+                let top = cpu_topk(row, k)?;
+                for (c, (id, val)) in top.into_iter().enumerate() {
+                    session.topk_ids[p * k + c] = id;
+                    session.topk_vals[p * k + c] = val;
+                }
+            }
+        }
+
+        // Lazily update O(1) prompt/output suffix index before tree expansion.
+        session.suffix.ensure_indexed();
+
+        let mut tree = self.build_hybrid_tree(
+            anchor,
+            drafts,
+            max_nodes,
+            stop_ids,
+            &session.out_proj[..drafts * rank],
+            &session.topk_ids[..drafts * k],
+            &session.topk_vals[..drafts * k],
+            &mut session.ph,
+            &session.suffix,
+        )?;
+
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        if offset_rows == 0 {
+            let clamped = (elapsed_ms as f32).clamp(0.3, 8.0);
+            session.est_draft_ms = 0.8 * session.est_draft_ms + 0.2 * clamped;
+            session.depth_model.last_draft_ms = clamped;
+        }
+
+        if self.throughput_sizing && tree.tokens.len() > 1 {
+            let n_drafts = tree.tokens.len() - 1;
+            let best_drafts = choose_optimal_tree_drafts(
+                &tree.node_probs[1..],
+                &tree.is_suffix[1..],
+                self.min_drafts.min(n_drafts),
+                session.sharp,
+                session.est_draft_ms,
+                &session.depth_model,
+            );
+            let keep = 1 + best_drafts;
+            tree.tokens.truncate(keep);
+            tree.parents.truncate(keep);
+            tree.depths.truncate(keep);
+            tree.node_probs.truncate(keep);
+            tree.is_suffix.truncate(keep);
+            session.ema_chosen = 0.72 * session.ema_chosen + 0.28 * (best_drafts as f32);
+        } else if self.min_cum_prob > 0.0 && tree.tokens.len() > 1 {
+            let mut keep = 1usize;
+            while keep < tree.tokens.len() {
+                if keep - 1 >= self.min_drafts && tree.node_probs[keep] < self.min_cum_prob {
+                    break;
+                }
+                keep += 1;
+            }
+            tree.tokens.truncate(keep);
+            tree.parents.truncate(keep);
+            tree.depths.truncate(keep);
+            tree.node_probs.truncate(keep);
+            tree.is_suffix.truncate(keep);
+        }
+
+        let proposed = tree.tokens.len() - 1;
+        session.last_proposed = proposed;
+        if proposed > 0 {
+            session.last_probs[..proposed].copy_from_slice(&tree.node_probs[1..]);
+            session.last_is_suffix[..proposed].copy_from_slice(&tree.is_suffix[1..]);
+        }
+
+        self.calls.set(self.calls.get() + 1);
+        self.drafted_tokens.set(self.drafted_tokens.get() + proposed);
+        self.total_ms.set(self.total_ms.get() + elapsed_ms);
+        Ok(tree)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_hybrid_tree(
+        &self,
+        anchor: u32,
+        drafts: usize,
+        max_nodes: usize,
+        stop_ids: &[i32],
+        proj: &[f32],
+        topk_ids: &[u32],
+        topk_vals: &[f32],
+        ph: &mut [f32],
+        suffix: &SuffixIndex,
+    ) -> Result<DraftTree, String> {
+        let k = self.cfg.selector_top_k as usize;
+        let rank = self.cfg.selector_rank as usize;
+        let pred_bytes = &self.mmap[self.pred_cb.clone()];
+        let succ_bytes = &self.mmap[self.succ_cb.clone()];
+        let row_bytes = rank * 2;
+        if self.use_selector {
+            self.prefetch_codebook_rows(anchor, &topk_ids[..drafts * k], row_bytes);
+        }
+        let hist = &suffix.history;
+        let hist_len = hist.len();
+        let is_stop = |tok: u32| stop_ids.contains(&(tok as i32));
+
+        let mut tokens = Vec::with_capacity(max_nodes);
+        let mut parents = Vec::with_capacity(max_nodes);
+        let mut depths = Vec::with_capacity(max_nodes);
+        let mut node_probs = Vec::with_capacity(max_nodes);
+        let mut is_suffix = Vec::with_capacity(max_nodes);
+        let mut on_spine = Vec::with_capacity(max_nodes);
+        let mut suf_pos = [u32::MAX; 16];
+        let mut suf_len = [0u8; 16];
+        let mut suf_strong = [false; 16];
+
+        tokens.push(anchor);
+        parents.push(-1i8);
+        depths.push(0u8);
+        node_probs.push(1.0f32);
+        is_suffix.push(false);
+        on_spine.push(true);
+
+        #[derive(Clone, Copy)]
+        struct Cand {
+            prob: f32,
+            parent: u8,
+            tok: u32,
+            suf_pos: u32,
+            suf_len: u8,
+            spine: bool,
+            is_suf: bool,
+            strong: bool,
+        }
+        let mut cands: Vec<Cand> = Vec::with_capacity(96);
+
+        // Frequency-gated suffix confidence: only genuinely specific matches
+        // (unique 3-grams, rare 4-grams, or 6+ token verbatim spans) bypass
+        // DFlash2 sharpness and can justify crossing the 2-wave count>=9 cliff.
+        let suffix_base_prob = |mlen: usize, freq: u8| -> (f32, bool) {
+            match mlen {
+                0..=1 => (0.0, false),
+                2 => (if freq == 1 { 0.74 } else { 0.45 }, false),
+                3 => {
+                    if freq == 1 {
+                        (0.85, true)
+                    } else if freq == 2 {
+                        (0.70, false)
+                    } else {
+                        (0.40, false)
+                    }
+                }
+                4 => {
+                    if freq <= 2 {
+                        (0.90, true)
+                    } else {
+                        (0.55, false)
+                    }
+                }
+                _ => {
+                    let strong = freq <= 2 || mlen >= 6;
+                    (if strong { 0.92 } else { 0.65 }, strong)
+                }
+            }
+        };
+
+        let expand_node = |u: usize,
+                               tokens: &[u32],
+                               parents: &[i8],
+                               depths: &[u8],
+                               node_probs: &[f32],
+                               on_spine: &[bool],
+                               suf_pos: &[u32; 16],
+                               suf_len: &[u8; 16],
+                               suf_strong: &[bool; 16],
+                               ph: &mut [f32],
+                               cands: &mut Vec<Cand>|
+         -> Result<(), String> {
+            let dep = depths[u] as usize;
+            let p_parent = node_probs[u];
+            let pred_tok = tokens[u] as usize;
+            let u_spine = on_spine[u];
+            let start_cand = cands.len();
+
+            // 1) DFlash2 neural candidate selector children (depth < drafts).
+            if dep < drafts {
+                let mut scores = [0.0f32; 16];
+                let mut max_s = f32::NEG_INFINITY;
+                let mut best_c = 0usize;
+                if self.use_selector {
+                    let p_off = pred_tok * row_bytes;
+                    let p_raw = &pred_bytes[p_off..p_off + row_bytes];
+                    let proj_row = &proj[dep * rank..(dep + 1) * rank];
+                    bf16_mul_f32(&mut ph[..rank], proj_row, p_raw);
+                    for c in 0..k {
+                        let cid = topk_ids[dep * k + c] as usize;
+                        let u_val = topk_vals[dep * k + c];
+                        if cid >= self.vocab_size || !u_val.is_finite() {
+                            return Err("invalid DFlash2 top-k candidate".into());
+                        }
+                        let s_off = cid * row_bytes;
+                        let s_raw = &succ_bytes[s_off..s_off + row_bytes];
+                        let edge = bf16_dot_f32(&ph[..rank], s_raw);
+                        // Blend unary LM-head logit with 0.72x low-rank transition residual for
+                        // tree branch probabilities (preserves spine coherence without over-steering
+                        // off-spine branches).
+                        let sc = u_val + 0.72f32 * edge;
+                        if !sc.is_finite() {
+                            return Err("non-finite DFlash2 candidate selector score".into());
+                        }
+                        scores[c] = sc;
+                        if sc > max_s {
+                            max_s = sc;
+                            best_c = c;
+                        }
+                    }
+                } else {
+                    for c in 0..k {
+                        let sc = topk_vals[dep * k + c];
+                        scores[c] = sc;
+                        if sc > max_s {
+                            max_s = sc;
+                            best_c = c;
+                        }
+                    }
+                }
+                let mut denom = 0.0f32;
+                let mut exps = [0.0f32; 16];
+                let inv_temp = 1.0f32 / 1.20f32;
+                for c in 0..k {
+                    let e = ((scores[c] - max_s) * inv_temp).exp();
+                    exps[c] = e;
+                    denom += e;
+                }
+                let inv_denom = 1.0 / denom.max(1e-12);
+                let off_spine_discount = if u_spine { 1.0f32 } else { 0.88f32 };
+                for c in 0..k {
+                    let tok = topk_ids[dep * k + c];
+                    if is_stop(tok) {
+                        continue;
+                    }
+                    let edge_p = exps[c] * inv_denom * off_spine_discount;
+                    if edge_p < 0.012 {
+                        continue;
+                    }
+                    cands.push(Cand {
+                        prob: p_parent * edge_p,
+                        parent: u as u8,
+                        tok,
+                        suf_pos: u32::MAX,
+                        suf_len: 0,
+                        spine: u_spine && c == best_c,
+                        is_suf: false,
+                        strong: false,
+                    });
+                }
+            }
+
+            // 2) Prompt / output suffix continuation (extends past DFlash2's 7-step horizon too!).
+            let mut add_suffix_cand = |tok: u32, next_pos: u32, mlen: usize, cond_p: f32, strong: bool| {
+                if is_stop(tok) || cond_p <= 0.0 {
+                    return;
+                }
+                // If DFlash2 already proposed this exact child from `u`, boost via noisy-OR
+                // agreement and attach the suffix cursor so subsequent steps inherit it.
+                if let Some(existing) = cands[start_cand..].iter_mut().find(|c| c.tok == tok) {
+                    let df_edge = (existing.prob / p_parent.max(1e-6)).clamp(0.0, 1.0);
+                    let combined_edge = (1.0 - (1.0 - df_edge) * (1.0 - cond_p)).min(0.99);
+                    existing.prob = p_parent * combined_edge;
+                    if existing.suf_pos == u32::MAX || mlen > existing.suf_len as usize {
+                        existing.suf_pos = next_pos;
+                        existing.suf_len = mlen.min(255) as u8;
+                        existing.strong = strong;
+                    }
+                    existing.is_suf = existing.is_suf || strong;
+                    return;
+                }
+                cands.push(Cand {
+                    prob: p_parent * cond_p,
+                    parent: u as u8,
+                    tok,
+                    suf_pos: next_pos,
+                    suf_len: mlen.min(255) as u8,
+                    spine: false,
+                    is_suf: strong,
+                    strong,
+                });
+            };
+
+            if suf_pos[u] != u32::MAX {
+                let next_p = suf_pos[u] as usize + 1;
+                if next_p < hist_len {
+                    let next_tok = hist[next_p];
+                    let next_mlen = (suf_len[u] as usize + 1).min(16);
+                    let strong = suf_strong[u];
+                    let cond_p = if strong {
+                        if next_mlen >= 4 { 0.88 } else if next_mlen == 3 { 0.84 } else { 0.78 }
+                    } else if next_mlen >= 5 {
+                        0.65
+                    } else {
+                        0.50
+                    };
+                    add_suffix_cand(next_tok, next_p as u32, next_mlen, cond_p, strong);
+                }
+            } else if hist_len >= 3 {
+                // Assemble trailing <= 12 tokens ending at node `u` (history prefix + root..u path).
+                let mut path_rev = [0u32; 16];
+                let mut plen = 0usize;
+                let mut cur = u;
+                while cur > 0 && plen < 16 {
+                    path_rev[plen] = tokens[cur];
+                    plen += 1;
+                    cur = parents[cur] as usize;
+                }
+                let mut ctx = [0u32; 12];
+                let mut clen = 0usize;
+                let take_hist = (12 - plen.min(12)).min(hist_len);
+                let h_start = hist_len - take_hist;
+                for &ht in &hist[h_start..] {
+                    ctx[clen] = ht;
+                    clen += 1;
+                }
+                for j in (0..plen.min(12)).rev() {
+                    if clen < 12 {
+                        ctx[clen] = path_rev[j];
+                        clen += 1;
+                    }
+                }
+                let allow_rare2 = dep <= 4;
+                let mut matches = [(0u32, u32::MAX, 0usize, 0u8); 2];
+                let n_m = suffix.lookup(&ctx[..clen], allow_rare2, &mut matches);
+                for &(mtok, mpos, mlen, freq) in &matches[..n_m] {
+                    let (bp, strong) = suffix_base_prob(mlen, freq);
+                    add_suffix_cand(mtok, mpos, mlen, bp, strong);
+                }
+            }
+            Ok(())
+        };
+
+        // Expand root (node 0).
+        expand_node(0, &tokens, &parents, &depths, &node_probs, &on_spine, &suf_pos, &suf_len, &suf_strong, ph, &mut cands)?;
+
+        while tokens.len() < max_nodes && !cands.is_empty() {
+            // Pick highest-probability valid candidate.
+            let mut best_idx = None;
+            let mut best_p = f32::NEG_INFINITY;
+            for (idx, c) in cands.iter().enumerate() {
+                if c.prob > best_p {
+                    best_p = c.prob;
+                    best_idx = Some(idx);
+                }
+            }
+            let Some(idx) = best_idx else { break };
+            let chosen = cands.swap_remove(idx);
+            let par = chosen.parent as usize;
+            // Deduplicate: skip if `(par, chosen.tok)` already exists in tree.
+            let dup = (1..tokens.len()).any(|i| parents[i] as usize == par && tokens[i] == chosen.tok);
+            if dup {
+                continue;
+            }
+            let my_idx = tokens.len();
+            tokens.push(chosen.tok);
+            parents.push(par as i8);
+            depths.push(depths[par] + 1);
+            node_probs.push(chosen.prob.min(node_probs[par]));
+            is_suffix.push(chosen.is_suf);
+            on_spine.push(chosen.spine);
+            suf_pos[my_idx] = chosen.suf_pos;
+            suf_len[my_idx] = chosen.suf_len;
+            suf_strong[my_idx] = chosen.strong;
+            if tokens.len() < max_nodes {
+                expand_node(my_idx, &tokens, &parents, &depths, &node_probs, &on_spine, &suf_pos, &suf_len, &suf_strong, ph, &mut cands)?;
+            }
+        }
+
+        Ok(DraftTree {
+            tokens,
+            parents,
+            depths,
+            node_probs,
+            is_suffix,
+        })
+    }
+
+    fn prefetch_codebook_rows(&self, anchor: u32, topk_ids: &[u32], row_bytes: usize) {
+        let fd = self._file.as_raw_fd();
+        let mut bits = self.prefetched_pages.borrow_mut();
+        let mut fds = Vec::new();
+        let mut offs = Vec::new();
+        let mut lens = Vec::new();
+        let rb = row_bytes as i32;
+        let mut push_off = |off: usize| {
+            let pg0 = off >> 14;
+            let pg1 = (off + row_bytes - 1) >> 14;
+            let mut any_new = false;
+            for pg in pg0..=pg1 {
+                let wi = pg >> 6;
+                let mask = 1u64 << (pg & 63);
+                if wi < bits.len() && (bits[wi] & mask) == 0 {
+                    bits[wi] |= mask;
+                    any_new = true;
+                }
+            }
+            if any_new {
+                fds.push(fd);
+                offs.push(off as i64);
+                lens.push(rb);
+            }
+        };
+        if (anchor as usize) < self.vocab_size {
+            push_off(self.pred_cb.start + anchor as usize * row_bytes);
+        }
+        for &cid in topk_ids {
+            let idx = cid as usize;
+            if idx < self.vocab_size {
+                push_off(self.succ_cb.start + idx * row_bytes);
+                push_off(self.pred_cb.start + idx * row_bytes);
+            }
+        }
+        drop(bits);
+        if !fds.is_empty() {
+            // SAFETY: valid slices of identical length `fds.len()`.
+            unsafe {
+                crate::checkpoint::emlx_rdadvise_batch(fds.as_ptr(), offs.as_ptr(), lens.as_ptr(), fds.len());
+            }
+        }
+    }
+
     fn select_unary(&self, drafts: usize, topk_ids: &[u32], topk_vals: &[f32], probs: &mut [f32; 8]) -> (Vec<u32>, usize) {
         let k = self.cfg.selector_top_k as usize;
         let mut out = Vec::with_capacity(drafts);
@@ -1358,6 +2258,7 @@ impl DFlash2 {
         let pred_bytes = &self.mmap[self.pred_cb.clone()];
         let succ_bytes = &self.mmap[self.succ_cb.clone()];
         let row_bytes = rank * 2;
+        self.prefetch_codebook_rows(anchor, &topk_ids[..drafts * k], row_bytes);
         let mut pred = anchor as usize;
         let mut scores = [0.0f32; 16];
         let mut out = Vec::with_capacity(drafts);
@@ -1441,6 +2342,43 @@ fn choose_optimal_depth(probs: &[f32], min_drafts: usize, sharp: f32, draft_ms: 
     best_j
 }
 
+fn choose_optimal_tree_drafts(
+    node_probs: &[f32],
+    is_suffix: &[bool],
+    min_drafts: usize,
+    sharp: f32,
+    draft_ms: f32,
+    model: &DepthModel,
+) -> usize {
+    // Exact linearity-of-expectation Dinkelbach criterion for maximizing long-run tok/s:
+    //   E[tokens(j)] = 1 + sum_{i=0..j-1} p_eff[i]
+    // Verbatim suffix continuations bypass DFlash2's neural sharpness exponent so long
+    // prompt/output quotes stretch naturally without premature clipping.
+    let rate = model.rate_tok_per_ms();
+    let min_step = 0.08 * model.v1_ms;
+    let mut best_j = min_drafts.min(node_probs.len());
+    let mut best_val = f32::NEG_INFINITY;
+    let mut expected = 1.0f32;
+    let mut cur_v = 0.0f32;
+    for j in 0..=node_probs.len() {
+        let base = model.verify_cost_ms(j);
+        cur_v = if j == 0 { base } else { base.max(cur_v + min_step) };
+        if j > 0 {
+            let p = node_probs[j - 1].clamp(1e-6, 1.0);
+            expected += if is_suffix[j - 1] { p } else { p.powf(sharp) };
+        }
+        if j >= min_drafts {
+            let cost = draft_ms + cur_v;
+            let val = expected - rate * cost;
+            if val > best_val {
+                best_val = val;
+                best_j = j;
+            }
+        }
+    }
+    best_j
+}
+
 impl Session {
     /// Append newly committed captured target feature rows (`[num_captures * hidden]` each).
     pub fn push_context(&mut self, rows: &[Vec<f32>]) -> Result<(), String> {
@@ -1474,9 +2412,9 @@ impl Session {
         self.fed += rows;
     }
 
-    /// Calibrate confidence sharpness online from actual target acceptance.
+    /// Calibrate confidence sharpness online from actual target acceptance (linear chain).
     pub fn observe_verification(&mut self, verified: usize, accepted: usize) {
-        let m = verified.min(self.last_proposed).min(8);
+        let m = verified.min(self.last_proposed).min(16);
         if m == 0 {
             return;
         }
@@ -1492,6 +2430,39 @@ impl Session {
             self.ema_chosen = self.ema_chosen.max((verified + 2) as f32);
             self.full_accept_streak = 2;
         }
+    }
+
+    /// Calibrate confidence sharpness online from actual target tree acceptance.
+    pub fn observe_tree_verification(&mut self, verified: usize, accepted: usize) {
+        let m = verified.min(self.last_proposed).min(16);
+        if m == 0 {
+            return;
+        }
+        let pred: f32 = self.last_probs[..m]
+            .iter()
+            .zip(&self.last_is_suffix[..m])
+            .map(|(&p, &suf)| {
+                let pc = p.clamp(1e-6, 1.0);
+                if suf { pc } else { pc.powf(self.sharp) }
+            })
+            .sum();
+        let err = (pred - accepted as f32) / (pred.max(1.0) + 1.0);
+        self.sharp = (self.sharp * (0.28 * err).exp()).clamp(0.55, 2.2);
+    }
+
+    /// Append prompt or target-committed tokens into the per-request O(1) suffix index.
+    pub fn push_history(&mut self, tokens: &[u32]) {
+        self.suffix.push(tokens);
+    }
+
+    /// Append i32 prompt tokens into the per-request O(1) suffix index.
+    pub(crate) fn push_history_i32(&mut self, tokens: &[i32]) {
+        self.suffix.push_i32(tokens);
+    }
+
+    /// Truncate per-request suffix history (e.g. when saving a warm prefix cache entry).
+    pub fn truncate_history(&mut self, len: usize) {
+        self.suffix.truncate(len);
     }
 
     /// Update online target verify latency model and running throughput estimate.
@@ -1523,7 +2494,7 @@ impl Session {
             return;
         }
         regs.sort_unstable();
-        let idx = (regs.len() * 92 / 100).min(regs.len() - 1);
+        let idx = (regs.len() * 940 / 1000).min(regs.len() - 1);
         if regs[idx] > self.seen_max_regular {
             self.seen_max_regular = regs[idx];
         }

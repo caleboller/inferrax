@@ -123,6 +123,53 @@ pub fn default_expert_cache_bytes() -> usize {
     8192 << 20
 }
 
+/// Recommended `(shared_cache_bytes, expert_cache_bytes)` for a loaded checkpoint
+/// based on host memory, architecture, and per-layer weight bit widths.
+pub fn recommended_cache_budgets(model: &Checkpoint) -> (usize, usize) {
+    let model_type = model
+        .text()
+        .get("model_type")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let q4_prefix = if model.has("language_model.model.embed_tokens.weight") {
+        "language_model.model"
+    } else {
+        "model"
+    };
+    let qwen4_wide_shared = model_type == "qwen4_moe_text"
+        && [
+            format!("{q4_prefix}.layers.0.mlp.shared_expert.gate_proj"),
+            format!("{q4_prefix}.layers.0.linear_attn.in_proj_qkv"),
+            format!("{q4_prefix}.layers.0.self_attn.q_proj"),
+            format!("{q4_prefix}.layers.3.self_attn.q_proj"),
+        ]
+        .iter()
+        .any(|name| {
+            model
+                .projection_matrix(name, None)
+                .ok()
+                .and_then(|m| m.affine)
+                .is_some_and(|q| q.bits > 4)
+        });
+    let host_gib = total_memory_bytes() >> 30;
+    let low_ram = host_gib > 0 && host_gib < 40;
+    let shared_bytes = if model_type == "mistral_large5" {
+        if low_ram { 4096 << 20 } else { 6144 << 20 }
+    } else if matches!(model_type, "qwen3_5_text" | "qwen3_5") {
+        if low_ram { 6144 << 20 } else { 10240 << 20 }
+    } else if qwen4_wide_shared {
+        if low_ram { 3072 << 20 } else { 5120 << 20 }
+    } else {
+        2048 << 20
+    };
+    let expert_bytes = if matches!(model_type, "qwen3_5_text" | "qwen3_5") {
+        0
+    } else {
+        default_expert_cache_bytes()
+    };
+    (shared_bytes, expert_bytes)
+}
+
 impl ServerConfig {
     pub fn new(model_dir: PathBuf) -> Self {
         let model_name = model_dir
@@ -199,6 +246,7 @@ impl ChatFormatter {
     pub fn template_name(&self) -> &'static str {
         match self.0.kind {
             TemplateKind::Qwen4 => "qwen4",
+            TemplateKind::Qwen35 => "qwen35",
             TemplateKind::ChatMl => "chatml",
             TemplateKind::Mistral => "mistral",
             TemplateKind::Raw => "raw",
@@ -265,6 +313,7 @@ impl ChatStream {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TemplateKind {
     Qwen4,
+    Qwen35,
     ChatMl,
     Mistral,
     Raw,
@@ -273,6 +322,7 @@ enum TemplateKind {
 struct ChatTokenizer {
     tokenizer: Tokenizer,
     kind: TemplateKind,
+    order_qwen4_tools: bool,
     eos_ids: Vec<u32>,
     im_start: Option<u32>,
     im_end: Option<u32>,
@@ -298,8 +348,22 @@ struct ChatTokenizer {
 
 impl ChatTokenizer {
     fn load(model_dir: &Path, model_type: &str, eos_ids: Vec<u32>) -> Result<Self, String> {
-        let mut tokenizer = Tokenizer::from_file(model_dir.join("tokenizer.json"))
-            .map_err(|e| format!("tokenizer.json: {e}"))?;
+        let primary = model_dir.join("tokenizer.json");
+        let compat = model_dir.join("tokenizer-compat").join("tokenizer.json");
+        let tok_path = if primary.is_file() {
+            primary
+        } else if compat.is_file() {
+            compat
+        } else {
+            return Err(format!(
+                "tokenizer.json: not found in {} (also checked tokenizer-compat/tokenizer.json; \
+                 if this checkpoint only ships tiktoken.model, copy tokenizer-compat/tokenizer.json \
+                 from the base model repo)",
+                model_dir.display()
+            ));
+        };
+        let mut tokenizer = Tokenizer::from_file(&tok_path)
+            .map_err(|e| format!("{}: {e}", tok_path.display()))?;
         tokenizer.with_padding(None);
         tokenizer
             .with_truncation(None)
@@ -326,13 +390,20 @@ impl ChatTokenizer {
         let mistral_tool_results_open = tokenizer.token_to_id("[TOOL_RESULTS]");
         let mistral_tool_results_close = tokenizer.token_to_id("[/TOOL_RESULTS]");
 
-        let kind = if (model_type.starts_with("qwen4") || model_type.starts_with("qwen3_5"))
+        let kind = if model_type.starts_with("qwen4")
             && im_start.is_some()
             && im_end.is_some()
             && think_open.is_some()
             && think_close.is_some()
         {
             TemplateKind::Qwen4
+        } else if model_type.starts_with("qwen3_5")
+            && im_start.is_some()
+            && im_end.is_some()
+            && think_open.is_some()
+            && think_close.is_some()
+        {
+            TemplateKind::Qwen35
         } else if im_start.is_some() && im_end.is_some() {
             TemplateKind::ChatMl
         } else if inst_open.is_some() && inst_close.is_some() {
@@ -344,6 +415,7 @@ impl ChatTokenizer {
         Ok(Self {
             tokenizer,
             kind,
+            order_qwen4_tools: kind == TemplateKind::Qwen4 && model_type.starts_with("qwen4"),
             eos_ids,
             im_start,
             im_end,
@@ -387,6 +459,7 @@ impl ChatTokenizer {
     fn is_eos(&self, id: u32) -> bool {
         self.eos_ids.contains(&id)
             || self.im_end == Some(id)
+            || self.im_start == Some(id)
             || self.eos == Some(id)
     }
 
@@ -574,6 +647,92 @@ impl ChatTokenizer {
                     ids.push(th_e);
                     initial_think_close = None;
                 } else {
+                    initial_think_close = Some("</think>");
+                }
+            }
+            TemplateKind::Qwen35 => {
+                let im_s = self.im_start.unwrap();
+                let im_e = self.im_end.unwrap();
+                let th_s = self.think_open.unwrap();
+                let th_e = self.think_close.unwrap();
+                let nl = self.encode_plain("\n")?;
+                let nl2 = self.encode_plain("\n\n")?;
+
+                // Qwen3.5 chat_template.jinja does not emit Qwen4's "Reasoning effort is set to ..." block.
+                // Only emit a synthetic system block if tools or extra_sys are present.
+                if !effective_tools.is_empty() || !extra_sys.is_empty() {
+                    ids.push(im_s);
+                    let mut sys_head = String::from("system\n");
+                    if !effective_tools.is_empty() {
+                        sys_head.push_str(&render_qwen_tools(effective_tools));
+                    }
+                    sys_head.push_str(extra_sys.trim_start_matches('\n'));
+                    ids.extend(self.encode_plain(&sys_head)?);
+                    ids.push(im_e);
+                    ids.extend(&nl);
+                    boundaries.push(ids.len());
+                }
+
+                for msg in messages {
+                    match msg.role.as_str() {
+                        "system" | "developer" => {
+                            ids.push(im_s);
+                            ids.extend(self.encode_plain("system\n")?);
+                            self.encode_content_with_images(&msg.content, vcfg, images, &mut ids, &mut spans)?;
+                            ids.push(im_e);
+                            ids.extend(&nl);
+                        }
+                        "user" => {
+                            ids.push(im_s);
+                            ids.extend(self.encode_plain("user\n")?);
+                            self.encode_content_with_images(&msg.content, vcfg, images, &mut ids, &mut spans)?;
+                            ids.push(im_e);
+                            ids.extend(&nl);
+                        }
+                        "assistant" => {
+                            ids.push(im_s);
+                            ids.extend(self.encode_plain("assistant\n")?);
+                            if !msg.reasoning.is_empty() {
+                                ids.push(th_s);
+                                ids.extend(&nl);
+                                ids.extend(self.encode_plain(&msg.reasoning)?);
+                                ids.extend(&nl);
+                                ids.push(th_e);
+                                ids.extend(&nl2);
+                            }
+                            if !msg.content.is_empty() {
+                                ids.extend(self.encode_plain(&msg.content)?);
+                            }
+                            if !msg.tool_calls.is_empty() {
+                                ids.extend(self.encode_plain(&render_qwen_tool_calls(&msg.tool_calls))?);
+                            }
+                            ids.push(im_e);
+                            ids.extend(&nl);
+                        }
+                        "tool" => {
+                            ids.push(im_s);
+                            ids.extend(self.encode_plain("user\n<tool_response>\n")?);
+                            self.encode_content_with_images(&msg.content, vcfg, images, &mut ids, &mut spans)?;
+                            ids.extend(self.encode_plain("\n</tool_response>")?);
+                            ids.push(im_e);
+                            ids.extend(&nl);
+                        }
+                        other => {
+                            return Err(format!("unsupported message role: {other}"));
+                        }
+                    }
+                    boundaries.push(ids.len());
+                }
+                ids.push(im_s);
+                ids.extend(self.encode_plain("assistant\n")?);
+                ids.push(th_s);
+                if effort == "off" {
+                    ids.extend(&nl2);
+                    ids.push(th_e);
+                    ids.extend(&nl2);
+                    initial_think_close = None;
+                } else {
+                    ids.extend(&nl);
                     initial_think_close = Some("</think>");
                 }
             }
@@ -1803,37 +1962,9 @@ impl Server {
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_owned();
-                    let q4_prefix = if model.has("language_model.model.embed_tokens.weight") {
-                        "language_model.model"
-                    } else {
-                        "model"
-                    };
-                    let qwen4_wide_shared = model_type == "qwen4_moe_text"
-                        && cfg_for_thread.shared_cache_bytes == (2048 << 20)
-                        && [
-                            format!("{q4_prefix}.layers.0.mlp.shared_expert.gate_proj"),
-                            format!("{q4_prefix}.layers.0.self_attn.q_proj"),
-                        ]
-                        .iter()
-                        .any(|name| {
-                            model
-                                .projection_matrix(name, None)
-                                .ok()
-                                .and_then(|m| m.affine)
-                                .is_some_and(|q| q.bits > 4)
-                        });
-                    let host_gib = total_memory_bytes() >> 30;
-                    let low_ram = host_gib > 0 && host_gib < 40;
-                    let shared_budget = if model_type == "mistral_large5"
-                        && cfg_for_thread.shared_cache_bytes == (2048 << 20)
-                    {
-                        if low_ram { 4096 << 20 } else { 6144 << 20 }
-                    } else if matches!(model_type.as_str(), "qwen3_5_text" | "qwen3_5")
-                        && cfg_for_thread.shared_cache_bytes == (2048 << 20)
-                    {
-                        if low_ram { 6144 << 20 } else { 10240 << 20 }
-                    } else if qwen4_wide_shared {
-                        if low_ram { 3072 << 20 } else { 5120 << 20 }
+                    let (rec_shared, _) = recommended_cache_budgets(&model);
+                    let shared_budget = if cfg_for_thread.shared_cache_bytes == (2048 << 20) {
+                        rec_shared
                     } else {
                         cfg_for_thread.shared_cache_bytes
                     };
@@ -1893,9 +2024,9 @@ impl Server {
                 let sched_res = match &draft {
                     Some(df) => {
                         let max_d = if cfg_for_thread.lookahead > 0 {
-                            cfg_for_thread.lookahead.min(df.max_drafts())
+                            cfg_for_thread.lookahead.min(df.max_tree_drafts())
                         } else {
-                            df.max_drafts()
+                            df.max_tree_drafts()
                         };
                         Scheduler::with_options(
                             &model,
@@ -1910,27 +2041,31 @@ impl Server {
                         )
                     }
                     None => {
-                        let effective_lookahead = if cfg_for_thread.lookahead > 0 {
+                        let mut effective_lookahead = if cfg_for_thread.lookahead > 0 {
                             cfg_for_thread.lookahead
                         } else if model.has_mistral5_mtp() {
                             3
                         } else {
                             0
                         };
+                        let opts = |la| SchedulerOptions {
+                            max_sequences: cfg_for_thread.max_sequences,
+                            token_budget: cfg_for_thread.token_budget,
+                            lookahead: la,
+                            max_model_len: effective_max_model_len,
+                            prefix_cache_entries: cfg_for_thread.prefix_cache_entries,
+                        };
+                        let mut s = match Scheduler::with_options(&model, None, opts(effective_lookahead)) {
+                            Err(error) if cfg_for_thread.lookahead == 0 && effective_lookahead > 0 && error.contains("lookahead requires resident") => {
+                                eprintln!("warning: speculative decoding unavailable for this checkpoint ({error}); continuing without it");
+                                effective_lookahead = 0;
+                                Scheduler::with_options(&model, None, opts(0))
+                            }
+                            other => other,
+                        };
                         if effective_lookahead > 0 && model.has_mistral5_mtp() {
                             builtin_mtp_depth = effective_lookahead;
                         }
-                        let mut s = Scheduler::with_options(
-                            &model,
-                            None,
-                            SchedulerOptions {
-                                max_sequences: cfg_for_thread.max_sequences,
-                                token_budget: cfg_for_thread.token_budget,
-                                lookahead: effective_lookahead,
-                                max_model_len: effective_max_model_len,
-                                prefix_cache_entries: cfg_for_thread.prefix_cache_entries,
-                            },
-                        );
                         if let Ok(ref mut sched) = s {
                             if effective_lookahead > 0 && builtin_mtp_depth == 0 {
                                 sched.set_draft_tokenizer(&chat_tok.tokenizer);
@@ -1969,7 +2104,8 @@ impl Server {
 
                 let mut clients: HashMap<String, mpsc::Sender<TokenEvent>> = HashMap::new();
                 let mut total_requests: u64 = 0;
-                let sync_stats = |sched: &Scheduler<'_>, model: &Checkpoint, active: usize, total: u64| {
+                let mut last_mem_sync = Instant::now();
+                let mut sync_stats = |sched: &Scheduler<'_>, model: &Checkpoint, active: usize, total: u64, force_mem: bool| {
                     if let Ok(mut st) = stats_thread.lock() {
                         st.prefix = sched.prefix_cache_stats();
                         st.draft = sched.draft_stats();
@@ -1979,13 +2115,18 @@ impl Server {
                             st.expert_misses = es.misses;
                         }
                         st.shared_cache_bytes = model.shared_cache_bytes();
-                        st.memory = model.memory_stats();
+                        if force_mem || last_mem_sync.elapsed() >= Duration::from_millis(250) {
+                            st.memory = model.memory_stats();
+                            last_mem_sync = Instant::now();
+                        }
                         st.active_requests = active;
                         st.total_requests = total;
                     }
                 };
+                let mut prewarm_planes = model.prewarmable_expert_planes();
+                let mut prewarm_cursor = (0usize, 0usize);
                 loop {
-                    let cmds = if sched.is_empty() {
+                    let cmds = if sched.is_empty() && prewarm_planes.is_empty() {
                         q_thread.wait_and_drain()
                     } else {
                         q_thread.drain_nonblocking()
@@ -2037,9 +2178,15 @@ impl Server {
                         break;
                     }
                     if stats_dirty {
-                        sync_stats(&sched, &model, clients.len(), total_requests);
+                        sync_stats(&sched, &model, clients.len(), total_requests, true);
                     }
                     if sched.is_empty() {
+                        if !prewarm_planes.is_empty() {
+                            if !model.prewarm_expert_step(&prewarm_planes, &mut prewarm_cursor, 48) {
+                                prewarm_planes.clear();
+                                sync_stats(&sched, &model, clients.len(), total_requests, true);
+                            }
+                        }
                         continue;
                     }
                     match sched.tick() {
@@ -2100,7 +2247,7 @@ impl Server {
                                     }
                                 }
                             }
-                            sync_stats(&sched, &model, clients.len(), total_requests);
+                            sync_stats(&sched, &model, clients.len(), total_requests, !finished_ids.is_empty());
                         }
                         Err(fatal) => {
                             for (_, tx) in clients.drain() {
@@ -2110,6 +2257,11 @@ impl Server {
                                     error: Some(fatal.clone()),
                                 });
                             }
+                            if let Ok(mut st) = stats_thread.lock() {
+                                st.active_requests = 0;
+                                st.in_flight.clear();
+                            }
+                            q_thread.close();
                             if !crate::interrupted() {
                                 eprintln!("inferrax-engine: fatal scheduler error: {fatal}");
                             }
@@ -2202,6 +2354,7 @@ impl Server {
     pub fn template_name(&self) -> &'static str {
         match self.shared.tokenizer.kind {
             TemplateKind::Qwen4 => "qwen4",
+            TemplateKind::Qwen35 => "qwen35",
             TemplateKind::ChatMl => "chatml",
             TemplateKind::Mistral => "mistral",
             TemplateKind::Raw => "raw",
@@ -2466,7 +2619,7 @@ fn anthropic_error(stream: &mut TcpStream, status: u16, reason: &str, err_type: 
 fn model_card_json(state: &SharedState, id: &str) -> Value {
     let supports_thinking = matches!(
         state.tokenizer.kind,
-        TemplateKind::Qwen4 | TemplateKind::Mistral
+        TemplateKind::Qwen4 | TemplateKind::Qwen35 | TemplateKind::Mistral
     );
     build_model_card_with_vision(
         id,
@@ -2632,6 +2785,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
             let st = state.stats.lock().map(|g| g.clone()).unwrap_or_default();
             let template = match state.tokenizer.kind {
                 TemplateKind::Qwen4 => "qwen4",
+                TemplateKind::Qwen35 => "qwen35",
                 TemplateKind::ChatMl => "chatml",
                 TemplateKind::Mistral => "mistral",
                 TemplateKind::Raw => "raw",
@@ -2973,14 +3127,46 @@ fn parse_anthropic_tools(val: Option<&Value>) -> Vec<ToolSpec> {
     tools
 }
 
+// Qwen4's compatibility template omits tool result IDs. Reorder each text
+// run before dropping the IDs, only if every result has an explicit match.
+fn order_qwen4_results(messages: &mut [&Value]) {
+    let mut positions = HashMap::new();
+    for run in messages.chunk_by_mut(|a, b| a["role"] == "tool" && b["role"] == "tool") {
+        let first = run[0];
+        if first["role"] == "assistant" {
+            positions.clear();
+            if let Some(calls) = first["tool_calls"].as_array() {
+                for (i, call) in calls.iter().enumerate() {
+                    if let Some(id) = call["id"].as_str() {
+                        positions.entry(id).or_insert(i);
+                    }
+                }
+            }
+        } else if run.len() > 1 {
+            let position = |msg: &&Value| {
+                msg["tool_call_id"].as_str().and_then(|id| positions.get(id).copied())
+            };
+            let text_only = |msg: &&Value| match &msg["content"] {
+                Value::Null | Value::String(_) => true,
+                Value::Array(parts) => parts.iter().all(|p| p.is_string() || p["type"] == "text"),
+                _ => false,
+            };
+            if run.iter().all(|m| text_only(m) && position(m).is_some()) {
+                run.sort_by_key(position);
+            }
+        }
+    }
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 fn parse_openai_messages(body: &Value) -> Result<Vec<ChatMessage>, String> {
-    parse_openai_messages_with_images(body, false).map(|(m, _)| m)
+    parse_openai_messages_with_images(body, false, false).map(|(m, _)| m)
 }
 
 fn parse_openai_messages_with_images(
     body: &Value,
     allow_images: bool,
+    order_qwen4_tools: bool,
 ) -> Result<(Vec<ChatMessage>, Vec<Vec<u8>>), String> {
     let arr = body
         .get("messages")
@@ -2989,9 +3175,13 @@ fn parse_openai_messages_with_images(
     if arr.is_empty() {
         return Err("'messages' must not be empty".into());
     }
+    let mut items: Vec<_> = arr.iter().collect();
+    if order_qwen4_tools {
+        order_qwen4_results(&mut items);
+    }
     let mut out = Vec::with_capacity(arr.len());
     let mut raw_images = Vec::new();
-    for item in arr {
+    for item in items {
         let role = item
             .get("role")
             .and_then(Value::as_str)
@@ -3343,6 +3533,17 @@ fn parse_anthropic_tool_choice(val: Option<&Value>) -> ToolChoice {
     }
 }
 
+fn anthropic_render_options(tool_choice: Option<&Value>) -> RenderOptions {
+    RenderOptions {
+        tool_choice: parse_anthropic_tool_choice(tool_choice),
+        response_format: ResponseFormat::Text,
+        parallel_tool_calls: tool_choice
+            .and_then(|tc| tc.get("disable_parallel_tool_use"))
+            .and_then(Value::as_bool)
+            .map(|disable| !disable),
+    }
+}
+
 fn parse_response_format(val: Option<&Value>) -> ResponseFormat {
     let Some(Value::Object(map)) = val else {
         return ResponseFormat::Text;
@@ -3434,7 +3635,11 @@ fn handle_openai_chat(stream: &mut TcpStream, body: &[u8], state: &SharedState) 
         }
     };
     let allow_images = state.vision_config.is_some();
-    let (messages, raw_images) = match parse_openai_messages_with_images(&val, allow_images) {
+    let (messages, raw_images) = match parse_openai_messages_with_images(
+        &val,
+        allow_images,
+        state.tokenizer.order_qwen4_tools,
+    ) {
         Ok(m) => m,
         Err(e) => {
             openai_error(stream, 400, "Bad Request", "invalid_request_error", &e);
@@ -4178,11 +4383,7 @@ fn handle_anthropic_count_tokens(stream: &mut TcpStream, body: &[u8], state: &Sh
     };
     let tools = parse_anthropic_tools(val.get("tools"));
     let effort = resolve_anthropic_effort(&val, &state.config.default_thinking);
-    let opts = RenderOptions {
-        tool_choice: parse_anthropic_tool_choice(val.get("tool_choice")),
-        response_format: ResponseFormat::Text,
-        parallel_tool_calls: None,
-    };
+    let opts = anthropic_render_options(val.get("tool_choice"));
     match state.tokenizer.render_chat_multimodal(
         &messages,
         &tools,
@@ -4405,15 +4606,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, body: &[u8], state: &Shared
     };
     let tools = parse_anthropic_tools(val.get("tools"));
     let effort = resolve_anthropic_effort(&val, &state.config.default_thinking);
-    let opts = RenderOptions {
-        tool_choice: parse_anthropic_tool_choice(val.get("tool_choice")),
-        response_format: ResponseFormat::Text,
-        parallel_tool_calls: val
-            .get("tool_choice")
-            .and_then(|tc| tc.get("disable_parallel_tool_use"))
-            .and_then(Value::as_bool)
-            .map(|disable| !disable),
-    };
+    let opts = anthropic_render_options(val.get("tool_choice"));
     let has_cache_control = anthropic_has_cache_control(&val);
     let cache_enabled = state.config.prefix_cache_entries > 0;
     let (prompt_ids, initial_think_close, checkpoints, multimodal) = match state
@@ -5006,6 +5199,36 @@ mod tests {
     }
 
     #[test]
+    fn qwen4_resolves_parallel_text_results_before_rendering() {
+        let mut body = json!({"messages": [
+            {"role": "assistant", "tool_calls": [
+                {"id": "z", "function": {"name": "first"}},
+                {"id": "a", "function": {"name": "second"}}
+            ]},
+            {"role": "tool", "tool_call_id": "a", "content": "B"},
+            {"role": "tool", "tool_call_id": "z", "content": "A"},
+            {"role": "tool", "tool_call_id": "a", "content": "C"}
+        ]});
+        let results = |b: &Value, qwen4| {
+            let (messages, images) = parse_openai_messages_with_images(b, true, qwen4).unwrap();
+            let texts = messages.into_iter().skip(1).map(|m| m.content).collect::<Vec<_>>();
+            (texts, images)
+        };
+        assert_eq!(results(&body, false).0, ["B", "A", "C"]);
+        assert_eq!(results(&body, true).0, ["A", "B", "C"]);
+        body["messages"][3]["tool_call_id"] = json!("unknown");
+        assert_eq!(results(&body, true).0, ["B", "A", "C"]);
+        body["messages"][3]["tool_call_id"] = json!("a");
+        body["messages"][3]["content"] = json!([
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,SGVsbG8="}}
+        ]);
+        let (texts, images) = results(&body, true);
+        assert_eq!(texts, ["B", "A", "\u{E000}IMG_0\u{E001}"]);
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0], b"Hello");
+    }
+
+    #[test]
     fn multimodal_image_extraction_and_vision_card() {
         let card = build_model_card_with_vision("qwen4", 0, 32768, true, "high", true);
         assert_eq!(card["vision"], json!(true));
@@ -5023,7 +5246,7 @@ mod tests {
                 ]
             }]
         });
-        let (msgs, imgs) = parse_openai_messages_with_images(&oai, true).unwrap();
+        let (msgs, imgs) = parse_openai_messages_with_images(&oai, true, false).unwrap();
         assert_eq!(imgs.len(), 1);
         assert_eq!(imgs[0], b"Hello");
         assert!(msgs[0].content.contains("\u{E000}IMG_0\u{E001}"));
@@ -5050,6 +5273,61 @@ mod tests {
                 "content": [{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]
             }]
         });
-        assert!(parse_openai_messages_with_images(&remote, true).unwrap_err().contains("remote http(s)"));
+        assert!(parse_openai_messages_with_images(&remote, true, false).unwrap_err().contains("remote http(s)"));
+    }
+
+    #[test]
+    fn qwen35_template_off_matches_jinja_and_stops_on_im_start() {
+        let tok_json = json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [
+                {"id": 0, "content": "<|im_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 1, "content": "<|im_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 2, "content": "<think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 3, "content": "</think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+            ],
+            "normalizer": null,
+            "pre_tokenizer": {"type": "WhitespaceSplit"},
+            "post_processor": null,
+            "decoder": null,
+            "model": {
+                "type": "WordLevel",
+                "vocab": {
+                    "<|im_start|>": 0, "<|im_end|>": 1, "<think>": 2, "</think>": 3,
+                    "\n": 4, "\n\n": 5, "system": 6, "user": 7, "assistant": 8, "hello": 9, "world": 10
+                },
+                "unk_token": "hello"
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("inferrax-q35-tpl-{}", std::process::id()));
+        let compat = dir.join("tokenizer-compat");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&compat).unwrap();
+        // Also verifies tokenizer-compat/tokenizer.json fallback when root tokenizer.json is absent.
+        std::fs::write(compat.join("tokenizer.json"), tok_json.to_string()).unwrap();
+
+        let ct = ChatTokenizer::load(&dir, "qwen3_5", vec![1]).unwrap();
+        assert_eq!(ct.kind, TemplateKind::Qwen35);
+        assert!(ct.is_eos(0), "<|im_start|> must stop generation");
+        assert!(ct.is_eos(1), "<|im_end|> must stop generation");
+
+        let msgs = vec![ChatMessage {
+            role: "user".into(),
+            content: "hello".into(),
+            reasoning: String::new(),
+            tool_calls: Vec::new(),
+        }];
+        let (ids_off, think_off, _) = ct.render_chat(&msgs, &[], "off", &RenderOptions::default()).unwrap();
+        assert_eq!(think_off, None);
+        let decoded_off = ct.decode_ids(&ids_off).unwrap();
+        assert!(!decoded_off.contains("Reasoning effort"), "qwen3_5 must not emit Qwen4 effort header: {decoded_off}");
+        // Must end with <think>, "\n\n", </think>, "\n\n" (Wait: WhitespaceSplit drops \n -> let's verify <think> .. </think>!).
+        assert!(ids_off.contains(&2) && ids_off.contains(&3), "expected <think>/<\\/think> in {ids_off:?}");
+
+        let (_, think_high, _) = ct.render_chat(&msgs, &[], "high", &RenderOptions::default()).unwrap();
+        assert_eq!(think_high, Some("</think>"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

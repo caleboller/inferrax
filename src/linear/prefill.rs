@@ -6,8 +6,8 @@
 use super::{Linear, NativeProjection, attention::{QsaShape, Shape}, c_char, c_void, metal_error};
 use std::ptr;
 
-pub(crate) const PREFILL_MAX_SLOTS: usize = 8192;
-pub(crate) const PREFILL_OUTER_MAX: usize = 24576;
+pub(crate) const PREFILL_MAX_SLOTS: usize = 69632;
+pub(crate) const PREFILL_OUTER_MAX: usize = 8192;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -61,6 +61,9 @@ pub(crate) struct PrefillPreMoeDesc {
     pub qsa_blk_mrope_pos: *const u32,
     pub mrope_axis_lo: u64,
     pub mrope_axis_hi: u64,
+    pub shared_jobs: [NativeProjection; 3],
+    pub shared_hidden: u32,
+    pub kv_reserve_toks: u32,
 }
 
 #[repr(C)]
@@ -99,14 +102,13 @@ pub(crate) struct PrefillFinalDesc {
 
 unsafe extern "C" {
     fn emlx_prefill_supported(handle: *mut c_void) -> bool;
-    fn emlx_prefill_begin(
+    fn emlx_prefill_begin_1s_map(
         handle: *mut c_void,
-        res_host: *const f32,
         p: usize,
         width: usize,
         error: *mut c_char,
         capacity: usize,
-    ) -> bool;
+    ) -> *mut f32;
     fn emlx_prefill_layer_pre_moe(
         handle: *mut c_void,
         desc: *const PrefillPreMoeDesc,
@@ -139,21 +141,24 @@ impl Linear {
         unsafe { emlx_prefill_supported(self.handle.as_ptr()) }
     }
 
-    pub(crate) fn prefill_begin(&self, res_host: &[f32], p: usize, width: usize) -> Result<(), String> {
-        debug_assert_eq!(res_host.len(), p * 4 * width);
+    pub(crate) fn prefill_begin_1s_map(&self, p: usize, width: usize) -> Result<&mut [f32], String> {
         let mut err = [0u8; 4096];
-        // SAFETY: pointers and lengths match validated slice.
-        let ok = unsafe {
-            emlx_prefill_begin(
+        // SAFETY: arena stays alive and drains any pending GPU work before returning the mapped slice.
+        let ptr = unsafe {
+            emlx_prefill_begin_1s_map(
                 self.handle.as_ptr(),
-                res_host.as_ptr(),
                 p,
                 width,
                 err.as_mut_ptr().cast(),
                 err.len(),
             )
         };
-        if ok { Ok(()) } else { Err(metal_error(&err)) }
+        if ptr.is_null() {
+            Err(metal_error(&err))
+        } else {
+            // SAFETY: arena allocated at least p * width floats in emb_1s shared storage.
+            Ok(unsafe { std::slice::from_raw_parts_mut(ptr, p * width) })
+        }
     }
 
     pub(crate) fn prefill_layer_pre_moe(

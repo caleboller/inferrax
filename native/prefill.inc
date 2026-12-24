@@ -7,6 +7,16 @@ typedef struct {
 } PrefillGemmParams;
 
 typedef struct {
+    uint64_t w_addr, sc_addr, bi_addr, y_addr;
+    uint32_t rows, tile_start, tile_end, pad;
+} PrefillMultiTarget;
+
+typedef struct {
+    uint32_t m, cols, num_targets, total_n_tiles;
+    PrefillMultiTarget targets[4];
+} PrefillMultiGemmParams;
+
+typedef struct {
     uint32_t expert_id, slot_start, len, pad;
 } PrefillMoeTile;
 
@@ -66,6 +76,9 @@ typedef struct {
     const uint32_t *qsa_blk_mrope_pos;
     uint64_t mrope_axis_lo;
     uint64_t mrope_axis_hi;
+    Projection shared_jobs[3];
+    uint32_t shared_hidden;
+    uint32_t kv_reserve_toks;
 } PrefillPreMoeDesc;
 
 typedef struct {
@@ -94,16 +107,19 @@ typedef struct {
     uint32_t start_tok, count;
 } PrefillFinalDesc;
 
-enum { PrefillSlabMax = 1024, PrefillMaxSlots = 8192 };
+enum { PrefillSlabMax = 2048, PrefillMaxSlots = 69632 };
 
 @interface EmlxPrefillArena : NSObject {
 @public
     __unsafe_unretained EmlxLinear *linear;
     size_t cap_p;
+    size_t slab_cap;
     size_t width;
     size_t cur_p;
+    bool needs_broadcast;
     // Persistent across layers for the outer prompt slab [0..P]
-    id<MTLBuffer> res_all;        // P * 4 * width * 4
+    id<MTLBuffer> res_all;        // P * 4 * width * 4 (private!)
+    id<MTLBuffer> emb_1s;         // P * width * 4 (shared 1-stream upload -> GPU broadcast!)
     id<MTLBuffer> accum;          // P * width * 4
     id<MTLBuffer> x_mlp_h_all;    // P * width * 2
     id<MTLBuffer> x_mlp_sum_all;  // P * (width/64) * 4
@@ -140,8 +156,9 @@ enum { PrefillSlabMax = 1024, PrefillMaxSlots = 8192 };
     id<MTLBuffer> ple_val;        // 512 * width * 4
     id<MTLBuffer> attn_w_tmp;     // small scratch if attn_weights_buf is NULL
     id<MTLBuffer> kv_h;           // (pos + P + 64) * 2 * nk * dk * 2 (transient half KV for NAX FlashAttn)
-    id<MTLBuffer> q_h;            // PrefillSlabMax * heads * dk * 2 (group-major half Q for NAX FlashAttn)
-    id<MTLBuffer> qsa_qk;         // PrefillSlabMax * (n_heads + 1) * head_dim * 4
+    id<MTLBuffer> q_h;            // slab_cap * heads * dk * 2 (group-major half Q for NAX FlashAttn)
+    id<MTLBuffer> qsa_qk;         // slab_cap * (n_heads + 1) * head_dim * 4
+    id<MTLBuffer> qsa_qk_h;       // slab_cap * (n_heads + 1) * head_dim * 2
     id<MTLBuffer> qsa_scores;     // sub_chunk * score_stride * 4
     id<MTLBuffer> qsa_sel_blocks; // sub_chunk * block_topk * 4
     id<MTLBuffer> qsa_union_blks; // ceil(sub_chunk/8) * 4096 * 4
@@ -169,13 +186,24 @@ enum { PrefillSlabMax = 1024, PrefillMaxSlots = 8192 };
     id<MTLBuffer> invalid_flag;   // 4 bytes
     id<MTLBuffer> mrope_pos;      // P * 3 * 4 bytes (lazy multimodal 3D MRoPE)
     id<MTLBuffer> qsa_blk_mrope;  // blocks * 3 * 4 bytes (lazy multimodal QSA)
+    id<MTLCommandBuffer> pending_moe_cmd;    // Async layer-end MoE command buffer (drained before reuse/finish)
+    id<MTLCommandBuffer> pending_shared_cmd; // Async overlapped shared-expert CB (runs while CPU sorts routing!)
     // Cached pipelines
+    id<MTLComputePipelineState> pso_broadcast_4stream;
     id<MTLComputePipelineState> pso_f32_to_half_sum;
     id<MTLComputePipelineState> pso_f32_to_half_bulk;
     id<MTLComputePipelineState> pso_moe_gather_x;
     id<MTLComputePipelineState> pso_u4_nax;
+    id<MTLComputePipelineState> pso_u4_nax_128x64;
+    id<MTLComputePipelineState> pso_u4_nax_16x32;
+    id<MTLComputePipelineState> pso_u4_nax_multi_128x64;
+    id<MTLComputePipelineState> pso_u4_nax_multi_64x64;
     id<MTLComputePipelineState> pso_u4_small_n;
     id<MTLComputePipelineState> pso_q8_nax;
+    id<MTLComputePipelineState> pso_q8_nax_128x64;
+    id<MTLComputePipelineState> pso_q8_nax_16x32;
+    id<MTLComputePipelineState> pso_q8_nax_multi_128x64;
+    id<MTLComputePipelineState> pso_q8_nax_multi_64x64;
     id<MTLComputePipelineState> pso_q8_small_n;
     id<MTLComputePipelineState> pso_dense_gemm;
     id<MTLComputePipelineState> pso_hc_norm_2048;
@@ -192,6 +220,7 @@ enum { PrefillSlabMax = 1024, PrefillMaxSlots = 8192 };
     id<MTLComputePipelineState> pso_delta_wy_prep;
     id<MTLComputePipelineState> pso_delta_wy_recur;
     id<MTLComputePipelineState> pso_delta_gate;
+    id<MTLComputePipelineState> pso_delta_gate_h;
     id<MTLComputePipelineState> pso_gqa_prepare;
     id<MTLComputePipelineState> pso_gqa_prepare_mrope;
     id<MTLComputePipelineState> pso_gqa_flash_nax;
@@ -201,7 +230,9 @@ enum { PrefillSlabMax = 1024, PrefillMaxSlots = 8192 };
     id<MTLComputePipelineState> pso_qsa_pool_blocks_mrope;
     id<MTLComputePipelineState> pso_qsa_score_blocks;
     id<MTLComputePipelineState> pso_qsa_score_nax;
+    id<MTLComputePipelineState> pso_qsa_score_nax_128;
     id<MTLComputePipelineState> pso_qsa_topk_blocks;
+    id<MTLComputePipelineState> pso_qsa_topk_fast;
     id<MTLComputePipelineState> pso_gqa_qsa_sparse_attn;
     id<MTLComputePipelineState> pso_gqa_qsa_sparse_kv;
     id<MTLComputePipelineState> pso_gqa_qsa_sparse_nax;
@@ -252,12 +283,21 @@ static bool prefill_ensure_psos(EmlxLinear *linear, EmlxPrefillArena *a) {
     id<MTLDevice> dev = linear->queue.device;
     id<MTLLibrary> safe = linear->library;
     id<MTLLibrary> fast = linear->nax_library ?: safe;
+    a->pso_broadcast_4stream = prefill_pso(dev, safe, @"prefill_broadcast_4stream");
     a->pso_f32_to_half_sum   = prefill_pso(dev, safe, @"prefill_f32_to_half_sum");
     a->pso_f32_to_half_bulk  = prefill_pso(dev, safe, @"prefill_f32_to_half_bulk");
     a->pso_moe_gather_x      = prefill_pso(dev, safe, @"prefill_moe_gather_x");
     a->pso_u4_nax            = prefill_pso(dev, fast, @"prefill_u4_nax");
+    a->pso_u4_nax_128x64     = prefill_pso(dev, fast, @"prefill_u4_nax_128x64");
+    a->pso_u4_nax_16x32      = prefill_pso(dev, fast, @"prefill_u4_nax_16x32");
+    a->pso_u4_nax_multi_128x64 = prefill_pso(dev, fast, @"prefill_u4_nax_multi_128x64");
+    a->pso_u4_nax_multi_64x64  = prefill_pso(dev, fast, @"prefill_u4_nax_multi_64x64");
     a->pso_u4_small_n        = prefill_pso(dev, safe, @"prefill_u4_small_n");
     a->pso_q8_nax            = prefill_pso(dev, fast, @"prefill_q8_nax");
+    a->pso_q8_nax_128x64     = prefill_pso(dev, fast, @"prefill_q8_nax_128x64");
+    a->pso_q8_nax_16x32      = prefill_pso(dev, fast, @"prefill_q8_nax_16x32");
+    a->pso_q8_nax_multi_128x64 = prefill_pso(dev, fast, @"prefill_q8_nax_multi_128x64");
+    a->pso_q8_nax_multi_64x64  = prefill_pso(dev, fast, @"prefill_q8_nax_multi_64x64");
     a->pso_q8_small_n        = prefill_pso(dev, safe, @"prefill_q8_small_n");
     a->pso_dense_gemm        = prefill_pso(dev, safe, @"prefill_dense_gemm");
     a->pso_hc_norm_2048      = prefill_pso(dev, safe, @"prefill_hc_norm_2048");
@@ -274,6 +314,7 @@ static bool prefill_ensure_psos(EmlxLinear *linear, EmlxPrefillArena *a) {
     a->pso_delta_wy_prep     = prefill_pso(dev, fast, @"prefill_delta_wy_prep");
     a->pso_delta_wy_recur    = prefill_pso(dev, fast, @"prefill_delta_wy_recur");
     a->pso_delta_gate        = prefill_pso(dev, safe, @"prefill_delta_gate");
+    a->pso_delta_gate_h      = prefill_pso(dev, safe, @"prefill_delta_gate_h");
     a->pso_gqa_prepare       = prefill_pso(dev, safe, @"prefill_gqa_prepare");
     a->pso_gqa_prepare_mrope = prefill_pso(dev, safe, @"prefill_gqa_prepare_mrope");
     a->pso_gqa_flash_nax     = prefill_pso(dev, fast, @"prefill_gqa_flash_nax");
@@ -283,7 +324,9 @@ static bool prefill_ensure_psos(EmlxLinear *linear, EmlxPrefillArena *a) {
     a->pso_qsa_pool_blocks_mrope = prefill_pso(dev, safe, @"qsa_pool_blocks_mrope");
     a->pso_qsa_score_blocks  = prefill_pso(dev, safe, @"qsa_score_blocks");
     a->pso_qsa_score_nax     = prefill_pso(dev, fast, @"prefill_qsa_score_nax");
+    a->pso_qsa_score_nax_128 = prefill_pso(dev, fast, @"prefill_qsa_score_nax_128");
     a->pso_qsa_topk_blocks   = prefill_pso(dev, safe, @"qsa_topk_blocks");
+    a->pso_qsa_topk_fast     = prefill_pso(dev, safe, @"prefill_qsa_topk_fast");
     a->pso_gqa_qsa_sparse_attn = prefill_pso(dev, safe, @"gqa_qsa_sparse_attn");
     a->pso_gqa_qsa_sparse_kv   = prefill_pso(dev, safe, @"gqa_qsa_sparse_kv");
     a->pso_gqa_qsa_sparse_nax  = prefill_pso(dev, fast, @"prefill_gqa_qsa_sparse_nax");
@@ -310,7 +353,7 @@ static bool prefill_ensure_psos(EmlxLinear *linear, EmlxPrefillArena *a) {
     a->pso_scale_init         = prefill_pso(dev, safe, @"prefill_scale_init");
     a->pso_moe_wave_add       = prefill_pso(dev, safe, @"prefill_moe_wave_add");
     a->pso_accum_inject       = prefill_pso(dev, safe, @"prefill_accum_inject");
-    a->psos_ready = (a->pso_f32_to_half_sum && a->pso_f32_to_half_bulk && a->pso_moe_gather_x &&
+    a->psos_ready = (a->pso_broadcast_4stream && a->pso_f32_to_half_sum && a->pso_f32_to_half_bulk && a->pso_moe_gather_x &&
                      a->pso_u4_nax && a->pso_q8_nax && a->pso_dense_gemm &&
                      a->pso_hc_norm_2048 && a->pso_hc_mix && a->pso_ple_gate_norm && a->pso_ple_conv_add &&
                      a->pso_delta_conv && a->pso_delta_prepare && a->pso_delta_update && a->pso_delta_gate &&
@@ -348,7 +391,8 @@ static bool prefill_ensure_arena(EmlxLinear *linear, size_t P, size_t width, cha
 
     // Grow per-P buffers
     if (P > a->cap_p || width != a->width) {
-        a->res_all       = prefill_alloc(dev, a->res_all,       P * 4 * width * sizeof(float), shared);
+        a->res_all       = prefill_alloc(dev, a->res_all,       P * 4 * width * sizeof(float), priv);
+        a->emb_1s        = prefill_alloc(dev, a->emb_1s,        P * width * sizeof(float),     shared);
         a->accum         = prefill_alloc(dev, a->accum,         P * width * sizeof(float),     priv);
         a->x_mlp_h_all   = prefill_alloc(dev, a->x_mlp_h_all,   P * width * sizeof(uint16_t),  priv);
         a->x_mlp_sum_all = prefill_alloc(dev, a->x_mlp_sum_all, P * (width / 64) * sizeof(float), priv);
@@ -359,9 +403,12 @@ static bool prefill_ensure_arena(EmlxLinear *linear, size_t P, size_t width, cha
         a->moe_tok_slots = prefill_alloc(dev, a->moe_tok_slots, P * 8 * sizeof(uint32_t),      shared);
         a->cap_p = P;
     }
-    // Allocate fixed per-slab buffers once (or if width changes)
-    if (!a->hc_norm || width != a->width) {
-        size_t S = PrefillSlabMax;
+    // Allocate per-slab buffers lazily up to MIN(P, PrefillSlabMax) (multiple of 64)
+    size_t want_slab = ((MIN(MAX(P, (size_t)64u), (size_t)PrefillSlabMax) + 63u) / 64u) * 64u;
+    if (want_slab > PrefillSlabMax) want_slab = PrefillSlabMax;
+    if (!a->hc_norm || width != a->width || want_slab > a->slab_cap) {
+        size_t S = MAX(want_slab, a->slab_cap);
+        if (width != a->width) S = want_slab;
         size_t ch = 4 * width;
         a->hc_norm        = prefill_alloc(dev, a->hc_norm,        S * ch * sizeof(float),        priv);
         a->hc_h           = prefill_alloc(dev, a->hc_h,           S * ch * sizeof(uint16_t),     priv);
@@ -390,20 +437,49 @@ static bool prefill_ensure_arena(EmlxLinear *linear, size_t P, size_t width, cha
         a->ple_val        = prefill_alloc(dev, a->ple_val,        S * width * sizeof(float),     priv);
         a->sh_h           = prefill_alloc(dev, a->sh_h,           S * 1024 * sizeof(uint16_t),   priv);
         a->sh_sum         = prefill_alloc(dev, a->sh_sum,         S * 16 * sizeof(float),        priv);
-        a->moe_x_h        = prefill_alloc(dev, a->moe_x_h,        PrefillMaxSlots * width * sizeof(uint16_t), priv);
-        a->moe_x_sum      = prefill_alloc(dev, a->moe_x_sum,      PrefillMaxSlots * (width / 64u) * sizeof(float), priv);
-        a->moe_h          = prefill_alloc(dev, a->moe_h,          PrefillMaxSlots * 1024 * sizeof(uint16_t), priv);
-        a->moe_h_sum      = prefill_alloc(dev, a->moe_h_sum,      PrefillMaxSlots * 16 * sizeof(float), priv);
-        a->moe_out        = prefill_alloc(dev, a->moe_out,        PrefillMaxSlots * width * sizeof(float), priv);
-        a->moe_table      = prefill_alloc(dev, a->moe_table,      256 * 3 * sizeof(uint64_t),    shared);
-        a->moe_tiles      = prefill_alloc(dev, a->moe_tiles,      PrefillMaxSlots * sizeof(PrefillMoeTile), shared);
-        a->moe_sorted_tok = prefill_alloc(dev, a->moe_sorted_tok, PrefillMaxSlots * sizeof(uint32_t), shared);
-        a->moe_sorted_wt  = prefill_alloc(dev, a->moe_sorted_wt,  PrefillMaxSlots * sizeof(float), shared);
-        a->invalid_flag   = prefill_alloc(dev, a->invalid_flag,   256,                           shared);
+        if (!a->moe_out || width != a->width) {
+            size_t init_slots = 4096u;
+            a->moe_x_h        = prefill_alloc(dev, a->moe_x_h,        init_slots * width * sizeof(uint16_t), priv);
+            a->moe_x_sum      = prefill_alloc(dev, a->moe_x_sum,      init_slots * (width / 64u) * sizeof(float), priv);
+            a->moe_h          = prefill_alloc(dev, a->moe_h,          init_slots * 1024 * sizeof(uint16_t), priv);
+            a->moe_h_sum      = prefill_alloc(dev, a->moe_h_sum,      init_slots * 16 * sizeof(float), priv);
+            a->moe_out        = prefill_alloc(dev, a->moe_out,        init_slots * width * sizeof(uint16_t), priv);
+            a->moe_table      = prefill_alloc(dev, a->moe_table,      256 * 3 * sizeof(uint64_t),    shared);
+            a->moe_tiles      = prefill_alloc(dev, a->moe_tiles,      init_slots * sizeof(PrefillMoeTile), shared);
+            a->moe_sorted_tok = prefill_alloc(dev, a->moe_sorted_tok, init_slots * sizeof(uint32_t), shared);
+            a->moe_sorted_wt  = prefill_alloc(dev, a->moe_sorted_wt,  init_slots * sizeof(float), shared);
+            a->invalid_flag   = prefill_alloc(dev, a->invalid_flag,   256,                           shared);
+        }
+        a->slab_cap = S;
         a->width = width;
     }
     if (!a->res_all || !a->accum || !a->hc_norm || !a->qkv || !a->moe_out || !a->invalid_flag) {
         report(error, capacity, @"Could not allocate Metal prefill arena buffers");
+        return false;
+    }
+    return true;
+}
+
+static bool prefill_drain_pending_moe(EmlxLinear *linear, EmlxPrefillArena *a, char *error, size_t capacity) {
+    if (a && a->pending_shared_cmd) {
+        id<MTLCommandBuffer> scmd = a->pending_shared_cmd;
+        a->pending_shared_cmd = nil;
+        if (scmd.status != MTLCommandBufferStatusCompleted) {
+            [scmd waitUntilCompleted];
+            linear->waits += 1;
+        }
+        if (scmd.status != MTLCommandBufferStatusCompleted) {
+            report(error, capacity, scmd.error.localizedDescription ?: @"Prefill shared expert execution failed");
+            return false;
+        }
+    }
+    if (!a || !a->pending_moe_cmd) return true;
+    id<MTLCommandBuffer> pcmd = a->pending_moe_cmd;
+    a->pending_moe_cmd = nil;
+    [pcmd waitUntilCompleted];
+    linear->waits += 1;
+    if (pcmd.status != MTLCommandBufferStatusCompleted) {
+        report(error, capacity, pcmd.error.localizedDescription ?: @"Prefill MoE execution failed");
         return false;
     }
     return true;
@@ -482,6 +558,33 @@ static bool prefill_encode_proj(id<MTLComputeCommandEncoder> enc, EmlxPrefillAre
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             return true;
         }
+        if (proj->rows <= 32 && m >= 16u && a->pso_u4_nax_16x32 != nil) {
+            [enc setComputePipelineState:a->pso_u4_nax_16x32];
+            [enc setBuffer:x_h offset:x_h_off atIndex:0];
+            [enc setBuffer:x_sum offset:x_sum_off atIndex:1];
+            [enc setBuffer:wbuf offset:w_off atIndex:2];
+            [enc setBuffer:wbuf offset:sc_off atIndex:3];
+            [enc setBuffer:wbuf offset:bi_off atIndex:4];
+            [enc setBuffer:y offset:y_off atIndex:5];
+            [enc setBytes:&p length:sizeof(p) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake((proj->rows + 31u) / 32u, (m + 15u) / 16u, 1)
+                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            return true;
+        }
+        size_t tgs_128 = ((proj->rows + 63u) / 64u) * ((size_t)(m + 127u) / 128u);
+        if (m >= 128u && proj->rows >= 64u && tgs_128 >= 80u && a->pso_u4_nax_128x64 != nil) {
+            [enc setComputePipelineState:a->pso_u4_nax_128x64];
+            [enc setBuffer:x_h offset:x_h_off atIndex:0];
+            [enc setBuffer:x_sum offset:x_sum_off atIndex:1];
+            [enc setBuffer:wbuf offset:w_off atIndex:2];
+            [enc setBuffer:wbuf offset:sc_off atIndex:3];
+            [enc setBuffer:wbuf offset:bi_off atIndex:4];
+            [enc setBuffer:y offset:y_off atIndex:5];
+            [enc setBytes:&p length:sizeof(p) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake((proj->rows + 63u) / 64u, (m + 127u) / 128u, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            return true;
+        }
         [enc setComputePipelineState:a->pso_u4_nax];
         [enc setBuffer:x_h offset:x_h_off atIndex:0];
         [enc setBuffer:x_sum offset:x_sum_off atIndex:1];
@@ -507,6 +610,33 @@ static bool prefill_encode_proj(id<MTLComputeCommandEncoder> enc, EmlxPrefillAre
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             return true;
         }
+        if (proj->rows <= 32 && m >= 16u && a->pso_q8_nax_16x32 != nil) {
+            [enc setComputePipelineState:a->pso_q8_nax_16x32];
+            [enc setBuffer:x_h offset:x_h_off atIndex:0];
+            [enc setBuffer:x_sum offset:x_sum_off atIndex:1];
+            [enc setBuffer:wbuf offset:w_off atIndex:2];
+            [enc setBuffer:wbuf offset:sc_off atIndex:3];
+            [enc setBuffer:wbuf offset:bi_off atIndex:4];
+            [enc setBuffer:y offset:y_off atIndex:5];
+            [enc setBytes:&p length:sizeof(p) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake((proj->rows + 31u) / 32u, (m + 15u) / 16u, 1)
+                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            return true;
+        }
+        size_t tgs_128 = ((proj->rows + 63u) / 64u) * ((size_t)(m + 127u) / 128u);
+        if (m >= 128u && proj->rows >= 64u && tgs_128 >= 80u && a->pso_q8_nax_128x64 != nil) {
+            [enc setComputePipelineState:a->pso_q8_nax_128x64];
+            [enc setBuffer:x_h offset:x_h_off atIndex:0];
+            [enc setBuffer:x_sum offset:x_sum_off atIndex:1];
+            [enc setBuffer:wbuf offset:w_off atIndex:2];
+            [enc setBuffer:wbuf offset:sc_off atIndex:3];
+            [enc setBuffer:wbuf offset:bi_off atIndex:4];
+            [enc setBuffer:y offset:y_off atIndex:5];
+            [enc setBytes:&p length:sizeof(p) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake((proj->rows + 63u) / 64u, (m + 127u) / 128u, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            return true;
+        }
         [enc setComputePipelineState:a->pso_q8_nax];
         [enc setBuffer:x_h offset:x_h_off atIndex:0];
         [enc setBuffer:x_sum offset:x_sum_off atIndex:1];
@@ -529,8 +659,100 @@ static bool prefill_encode_proj(id<MTLComputeCommandEncoder> enc, EmlxPrefillAre
             threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         return true;
     }
+    if (a->linear && x_f32 && x_f32 != x_h) {
+        // Generic affine fallback for mixed-bit checkpoints (e.g. 4-bit/g32 or 6-bit/g64).
+        Layout af = s;
+        af.lane_tile = (uint32_t)proj->rows;
+        id<MTLComputePipelineState> pso = a->linear->pipelines[Affine];
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:x_f32 offset:x_f32_off atIndex:0];
+        [enc setBuffer:wbuf offset:w_off atIndex:1];
+        [enc setBuffer:y offset:y_off atIndex:2];
+        [enc setBytes:&af length:sizeof(af) atIndex:3];
+        [enc setBuffer:wbuf offset:sc_off atIndex:4];
+        [enc setBuffer:wbuf offset:bi_off atIndex:5];
+        size_t threads = (proj->rows > 512 && pso.maxTotalThreadsPerThreadgroup >= 128) ? 128 : SimdWidth;
+        [enc dispatchThreads:MTLSizeMake(proj->rows * SimdWidth, m, 1)
+       threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+        return true;
+    }
     report(error, capacity, @"Unsupported quantization layout for batched NAX prefill");
     return false;
+}
+
+static bool prefill_try_encode_multi(id<MTLComputeCommandEncoder> enc, EmlxPrefillArena *a,
+                                     const Projection *projs,
+                                     id<MTLBuffer> __strong *y_bufs, const size_t *y_offs,
+                                     uint32_t n,
+                                     id<MTLBuffer> x_h, size_t x_h_off,
+                                     uint32_t m) {
+    if (n < 2u || n > 4u || m == 0u) return false;
+    if (!a->linear || a->linear->queue.device.argumentBuffersSupport != MTLArgumentBuffersTier2) return false;
+    Layout s0 = projs[0].layout;
+    if (s0.quant_fmt != 0u || (s0.bits != 4u && s0.bits != 8u) ||
+        s0.group != 64u || s0.format != 2u || (s0.cols % 64u) != 0u) return false;
+    bool is_q8 = (s0.bits == 8u);
+    id<MTLComputePipelineState> pso128 = is_q8 ? a->pso_q8_nax_multi_128x64 : a->pso_u4_nax_multi_128x64;
+    id<MTLComputePipelineState> pso64  = is_q8 ? a->pso_q8_nax_multi_64x64  : a->pso_u4_nax_multi_64x64;
+    if (!pso64) return false;
+
+    PrefillMultiGemmParams mp = {0};
+    mp.m = m;
+    mp.cols = s0.cols;
+    mp.num_targets = n;
+    uint32_t tile_cur = 0u;
+    id<MTLBuffer> wbufs[4] = {nil, nil, nil, nil};
+    for (uint32_t i = 0u; i < n; ++i) {
+        if (!projs[i].packed || !y_bufs[i]) return false;
+        Layout s = projs[i].layout;
+        if (s.quant_fmt != 0u || s.bits != s0.bits || s.group != 64u ||
+            s.format != 2u || s.cols != s0.cols || projs[i].rows == 0u) return false;
+        id<MTLBuffer> wb = (__bridge id<MTLBuffer>)projs[i].packed;
+        size_t base = projs[i].packed_offset;
+        Slice sl = {0};
+        if (!packed_regions(projs[i].rows * s.weight_stride,
+                            projs[i].rows * s.param_stride,
+                            wb.length - base, &sl)) return false;
+        uint64_t gaddr = wb.gpuAddress + (uint64_t)base;
+        uint32_t n_tiles = (uint32_t)((projs[i].rows + 63u) / 64u);
+        mp.targets[i].w_addr     = gaddr + (uint64_t)sl.weights;
+        mp.targets[i].sc_addr    = gaddr + (uint64_t)sl.scales;
+        mp.targets[i].bi_addr    = gaddr + (uint64_t)sl.biases;
+        mp.targets[i].y_addr     = y_bufs[i].gpuAddress + (uint64_t)y_offs[i];
+        mp.targets[i].rows       = (uint32_t)projs[i].rows;
+        mp.targets[i].tile_start = tile_cur;
+        mp.targets[i].tile_end   = tile_cur + n_tiles;
+        mp.targets[i].pad        = 0u;
+        wbufs[i] = wb;
+        tile_cur += n_tiles;
+    }
+    mp.total_n_tiles = tile_cur;
+
+    for (uint32_t i = 0u; i < n; ++i) {
+        bool dup_w = false;
+        for (uint32_t j = 0u; j < i; ++j) if (wbufs[j] == wbufs[i]) { dup_w = true; break; }
+        if (!dup_w) [enc useResource:wbufs[i] usage:MTLResourceUsageRead];
+        bool dup_y = false;
+        for (uint32_t j = 0u; j < i; ++j) if (y_bufs[j] == y_bufs[i]) { dup_y = true; break; }
+        if (!dup_y) [enc useResource:y_bufs[i] usage:MTLResourceUsageWrite];
+    }
+
+    size_t tgs_128 = (size_t)tile_cur * ((size_t)(m + 127u) / 128u);
+    if (m >= 128u && tgs_128 >= 80u && pso128 != nil) {
+        [enc setComputePipelineState:pso128];
+        [enc setBuffer:x_h offset:x_h_off atIndex:0];
+        [enc setBytes:&mp length:sizeof(mp) atIndex:1];
+        [enc dispatchThreadgroups:MTLSizeMake(tile_cur, (m + 127u) / 128u, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    } else {
+        [enc setComputePipelineState:pso64];
+        [enc setBuffer:x_h offset:x_h_off atIndex:0];
+        [enc setBytes:&mp length:sizeof(mp) atIndex:1];
+        [enc dispatchThreadgroups:MTLSizeMake(tile_cur, (m + 63u) / 64u, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    return true;
 }
 
 bool emlx_prefill_supported(void *handle) {
@@ -546,25 +768,37 @@ bool emlx_prefill_supported(void *handle) {
     }
 }
 
-bool emlx_prefill_begin(void *handle, const float *res_host, size_t P, size_t width,
-                        char *error, size_t capacity) {
+float *emlx_prefill_begin_1s_map(void *handle, size_t P, size_t width,
+                                 char *error, size_t capacity) {
     @autoreleasepool {
         EmlxLinear *linear = (__bridge EmlxLinear *)handle;
         if (!P || width != 2048) {
             report(error, capacity, @"Invalid prefill begin shape");
-            return false;
+            return NULL;
         }
 #if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
         if (linear->mtl4) {
             if (@available(macOS 26.0, *)) mtl4_drain_repair((EmlxMtl4State *)linear->mtl4);
         }
 #endif
-        if (!prefill_ensure_arena(linear, P, width, error, capacity)) return false;
+        if (!prefill_ensure_arena(linear, P, width, error, capacity)) return NULL;
         EmlxPrefillArena *a = (EmlxPrefillArena *)linear->prefill_arena;
+        if (!prefill_drain_pending_moe(linear, a, error, capacity)) return NULL;
         a->cur_p = P;
-        memcpy(a->res_all.contents, res_host, P * 4 * width * sizeof(float));
-        return true;
+        a->needs_broadcast = true;
+        return (float *)a->emb_1s.contents;
     }
+}
+
+bool emlx_prefill_begin(void *handle, const float *res_host, size_t P, size_t width,
+                        char *error, size_t capacity) {
+    float *dst = emlx_prefill_begin_1s_map(handle, P, width, error, capacity);
+    if (!dst) return false;
+    // Extract stream 0 (all 4 streams are identical at prefill entry) and broadcast on GPU!
+    for (size_t i = 0; i < P; ++i) {
+        memcpy(dst + i * width, res_host + i * 4 * width, width * sizeof(float));
+    }
+    return true;
 }
 
 bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
@@ -584,9 +818,27 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
         if (!cmd) { report(error, capacity, @"Could not create prefill command buffer"); return false; }
         id<MTLBlitCommandEncoder> blit = nil;
 
+        // Round GQA KV & QSA allocations once up to the power-of-2 covering the full
+        // prompt + decode headroom (`kv_reserve_toks`) so multi-slab prompts never
+        // reallocate/blit KV 5x and single-slab prompts never realloc on decode token #1.
         AttentionShape grow_shape = desc->shape;
-        grow_shape.pos += (uint32_t)P - 1u;
+        size_t need_toks = (size_t)desc->shape.pos + P;
+        size_t target_toks = MAX(need_toks + 256u, (size_t)desc->kv_reserve_toks);
         id<MTLBuffer> old_mem = *desc->attn_state ? (__bridge id<MTLBuffer>)*desc->attn_state : nil;
+        if (desc->shape.conv == 0) {
+            size_t kv_stride = 2u * (size_t)desc->shape.nk * (size_t)desc->shape.dk;
+            size_t elem_bytes = (desc->shape.gate == 2u) ? sizeof(uint16_t) : sizeof(float);
+            size_t need_bytes = need_toks * kv_stride * elem_bytes;
+            if (!old_mem || old_mem.length < need_bytes) {
+                size_t cap_toks = 256u;
+                while (cap_toks < target_toks) cap_toks <<= 1;
+                grow_shape.pos = (uint32_t)(cap_toks - 1u);
+            } else {
+                grow_shape.pos += (uint32_t)P - 1u;
+            }
+        } else {
+            grow_shape.pos += (uint32_t)P - 1u;
+        }
         id<MTLBuffer> mem = attention_memory_batched(linear, cmd, &blit, old_mem, grow_shape);
         if (!mem) {
             if (blit) [blit endEncoding];
@@ -599,7 +851,7 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
         id<MTLBuffer> old_qsa_blk = nil, qsa_blk_mem = nil;
         if (has_qsa) {
             size_t qd = desc->qsa.head_dim;
-            size_t total_toks = (size_t)desc->shape.pos + P;
+            size_t total_toks = (size_t)grow_shape.pos + 1u;
             size_t raw_need = total_toks * qd * sizeof(uint16_t);
             size_t blk_count = MAX(total_toks / (size_t)desc->qsa.compress_ratio, (size_t)1u);
             size_t blk_need = blk_count * qd * sizeof(uint16_t);
@@ -634,13 +886,13 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
                 [blit fillBuffer:ple_ring range:NSMakeRange(0, ring_bytes) value:0];
             }
             // Resize ple_embeds buffer if embed_dim > 256
-            size_t emb_bytes = PrefillSlabMax * (size_t)desc->ple->embed_dim * sizeof(float);
+            size_t emb_bytes = a->slab_cap * (size_t)desc->ple->embed_dim * sizeof(float);
             a->ple_embeds = prefill_alloc(linear->queue.device, a->ple_embeds, emb_bytes, MTLResourceStorageModeShared);
             a->ple_embeds_h = prefill_alloc(linear->queue.device, a->ple_embeds_h,
-                                            PrefillSlabMax * (size_t)desc->ple->embed_dim * sizeof(uint16_t),
+                                            a->slab_cap * (size_t)desc->ple->embed_dim * sizeof(uint16_t),
                                             MTLResourceStorageModePrivate);
             a->ple_embeds_sum = prefill_alloc(linear->queue.device, a->ple_embeds_sum,
-                                              PrefillSlabMax * ((size_t)desc->ple->embed_dim / 64u + 1u) * sizeof(float),
+                                              a->slab_cap * ((size_t)desc->ple->embed_dim / 64u + 1u) * sizeof(float),
                                               MTLResourceStorageModePrivate);
         }
         if (blit) [blit endEncoding];
@@ -667,16 +919,31 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
         id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
         if (!enc) { report(error, capacity, @"Could not create prefill compute encoder"); return false; }
 
-        uint32_t qsa_sub_chunk = 256u;
+        if (a->needs_broadcast) {
+            uint32_t bdims[2] = {(uint32_t)P, (uint32_t)(width / 4u)};
+            [enc setComputePipelineState:a->pso_broadcast_4stream];
+            [enc setBuffer:a->emb_1s offset:0 atIndex:0];
+            [enc setBuffer:a->res_all offset:0 atIndex:1];
+            [enc setBytes:bdims length:sizeof(bdims) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(P, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(width / 4u, 1, 1)];
+            a->needs_broadcast = false;
+        }
+
+        uint32_t qsa_sub_chunk = (uint32_t)MIN(a->slab_cap, (size_t)2048u);
         uint32_t qsa_max_stride = 0u;
         if (has_qsa) {
             id<MTLDevice> dev = linear->queue.device;
-            size_t qk_bytes = (size_t)PrefillSlabMax * (size_t)(desc->qsa.n_heads + 1u) * (size_t)desc->qsa.head_dim * sizeof(float);
-            a->qsa_qk = prefill_alloc(dev, a->qsa_qk, qk_bytes, MTLResourceStorageModePrivate);
+            size_t qk_bytes = a->slab_cap * (size_t)(desc->qsa.n_heads + 1u) * (size_t)desc->qsa.head_dim * sizeof(float);
+            a->qsa_qk   = prefill_alloc(dev, a->qsa_qk,   qk_bytes,      MTLResourceStorageModePrivate);
+            a->qsa_qk_h = prefill_alloc(dev, a->qsa_qk_h, qk_bytes / 2u, MTLResourceStorageModePrivate);
             size_t max_blk_all = ((size_t)desc->shape.pos + P) / (size_t)desc->qsa.compress_ratio;
             if (max_blk_all > (size_t)desc->qsa.block_topk) {
-                if (max_blk_all > 32768u) qsa_sub_chunk = 64u;
-                else if (max_blk_all > 16384u) qsa_sub_chunk = 128u;
+                if (max_blk_all > 32768u) qsa_sub_chunk = 256u;
+                else if (max_blk_all > 16384u) qsa_sub_chunk = 512u;
+                else if (max_blk_all > 8192u) qsa_sub_chunk = 1024u;
+                else qsa_sub_chunk = (uint32_t)MIN(a->slab_cap, (size_t)2048u);
+                if (qsa_sub_chunk > (uint32_t)a->slab_cap) qsa_sub_chunk = (uint32_t)a->slab_cap;
                 qsa_max_stride = (uint32_t)(((max_blk_all + 15u) / 16u) * 16u);
                 a->qsa_scores = prefill_alloc(dev, a->qsa_scores,
                                               (size_t)qsa_sub_chunk * (size_t)qsa_max_stride * sizeof(float),
@@ -684,12 +951,12 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
                 a->qsa_sel_blocks = prefill_alloc(dev, a->qsa_sel_blocks,
                                                   (size_t)qsa_sub_chunk * (size_t)desc->qsa.block_topk * sizeof(uint32_t),
                                                   MTLResourceStorageModePrivate);
-                if (!a->qsa_qk || !a->qsa_scores || !a->qsa_sel_blocks) {
+                if (!a->qsa_qk || !a->qsa_qk_h || !a->qsa_scores || !a->qsa_sel_blocks) {
                     [enc endEncoding];
                     report(error, capacity, @"Could not allocate prefill QSA scratch buffers");
                     return false;
                 }
-            } else if (!a->qsa_qk) {
+            } else if (!a->qsa_qk || !a->qsa_qk_h) {
                 [enc endEncoding];
                 report(error, capacity, @"Could not allocate prefill QSA qk scratch");
                 return false;
@@ -704,7 +971,7 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
         if (desc->shape.conv == 0) {
             id<MTLDevice> dev = linear->queue.device;
             size_t kv_stride = 2u * (size_t)desc->shape.nk * (size_t)desc->shape.dk;
-            size_t qh_bytes = (size_t)PrefillSlabMax * (size_t)desc->shape.heads * (size_t)desc->shape.dk * sizeof(uint16_t);
+            size_t qh_bytes = a->slab_cap * (size_t)desc->shape.heads * (size_t)desc->shape.dk * sizeof(uint16_t);
             a->q_h  = prefill_alloc(dev, a->q_h,  qh_bytes, MTLResourceStorageModePrivate);
             if (!gqa_kv_fp16) {
                 size_t total_kv_rows = (size_t)desc->shape.pos + P + 64u;
@@ -748,11 +1015,14 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
         }
 
         bool stage_prof = (getenv("EMLX_PREFILL_STAGE_PROF") != NULL);
-        static bool prof_done_delta = false, prof_done_gqa = false;
+        static int prof_delta_cnt = 0;
         bool do_sp = false;
-        if (stage_prof && P >= 4096) {
-            if (desc->shape.conv && !prof_done_delta) { do_sp = true; prof_done_delta = true; }
-            else if (!desc->shape.conv && !prof_done_gqa) { do_sp = true; prof_done_gqa = true; }
+        if (stage_prof && P >= 3000) {
+            if (desc->shape.conv && prof_delta_cnt == 0 && desc->shape.pos == 0) { do_sp = true; prof_delta_cnt = 1; }
+            else if (!desc->shape.conv && desc->qsa.block_topk > 0) {
+                static uint32_t last_gqa_pos = 0xffffffffu;
+                if (desc->shape.pos != last_gqa_pos) { do_sp = true; last_gqa_pos = desc->shape.pos; }
+            }
         }
         double sp_ms[8] = {0};
         #define SP_MARK(slot) do { \
@@ -765,8 +1035,14 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
                 enc = [cmd computeCommandEncoder]; \
             } \
         } while (0)
-        for (size_t off = 0; off < P; off += PrefillSlabMax) {
-            uint32_t m = (uint32_t)MIN((size_t)PrefillSlabMax, P - off);
+        size_t slab_step = a->slab_cap;
+        const char *slab_env = getenv("EMLX_PREFILL_SLAB");
+        if (slab_env) {
+            size_t sv = (size_t)strtoul(slab_env, NULL, 10);
+            if (sv >= 128u && sv <= slab_step) slab_step = (sv / 64u) * 64u;
+        }
+        for (size_t off = 0; off < P; off += slab_step) {
+            uint32_t m = (uint32_t)MIN(slab_step, P - off);
             size_t res_off = off * ch * sizeof(float);
 
             // 0. Optional PLE (layer 2 only)
@@ -844,12 +1120,17 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
             [enc setBuffer:a->hc_sum offset:0 atIndex:8];
             [enc dispatchThreadgroups:MTLSizeMake(4u * m, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
 
-            if (!prefill_encode_proj(enc, a, &desc->hc_attn[0], a->hc_norm, 0, a->hc_h, 0, a->hc_sum, 0,
-                                     a->hc_down_out, 0, m, error, capacity) ||
-                !prefill_encode_proj(enc, a, &desc->hc_attn[2], a->hc_norm, 0, a->hc_h, 0, a->hc_sum, 0,
-                                     a->hc_inj_tmp, 0, m, error, capacity)) {
-                [enc endEncoding];
-                return false;
+            Projection hc0_pair[2] = {desc->hc_attn[0], desc->hc_attn[2]};
+            id<MTLBuffer> hc0_y[2] = {a->hc_down_out, a->hc_inj_tmp};
+            size_t hc0_yoff[2] = {0, 0};
+            if (!prefill_try_encode_multi(enc, a, hc0_pair, hc0_y, hc0_yoff, 2u, a->hc_h, 0, m)) {
+                if (!prefill_encode_proj(enc, a, &desc->hc_attn[0], a->hc_norm, 0, a->hc_h, 0, a->hc_sum, 0,
+                                         a->hc_down_out, 0, m, error, capacity) ||
+                    !prefill_encode_proj(enc, a, &desc->hc_attn[2], a->hc_norm, 0, a->hc_h, 0, a->hc_sum, 0,
+                                         a->hc_inj_tmp, 0, m, error, capacity)) {
+                    [enc endEncoding];
+                    return false;
+                }
             }
             uint32_t down_dim = (uint32_t)desc->hc_attn[0].rows;
             prefill_encode_f32_to_half_sum(enc, a, a->hc_down_out, 0, a->hc_down_h, 0, a->hc_down_sum, 0, m, down_dim,
@@ -883,7 +1164,7 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
                 [enc setBuffer:a->invalid_flag offset:0 atIndex:8];
                 [enc setBytes:&fp length:sizeof(fp) atIndex:9];
                 [enc dispatchThreadgroups:MTLSizeMake(width / 64u, (m + 63u) / 64u, 1)
-                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 fused_hc0 = true;
             }
             if (!fused_hc0) {
@@ -924,16 +1205,23 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
                 }
             }
 
-            // 2. Attention Input Projections (NAX 4-bit; x_slab_h & x_slab_sum already written by hc_mix!)
+            // 2. Attention Input Projections (NAX 4-bit/8-bit; x_slab_h already written by hc_mix!)
             AttentionShape s = desc->shape;
             s.pos += (uint32_t)off;
+            const Projection *o_proj = &desc->attn_jobs[s.conv ? 4 : 3];
+            bool o_proj_quant = (o_proj->layout.bits != 0 || o_proj->layout.quant_fmt != 0);
+            bool attn_out_is_half = false;
             if (s.conv) {
-                if (!prefill_encode_proj(enc, a, &desc->attn_jobs[0], a->x_slab, 0, a->x_slab_h, 0, a->x_slab_sum, 0, a->qkv, 0, m, error, capacity) ||
-                    !prefill_encode_proj(enc, a, &desc->attn_jobs[1], a->x_slab, 0, a->x_slab_h, 0, a->x_slab_sum, 0, a->z_or_k, 0, m, error, capacity) ||
-                    !prefill_encode_proj(enc, a, &desc->attn_jobs[2], a->x_slab, 0, a->x_slab_h, 0, a->x_slab_sum, 0, a->b_or_v, 0, m, error, capacity) ||
-                    !prefill_encode_proj(enc, a, &desc->attn_jobs[3], a->x_slab, 0, a->x_slab_h, 0, a->x_slab_sum, 0, a->a_buf, 0, m, error, capacity)) {
-                    [enc endEncoding];
-                    return false;
+                id<MTLBuffer> dn_y[4] = {a->qkv, a->z_or_k, a->b_or_v, a->a_buf};
+                size_t dn_yoff[4] = {0, 0, 0, 0};
+                if (!prefill_try_encode_multi(enc, a, desc->attn_jobs, dn_y, dn_yoff, 4u, a->x_slab_h, 0, m)) {
+                    if (!prefill_encode_proj(enc, a, &desc->attn_jobs[0], a->x_slab, 0, a->x_slab_h, 0, a->x_slab_sum, 0, a->qkv, 0, m, error, capacity) ||
+                        !prefill_encode_proj(enc, a, &desc->attn_jobs[1], a->x_slab, 0, a->x_slab_h, 0, a->x_slab_sum, 0, a->z_or_k, 0, m, error, capacity) ||
+                        !prefill_encode_proj(enc, a, &desc->attn_jobs[2], a->x_slab, 0, a->x_slab_h, 0, a->x_slab_sum, 0, a->b_or_v, 0, m, error, capacity) ||
+                        !prefill_encode_proj(enc, a, &desc->attn_jobs[3], a->x_slab, 0, a->x_slab_h, 0, a->x_slab_sum, 0, a->a_buf, 0, m, error, capacity)) {
+                        [enc endEncoding];
+                        return false;
+                    }
                 }
                 SP_MARK(1); // qkvzba proj
                 // DeltaNet conv -> prepare -> update -> gate
@@ -1050,27 +1338,49 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
                     SP_MARK(4); // simt delta_update
                 }
 
-                [enc setComputePipelineState:a->pso_delta_gate];
-                [enc setBytes:&s length:sizeof(s) atIndex:0];
-                [enc setBuffer:attn_w_buf offset:0 atIndex:1];
-                [enc setBuffer:qkv_conv_buf offset:0 atIndex:2];
-                [enc setBuffer:a->z_or_k offset:0 atIndex:3];
-                [enc setBuffer:a->attn_out offset:0 atIndex:4];
-                [enc setBuffer:a->invalid_flag offset:0 atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake(s.heads, m, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                if (o_proj_quant && a->pso_delta_gate_h != nil) {
+                    [enc setComputePipelineState:a->pso_delta_gate_h];
+                    [enc setBytes:&s length:sizeof(s) atIndex:0];
+                    [enc setBuffer:attn_w_buf offset:0 atIndex:1];
+                    [enc setBuffer:qkv_conv_buf offset:0 atIndex:2];
+                    [enc setBuffer:a->z_or_k offset:0 atIndex:3];
+                    [enc setBuffer:a->attn_out_h offset:0 atIndex:4];
+                    [enc setBuffer:a->invalid_flag offset:0 atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(s.heads, m, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    attn_out_is_half = true;
+                } else {
+                    [enc setComputePipelineState:a->pso_delta_gate];
+                    [enc setBytes:&s length:sizeof(s) atIndex:0];
+                    [enc setBuffer:attn_w_buf offset:0 atIndex:1];
+                    [enc setBuffer:qkv_conv_buf offset:0 atIndex:2];
+                    [enc setBuffer:a->z_or_k offset:0 atIndex:3];
+                    [enc setBuffer:a->attn_out offset:0 atIndex:4];
+                    [enc setBuffer:a->invalid_flag offset:0 atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(s.heads, m, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                }
                 SP_MARK(5); // delta_gate
             } else {
-                if (!prefill_encode_proj(enc, a, &desc->attn_jobs[0], a->x_slab, 0, a->x_slab_h, 0, a->x_slab_sum, 0, a->qkv, 0, m, error, capacity) ||
-                    !prefill_encode_proj(enc, a, &desc->attn_jobs[1], a->x_slab, 0, a->x_slab_h, 0, a->x_slab_sum, 0, a->z_or_k, 0, m, error, capacity) ||
-                    !prefill_encode_proj(enc, a, &desc->attn_jobs[2], a->x_slab, 0, a->x_slab_h, 0, a->x_slab_sum, 0, a->b_or_v, 0, m, error, capacity)) {
-                    [enc endEncoding];
-                    return false;
-                }
-                if (has_qsa) {
-                    if (!prefill_encode_proj(enc, a, &desc->attn_jobs[4], a->x_slab, 0, a->x_slab_h, 0, a->x_slab_sum, 0, a->qsa_qk, 0, m, error, capacity)) {
+                Projection gqa_projs[4] = {desc->attn_jobs[0], desc->attn_jobs[1], desc->attn_jobs[2], desc->attn_jobs[4]};
+                id<MTLBuffer> gqa_y[4] = {a->qkv, a->z_or_k, a->b_or_v, a->qsa_qk};
+                size_t gqa_yoff[4] = {0, 0, 0, 0};
+                uint32_t gqa_n = has_qsa ? 4u : 3u;
+                bool gqa_multi_ok = prefill_try_encode_multi(enc, a, gqa_projs, gqa_y, gqa_yoff, gqa_n, a->x_slab_h, 0, m);
+                if (!gqa_multi_ok) {
+                    if (!prefill_encode_proj(enc, a, &desc->attn_jobs[0], a->x_slab, 0, a->x_slab_h, 0, a->x_slab_sum, 0, a->qkv, 0, m, error, capacity) ||
+                        !prefill_encode_proj(enc, a, &desc->attn_jobs[1], a->x_slab, 0, a->x_slab_h, 0, a->x_slab_sum, 0, a->z_or_k, 0, m, error, capacity) ||
+                        !prefill_encode_proj(enc, a, &desc->attn_jobs[2], a->x_slab, 0, a->x_slab_h, 0, a->x_slab_sum, 0, a->b_or_v, 0, m, error, capacity)) {
                         [enc endEncoding];
                         return false;
                     }
+                    if (has_qsa) {
+                        if (!prefill_encode_proj(enc, a, &desc->attn_jobs[4], a->x_slab, 0, a->x_slab_h, 0, a->x_slab_sum, 0, a->qsa_qk, 0, m, error, capacity)) {
+                            [enc endEncoding];
+                            return false;
+                        }
+                    }
+                }
+                bool slab_sparse = has_qsa && (((s.pos + m) / desc->qsa.compress_ratio) > desc->qsa.block_topk);
+                if (has_qsa) {
                     QsaShape qsa = desc->qsa;
                     uint32_t b_start = s.pos / qsa.compress_ratio;
                     uint32_t b_end = (s.pos + m) / qsa.compress_ratio;
@@ -1090,6 +1400,15 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
                     }
                     [enc dispatchThreadgroups:MTLSizeMake(qsa.n_heads + 1u, m, 1)
                         threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    if (slab_sparse && qsa.head_dim == 128u && a->pso_qsa_score_nax != nil) {
+                        uint32_t qk_n4 = (uint32_t)(((size_t)m * (size_t)(qsa.n_heads + 1u) * (size_t)qsa.head_dim) >> 2);
+                        [enc setComputePipelineState:a->pso_f32_to_half_bulk];
+                        [enc setBuffer:a->qsa_qk offset:0 atIndex:0];
+                        [enc setBuffer:a->qsa_qk_h offset:0 atIndex:1];
+                        [enc setBytes:&qk_n4 length:sizeof(qk_n4) atIndex:2];
+                        [enc dispatchThreadgroups:MTLSizeMake((qk_n4 + 255u) / 256u, 1, 1)
+                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    }
                     if (b_end > b_start) {
                         bool blk_mrope = (has_mrope && desc->qsa_blk_mrope_pos != NULL);
                         [enc setComputePipelineState:blk_mrope ? a->pso_qsa_pool_blocks_mrope : a->pso_qsa_pool_blocks];
@@ -1108,15 +1427,12 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
                             threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
                     }
                 }
-                bool slab_sparse = has_qsa && (((s.pos + m) / desc->qsa.compress_ratio) > desc->qsa.block_topk);
                 const char *qn_env = getenv("EMLX_QSA_NAX");
                 bool qsa_nax_allowed = (!qn_env || qn_env[0] != '0');
                 uint32_t ratio = (s.nk > 0 && (s.heads % s.nk) == 0) ? (s.heads / s.nk) : 1u;
                 bool slab_use_union4 = (slab_sparse && qsa_nax_allowed &&
                                         s.gate == 2u && s.dk == 256u && desc->qsa.compress_ratio == 4u &&
-                                        ratio == 8u && ((s.pos + m) / desc->qsa.compress_ratio) <= 32768u &&
-                                        desc->qsa.block_topk <= 512u &&
-                                        a->pso_gqa_qsa_sparse_kv != nil &&
+                                        ratio == 8u && desc->qsa.block_topk <= 512u &&
                                         a->pso_qsa_union_blocks != nil && a->pso_gqa_qsa_union_nax != nil);
                 uint32_t q_grp = slab_use_union4 ? 16u : (((ratio % 8u) == 0) ? 8u : ((ratio % 4u) == 0) ? 4u : 1u);
                 uint32_t q_tok = (q_grp == 16u) ? 4u : (64u / q_grp);
@@ -1153,12 +1469,27 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
                 } else {
                     QsaShape qsa = desc->qsa;
                     size_t qk_row_bytes = (size_t)(qsa.n_heads + 1u) * (size_t)qsa.head_dim * sizeof(float);
+                    size_t qk_h_row_bytes = qk_row_bytes / 2u;
                     size_t q_row_bytes = (size_t)2u * s.heads * s.dk * sizeof(float);
                     size_t out_row_bytes = (size_t)s.heads * s.dk * sizeof(float);
                     bool use_kv_shared = (s.gate == 2u && s.dk == 256u && qsa.compress_ratio == 4u &&
                                           s.nk > 0u && (s.heads % s.nk) == 0u && (s.heads / s.nk) <= 8u &&
                                           a->pso_gqa_qsa_sparse_kv != nil);
                     bool use_score_nax = (qsa.head_dim == 128u && a->pso_qsa_score_nax != nil);
+                    bool use_union_all = false;
+                    if (slab_use_union4 && (qsa_sub_chunk % 4u) == 0u) {
+                        uint32_t max_num_g = (qsa_sub_chunk + 3u) / 4u;
+                        id<MTLDevice> dev = linear->queue.device;
+                        a->qsa_union_blks = prefill_alloc(dev, a->qsa_union_blks,
+                                                          (size_t)max_num_g * 2048u * sizeof(uint32_t),
+                                                          MTLResourceStorageModePrivate);
+                        a->qsa_union_cnt  = prefill_alloc(dev, a->qsa_union_cnt,
+                                                          (size_t)max_num_g * sizeof(uint32_t),
+                                                          MTLResourceStorageModePrivate);
+                        use_union_all = (a->qsa_union_blks != nil && a->qsa_union_cnt != nil);
+                    }
+                    bool union_write_half = (use_union_all && o_proj_quant);
+                    if (union_write_half) attn_out_is_half = true;
                     for (uint32_t sub = 0; sub < m; sub += qsa_sub_chunk) {
                         uint32_t sub_m = MIN(qsa_sub_chunk, m - sub);
                         uint32_t sub_pos0 = s.pos + sub;
@@ -1167,15 +1498,27 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
                         QsaRunParams qp = {sub_pos0, sub_m, sub_stride, sub_max_blk, 0u, 0u, 0u, 0u};
                         if (sub_max_blk > qsa.block_topk) {
                             if (use_score_nax) {
-                                [enc setComputePipelineState:a->pso_qsa_score_nax];
-                                [enc setBytes:&qsa length:sizeof(qsa) atIndex:0];
-                                [enc setBytes:&qp length:sizeof(qp) atIndex:1];
-                                [enc setBuffer:a->qsa_qk offset:(size_t)sub * qk_row_bytes atIndex:2];
-                                [enc setBuffer:qsa_blk_mem offset:0 atIndex:3];
-                                [enc setBuffer:a->qsa_scores offset:0 atIndex:4];
-                                [enc setBuffer:a->invalid_flag offset:128 atIndex:5];
-                                [enc dispatchThreadgroups:MTLSizeMake((sub_max_blk + 63u) / 64u, (sub_m + 63u) / 64u, 1)
-                                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                                if (sub_m >= 128u && a->pso_qsa_score_nax_128 != nil) {
+                                    [enc setComputePipelineState:a->pso_qsa_score_nax_128];
+                                    [enc setBytes:&qsa length:sizeof(qsa) atIndex:0];
+                                    [enc setBytes:&qp length:sizeof(qp) atIndex:1];
+                                    [enc setBuffer:a->qsa_qk_h offset:(size_t)sub * qk_h_row_bytes atIndex:2];
+                                    [enc setBuffer:qsa_blk_mem offset:0 atIndex:3];
+                                    [enc setBuffer:a->qsa_scores offset:0 atIndex:4];
+                                    [enc setBuffer:a->invalid_flag offset:128 atIndex:5];
+                                    [enc dispatchThreadgroups:MTLSizeMake((sub_max_blk + 63u) / 64u, (sub_m + 127u) / 128u, 1)
+                                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                                } else {
+                                    [enc setComputePipelineState:a->pso_qsa_score_nax];
+                                    [enc setBytes:&qsa length:sizeof(qsa) atIndex:0];
+                                    [enc setBytes:&qp length:sizeof(qp) atIndex:1];
+                                    [enc setBuffer:a->qsa_qk_h offset:(size_t)sub * qk_h_row_bytes atIndex:2];
+                                    [enc setBuffer:qsa_blk_mem offset:0 atIndex:3];
+                                    [enc setBuffer:a->qsa_scores offset:0 atIndex:4];
+                                    [enc setBuffer:a->invalid_flag offset:128 atIndex:5];
+                                    [enc dispatchThreadgroups:MTLSizeMake((sub_max_blk + 63u) / 64u, (sub_m + 63u) / 64u, 1)
+                                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                                }
                             } else {
                                 [enc setComputePipelineState:a->pso_qsa_score_blocks];
                                 [enc setBytes:&qsa length:sizeof(qsa) atIndex:0];
@@ -1189,7 +1532,7 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
                             }
                             SP_MARK(2); // qsa_score
 
-                            [enc setComputePipelineState:a->pso_qsa_topk_blocks];
+                            [enc setComputePipelineState:(a->pso_qsa_topk_fast ?: a->pso_qsa_topk_blocks)];
                             [enc setBytes:&qsa length:sizeof(qsa) atIndex:0];
                             [enc setBytes:&qp length:sizeof(qp) atIndex:1];
                             [enc setBuffer:a->qsa_scores offset:0 atIndex:2];
@@ -1199,48 +1542,36 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
                                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                             SP_MARK(3); // qsa_topk
                         }
-                        bool use_union = (slab_use_union4 && (sub % 4u) == 0u && sub_max_blk <= 32768u);
-                        if (use_union) {
+                        if (use_union_all) {
                             uint32_t num_g = (sub_m + 3u) / 4u;
-                            id<MTLDevice> dev = linear->queue.device;
-                            a->qsa_union_blks = prefill_alloc(dev, a->qsa_union_blks,
-                                                              (size_t)num_g * 2048u * sizeof(uint32_t),
-                                                              MTLResourceStorageModePrivate);
-                            a->qsa_union_cnt  = prefill_alloc(dev, a->qsa_union_cnt,
-                                                              (size_t)num_g * sizeof(uint32_t),
-                                                              MTLResourceStorageModePrivate);
-                            if (a->qsa_union_blks && a->qsa_union_cnt) {
-                                QsaRunParams uqp = qp;
-                                uqp.pad0 = sub / 4u;
-                                [enc setComputePipelineState:a->pso_qsa_union_blocks];
-                                [enc setBytes:&qsa length:sizeof(qsa) atIndex:0];
-                                [enc setBytes:&uqp length:sizeof(uqp) atIndex:1];
-                                [enc setBuffer:a->qsa_sel_blocks offset:0 atIndex:2];
-                                [enc setBuffer:a->qsa_union_blks offset:0 atIndex:3];
-                                [enc setBuffer:a->qsa_union_cnt offset:0 atIndex:4];
-                                [enc setBuffer:a->invalid_flag offset:128 atIndex:5];
-                                [enc dispatchThreadgroups:MTLSizeMake(num_g, 1, 1)
-                                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                            QsaRunParams uqp = qp;
+                            uqp.pad0 = sub / 4u;
+                            uqp.pad1 = union_write_half ? 1u : 0u;
+                            [enc setComputePipelineState:a->pso_qsa_union_blocks];
+                            [enc setBytes:&qsa length:sizeof(qsa) atIndex:0];
+                            [enc setBytes:&uqp length:sizeof(uqp) atIndex:1];
+                            [enc setBuffer:a->qsa_sel_blocks offset:0 atIndex:2];
+                            [enc setBuffer:a->qsa_union_blks offset:0 atIndex:3];
+                            [enc setBuffer:a->qsa_union_cnt offset:0 atIndex:4];
+                            [enc setBuffer:a->invalid_flag offset:128 atIndex:5];
+                            [enc dispatchThreadgroups:MTLSizeMake(num_g, 1, 1)
+                                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-                                [enc setComputePipelineState:a->pso_gqa_qsa_union_nax];
-                                [enc setBytes:&s length:sizeof(s) atIndex:0];
-                                [enc setBytes:&qsa length:sizeof(qsa) atIndex:1];
-                                [enc setBytes:&uqp length:sizeof(uqp) atIndex:2];
-                                [enc setBuffer:mem offset:0 atIndex:3];
-                                [enc setBuffer:a->q_h offset:0 atIndex:4];
-                                [enc setBuffer:a->qkv offset:(size_t)sub * q_row_bytes atIndex:5];
-                                [enc setBuffer:a->qsa_union_blks offset:0 atIndex:6];
-                                [enc setBuffer:a->qsa_union_cnt offset:0 atIndex:7];
-                                [enc setBuffer:a->attn_out offset:(size_t)sub * out_row_bytes atIndex:8];
-                                [enc setBuffer:a->invalid_flag offset:128 atIndex:9];
-                                [enc dispatchThreadgroups:MTLSizeMake(num_g, s.nk, 1)
-                                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                            } else {
-                                use_union = false;
-                            }
-                        }
-                        if (use_union) {
-                            // Done via 8-token union NAX!
+                            [enc setComputePipelineState:a->pso_gqa_qsa_union_nax];
+                            [enc setBytes:&s length:sizeof(s) atIndex:0];
+                            [enc setBytes:&qsa length:sizeof(qsa) atIndex:1];
+                            [enc setBytes:&uqp length:sizeof(uqp) atIndex:2];
+                            [enc setBuffer:mem offset:0 atIndex:3];
+                            [enc setBuffer:a->q_h offset:0 atIndex:4];
+                            [enc setBuffer:a->qkv offset:(size_t)sub * q_row_bytes atIndex:5];
+                            [enc setBuffer:a->qsa_union_blks offset:0 atIndex:6];
+                            [enc setBuffer:a->qsa_union_cnt offset:0 atIndex:7];
+                            [enc setBuffer:(union_write_half ? a->attn_out_h : a->attn_out)
+                                    offset:(size_t)sub * (union_write_half ? (out_row_bytes / 2u) : out_row_bytes)
+                                   atIndex:8];
+                            [enc setBuffer:a->invalid_flag offset:128 atIndex:9];
+                            [enc dispatchThreadgroups:MTLSizeMake(num_g, s.nk, 1)
+                                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                         } else if (qsa_nax_allowed && use_kv_shared && a->pso_gqa_qsa_sparse_nax != nil) {
                             [enc setComputePipelineState:a->pso_gqa_qsa_sparse_nax];
                             [enc setBytes:&s length:sizeof(s) atIndex:0];
@@ -1284,10 +1615,11 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
                 }
             }
 
-            // 3. Attention Output Projection (NAX 4-bit)
-            const Projection *o_proj = &desc->attn_jobs[s.conv ? 4 : 3];
+            // 3. Attention Output Projection (NAX 4-bit/8-bit; skip f32->half if already emitted in FP16!)
             uint32_t attn_cols = o_proj->layout.cols;
-            prefill_encode_f32_to_half_sum(enc, a, a->attn_out, 0, a->attn_out_h, 0, a->attn_out_sum, 0, m, attn_cols, 0.0f, 0u);
+            if (!attn_out_is_half) {
+                prefill_encode_f32_to_half_sum(enc, a, a->attn_out, 0, a->attn_out_h, 0, a->attn_out_sum, 0, m, attn_cols, 0.0f, 0u);
+            }
             if (!prefill_encode_proj(enc, a, o_proj, a->attn_out, 0, a->attn_out_h, 0, a->attn_out_sum, 0,
                                      a->y_slab, 0, m, error, capacity)) {
                 [enc endEncoding];
@@ -1329,12 +1661,17 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
             [enc dispatchThreadgroups:MTLSizeMake(4u * m, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
 
             size_t inj_off = off * 4 * sizeof(float);
-            if (!prefill_encode_proj(enc, a, &desc->hc_mlp[0], a->hc_norm, 0, a->hc_h, 0, a->hc_sum, 0,
-                                     a->hc_down_out, 0, m, error, capacity) ||
-                !prefill_encode_proj(enc, a, &desc->hc_mlp[2], a->hc_norm, 0, a->hc_h, 0, a->hc_sum, 0,
-                                     a->inj_all, inj_off, m, error, capacity)) {
-                [enc endEncoding];
-                return false;
+            Projection hc1_pair[2] = {desc->hc_mlp[0], desc->hc_mlp[2]};
+            id<MTLBuffer> hc1_y[2] = {a->hc_down_out, a->inj_all};
+            size_t hc1_yoff[2] = {0, inj_off};
+            if (!prefill_try_encode_multi(enc, a, hc1_pair, hc1_y, hc1_yoff, 2u, a->hc_h, 0, m)) {
+                if (!prefill_encode_proj(enc, a, &desc->hc_mlp[0], a->hc_norm, 0, a->hc_h, 0, a->hc_sum, 0,
+                                         a->hc_down_out, 0, m, error, capacity) ||
+                    !prefill_encode_proj(enc, a, &desc->hc_mlp[2], a->hc_norm, 0, a->hc_h, 0, a->hc_sum, 0,
+                                         a->inj_all, inj_off, m, error, capacity)) {
+                    [enc endEncoding];
+                    return false;
+                }
             }
             uint32_t mlp_down_dim = (uint32_t)desc->hc_mlp[0].rows;
             prefill_encode_f32_to_half_sum(enc, a, a->hc_down_out, 0, a->hc_down_h, 0, a->hc_down_sum, 0, m, mlp_down_dim,
@@ -1358,7 +1695,7 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
                 [enc setBuffer:a->invalid_flag offset:0 atIndex:8];
                 [enc setBytes:&fp length:sizeof(fp) atIndex:9];
                 [enc dispatchThreadgroups:MTLSizeMake(width / 64u, (m + 63u) / 64u, 1)
-                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 fused_hc1 = true;
             }
             if (!fused_hc1) {
@@ -1380,12 +1717,16 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
                 [enc dispatchThreadgroups:MTLSizeMake(width / 64u, m, 1)
                     threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
             }
-            if (!prefill_encode_proj(enc, a, &desc->router_jobs[0], a->x_slab, 0, a->x_mlp_h_all, xh_off, a->x_mlp_sum_all, xs_off,
-                                     a->router_logits, 0, m, error, capacity) ||
-                !prefill_encode_proj(enc, a, &desc->router_jobs[1], a->x_slab, 0, a->x_mlp_h_all, xh_off, a->x_mlp_sum_all, xs_off,
-                                     a->sh_scale_all, off * sizeof(float), m, error, capacity)) {
-                [enc endEncoding];
-                return false;
+            id<MTLBuffer> rtr_y[2] = {a->router_logits, a->sh_scale_all};
+            size_t rtr_yoff[2] = {0, off * sizeof(float)};
+            if (!prefill_try_encode_multi(enc, a, desc->router_jobs, rtr_y, rtr_yoff, 2u, a->x_mlp_h_all, xh_off, m)) {
+                if (!prefill_encode_proj(enc, a, &desc->router_jobs[0], a->x_slab, 0, a->x_mlp_h_all, xh_off, a->x_mlp_sum_all, xs_off,
+                                         a->router_logits, 0, m, error, capacity) ||
+                    !prefill_encode_proj(enc, a, &desc->router_jobs[1], a->x_slab, 0, a->x_mlp_h_all, xh_off, a->x_mlp_sum_all, xs_off,
+                                         a->sh_scale_all, off * sizeof(float), m, error, capacity)) {
+                    [enc endEncoding];
+                    return false;
+                }
             }
             struct { uint32_t width, hidden, experts, k, normalize, flags; } rs = {
                 (uint32_t)width, 0u, desc->experts, desc->top_k, desc->normalize, 0u
@@ -1405,18 +1746,107 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
         #undef SP_MARK
         if (do_sp) {
             if (desc->shape.conv) {
-                fprintf(stderr, "STAGE_PROF DELTA P=%zu: hc0=%.2f qkvzba=%.2f conv_prep=%.2f wy_prep=%.2f recur=%.2f gate=%.2f oproj=%.2f hc1_rtr=%.2f\n",
-                        P, sp_ms[0], sp_ms[1], sp_ms[2], sp_ms[3], sp_ms[4], sp_ms[5], sp_ms[6], sp_ms[7]);
+                fprintf(stderr, "STAGE_PROF DELTA P=%zu pos=%u: hc0=%.2f qkvzba=%.2f conv_prep=%.2f wy_prep=%.2f recur=%.2f gate=%.2f oproj=%.2f hc1_rtr=%.2f\n",
+                        P, desc->shape.pos, sp_ms[0], sp_ms[1], sp_ms[2], sp_ms[3], sp_ms[4], sp_ms[5], sp_ms[6], sp_ms[7]);
             } else {
-                fprintf(stderr, "STAGE_PROF GQA   P=%zu: hc0=%.2f qkv_prep=%.2f qsa_score=%.2f qsa_topk=%.2f attn=%.2f oproj=%.2f hc1_rtr=%.2f\n",
-                        P, sp_ms[0], sp_ms[1], sp_ms[2], sp_ms[3], sp_ms[4], sp_ms[6], sp_ms[7]);
+                fprintf(stderr, "STAGE_PROF GQA   P=%zu pos=%u sub=%u: hc0=%.2f qkv_prep=%.2f qsa_score=%.2f qsa_topk=%.2f attn=%.2f oproj=%.2f hc1_rtr=%.2f\n",
+                        P, desc->shape.pos, qsa_sub_chunk, sp_ms[0], sp_ms[1], sp_ms[2], sp_ms[3], sp_ms[4], sp_ms[6], sp_ms[7]);
             }
         }
 
         [enc endEncoding];
         [cmd commit];
+
+        // Queue shared expert IMMEDIATELY on the same serial queue BEFORE waiting on `cmd`,
+        // so GPU executes shared_gate_up + shared_down concurrently with CPU routing sort + MoE prep!
+        bool overlap_shared = (desc->shared_hidden > 0u && !stage_prof &&
+                               desc->shared_jobs[0].packed && desc->shared_jobs[1].packed && desc->shared_jobs[2].packed);
+        if (overlap_shared) {
+            uint32_t sh_hidden = desc->shared_hidden;
+            id<MTLDevice> dev = linear->queue.device;
+            size_t sh_slab = MIN(P, (size_t)4096u);
+            a->sh_h   = prefill_alloc(dev, a->sh_h,   sh_slab * (size_t)sh_hidden * sizeof(uint16_t), MTLResourceStorageModePrivate);
+            a->sh_sum = prefill_alloc(dev, a->sh_sum, sh_slab * ((size_t)sh_hidden / 64u) * sizeof(float), MTLResourceStorageModePrivate);
+            Slice sh_sl[3] = {0};
+            id<MTLBuffer> sh_buf[3] = {nil, nil, nil};
+            bool sh_ok = (a->sh_h != nil && a->sh_sum != nil);
+            for (int j = 0; j < 3 && sh_ok; ++j) {
+                sh_buf[j] = (__bridge id<MTLBuffer>)desc->shared_jobs[j].packed;
+                Layout sl = desc->shared_jobs[j].layout;
+                sh_ok = packed_regions(desc->shared_jobs[j].rows * sl.weight_stride,
+                                       desc->shared_jobs[j].rows * sl.param_stride,
+                                       sh_buf[j].length - desc->shared_jobs[j].packed_offset, &sh_sl[j]);
+            }
+            if (sh_ok) {
+                id<MTLCommandBuffer> scmd = sync_command_buffer(linear->queue);
+                id<MTLComputeCommandEncoder> senc = [scmd computeCommandEncoder];
+                if (scmd && senc) {
+                    size_t g_base = desc->shared_jobs[0].packed_offset;
+                    size_t u_base = desc->shared_jobs[1].packed_offset;
+                    bool sh_q8 = (desc->shared_jobs[0].layout.bits == 8u);
+                    bool enc_ok = true;
+                    for (size_t off = 0; off < P && enc_ok; off += sh_slab) {
+                        uint32_t m = (uint32_t)MIN(sh_slab, P - off);
+                        size_t xh_off = off * width * sizeof(uint16_t);
+                        size_t xs_off = off * (width / 64u) * sizeof(float);
+                        PrefillGemmParams gp = {m, sh_hidden, (uint32_t)width, 0u};
+                        [senc setComputePipelineState:sh_q8 ? a->pso_shared_gate_up_q8 : a->pso_shared_gate_up_u4];
+                        [senc setBuffer:a->x_mlp_h_all offset:xh_off atIndex:0];
+                        [senc setBuffer:a->x_mlp_sum_all offset:xs_off atIndex:1];
+                        [senc setBuffer:sh_buf[0] offset:g_base + sh_sl[0].weights atIndex:2];
+                        [senc setBuffer:sh_buf[0] offset:g_base + sh_sl[0].scales atIndex:3];
+                        [senc setBuffer:sh_buf[0] offset:g_base + sh_sl[0].biases atIndex:4];
+                        [senc setBuffer:sh_buf[1] offset:u_base + sh_sl[1].weights atIndex:5];
+                        [senc setBuffer:sh_buf[1] offset:u_base + sh_sl[1].scales atIndex:6];
+                        [senc setBuffer:sh_buf[1] offset:u_base + sh_sl[1].biases atIndex:7];
+                        [senc setBuffer:a->sh_h offset:0 atIndex:8];
+                        [senc setBuffer:a->sh_sum offset:0 atIndex:9];
+                        [senc setBytes:&gp length:sizeof(gp) atIndex:10];
+                        [senc dispatchThreadgroups:MTLSizeMake((sh_hidden + 63u) / 64u, (m + 63u) / 64u, 1)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        size_t acc_off = off * width * sizeof(float);
+                        enc_ok = prefill_encode_proj(senc, a, &desc->shared_jobs[2], a->sh_h, 0, a->sh_h, 0, a->sh_sum, 0,
+                                                     a->accum, acc_off, m, error, capacity);
+                    }
+                    [senc endEncoding];
+                    if (enc_ok) {
+                        [scmd commit];
+                        a->pending_shared_cmd = scmd;
+                    }
+                }
+            }
+        }
+
+        // Flush pending Metal 4 residency additions without submitting extra Metal 4
+        // compute dispatches mid-prefill (avoids Metal 3 / Metal 4 GPU queue switching;
+        // emlx_prefill_finish wakes m4->q4 once at the end of prefill).
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+        if (linear->mtl4) {
+            if (@available(macOS 26.0, *)) {
+                (void)mtl4_flush_residency((EmlxMtl4State *)linear->mtl4);
+            }
+        }
+#endif
+
         [cmd waitUntilCompleted];
         linear->waits += 1;
+
+        // Previous async MoE CB ran ahead of `cmd` on the same serial queue, so it is now guaranteed done!
+        if (a->pending_moe_cmd) {
+            id<MTLCommandBuffer> pcmd = a->pending_moe_cmd;
+            a->pending_moe_cmd = nil;
+            if (pcmd.status != MTLCommandBufferStatusCompleted) {
+                [pcmd waitUntilCompleted];
+            }
+            if (pcmd.status != MTLCommandBufferStatusCompleted) {
+                if (mem != old_mem) prefill_pool_recycle(linear, mem);
+                if (has_qsa && qsa_raw_mem != old_qsa_raw) prefill_pool_recycle(linear, qsa_raw_mem);
+                if (has_qsa && qsa_blk_mem != old_qsa_blk) prefill_pool_recycle(linear, qsa_blk_mem);
+                if (desc->ple && ple_ring != old_ple_ring) prefill_pool_recycle(linear, ple_ring);
+                report(error, capacity, pcmd.error.localizedDescription ?: @"Prefill MoE execution failed");
+                return false;
+            }
+        }
 
         if (cmd.status != MTLCommandBufferStatusCompleted || *(uint32_t *)a->invalid_flag.contents != 0) {
             if (mem != old_mem) prefill_pool_recycle(linear, mem);
@@ -1457,6 +1887,21 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
             }
             *desc->ple->ring_state = (__bridge_retained void *)ple_ring;
         }
+        // Mark newly committed state buffers for Metal 4 residency (flushed asynchronously
+        // overlapped with the next layer's GPU pre-MoE or final async MoE).
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+        if (linear->mtl4) {
+            if (@available(macOS 26.0, *)) {
+                EmlxMtl4State *m4 = (EmlxMtl4State *)linear->mtl4;
+                if (mem) (void)mtl4_ensure_resident(m4, mem);
+                if (has_qsa) {
+                    if (qsa_raw_mem) (void)mtl4_ensure_resident(m4, qsa_raw_mem);
+                    if (qsa_blk_mem) (void)mtl4_ensure_resident(m4, qsa_blk_mem);
+                }
+                if (desc->ple && ple_ring) (void)mtl4_ensure_resident(m4, ple_ring);
+            }
+        }
+#endif
         if (desc->qk_slot) *desc->qk_slot = qk_slot;
         memcpy(out_top_ids, a->top_ids_all.contents, P * (size_t)desc->top_k * sizeof(uint32_t));
         memcpy(out_top_wts, a->top_wts_all.contents, P * (size_t)desc->top_k * sizeof(float));
@@ -1472,18 +1917,50 @@ bool emlx_prefill_layer_moe(void *handle, const PrefillMoeDesc *desc, char *erro
         EmlxLinear *linear = (__bridge EmlxLinear *)handle;
         EmlxPrefillArena *a = (EmlxPrefillArena *)linear->prefill_arena;
         if (!a || !a->cur_p) { report(error, capacity, @"Prefill arena not initialized"); return false; }
+        bool shared_overlapped = ((desc->flags & 1u) != 0u && a->pending_shared_cmd != nil);
+        // Do NOT drain pending_shared_cmd here — it is running concurrently on GPU right now
+        // ahead of our new MoE command buffer on the exact same serial queue!
+        id<MTLCommandBuffer> keep_shared = a->pending_shared_cmd;
+        a->pending_shared_cmd = nil;
+        if (!prefill_drain_pending_moe(linear, a, error, capacity)) {
+            if (keep_shared) [keep_shared waitUntilCompleted];
+            return false;
+        }
+        a->pending_shared_cmd = keep_shared;
         size_t P = a->cur_p;
         uint32_t width = desc->width;
         uint32_t hidden = desc->hidden;
         uint32_t k = desc->top_k;
+        id<MTLDevice> dev = linear->queue.device;
 
-        // Ensure hidden-sized buffers are big enough if hidden > 1024
-        if (hidden > 1024u) {
-            id<MTLDevice> dev = linear->queue.device;
-            a->sh_h      = prefill_alloc(dev, a->sh_h,      PrefillSlabMax * (size_t)hidden * sizeof(uint16_t), MTLResourceStorageModePrivate);
-            a->sh_sum    = prefill_alloc(dev, a->sh_sum,    PrefillSlabMax * ((size_t)hidden / 64u) * sizeof(float), MTLResourceStorageModePrivate);
-            a->moe_h     = prefill_alloc(dev, a->moe_h,     PrefillMaxSlots * (size_t)hidden * sizeof(uint16_t), MTLResourceStorageModePrivate);
-            a->moe_h_sum = prefill_alloc(dev, a->moe_h_sum, PrefillMaxSlots * ((size_t)hidden / 64u) * sizeof(float), MTLResourceStorageModePrivate);
+        // Validate wave capacities and compute total/max slots BEFORE allocating buffers.
+        size_t sum_tiles = 0, sum_slots = 0, max_wave_slots = 0;
+        size_t first_nonempty_w = SIZE_MAX, last_nonempty_w = SIZE_MAX;
+        const PrefillMoeWave *first_wv = NULL;
+        for (size_t w = 0; w < desc->num_waves; ++w) {
+            const PrefillMoeWave *wv = &desc->waves[w];
+            if (wv->num_tiles == 0 || wv->total_slots == 0) continue;
+            if (wv->total_slots > PrefillMaxSlots) {
+                report(error, capacity, @"Prefill MoE wave exceeds slot capacity");
+                return false;
+            }
+            if (!first_wv) { first_wv = wv; first_nonempty_w = w; }
+            last_nonempty_w = w;
+            sum_tiles += wv->num_tiles;
+            sum_slots += wv->total_slots;
+            if (wv->total_slots > max_wave_slots) max_wave_slots = wv->total_slots;
+        }
+
+        // Grow wave scratch buffers lazily to max_wave_slots (up to PrefillMaxSlots = 32768).
+        size_t sh_slab = MIN(P, (size_t)4096u);
+        a->sh_h   = prefill_alloc(dev, a->sh_h,   sh_slab * (size_t)hidden * sizeof(uint16_t), MTLResourceStorageModePrivate);
+        a->sh_sum = prefill_alloc(dev, a->sh_sum, sh_slab * ((size_t)hidden / 64u) * sizeof(float), MTLResourceStorageModePrivate);
+        if (max_wave_slots > 0) {
+            a->moe_x_h   = prefill_alloc(dev, a->moe_x_h,   max_wave_slots * (size_t)width * sizeof(uint16_t), MTLResourceStorageModePrivate);
+            a->moe_x_sum = prefill_alloc(dev, a->moe_x_sum, max_wave_slots * ((size_t)width / 64u) * sizeof(float), MTLResourceStorageModePrivate);
+            a->moe_h     = prefill_alloc(dev, a->moe_h,     max_wave_slots * (size_t)hidden * sizeof(uint16_t), MTLResourceStorageModePrivate);
+            a->moe_h_sum = prefill_alloc(dev, a->moe_h_sum, max_wave_slots * ((size_t)hidden / 64u) * sizeof(float), MTLResourceStorageModePrivate);
+            a->moe_out   = prefill_alloc(dev, a->moe_out,   max_wave_slots * (size_t)width * sizeof(uint16_t), MTLResourceStorageModePrivate);
         }
 
         // Validate shared expert packed layouts
@@ -1504,18 +1981,36 @@ bool emlx_prefill_layer_moe(void *handle, const PrefillMoeDesc *desc, char *erro
             }
         }
 
-        // 1. Optional shared expert across all P tokens -> initializes accum[0..P, width]!
+        // 1. Optional shared expert across all P tokens -> writes directly into accum[0..P, width]!
+        //    Wave 0 of prefill_moe_wave_add multiplies accum by sh_scale in-place (zero scale_init pass!).
+        bool moe_sp = (getenv("EMLX_PREFILL_STAGE_PROF") != NULL && P >= 3000);
+        static size_t moe_sp_seen = 0;
+        bool do_msp = false;
+        if (moe_sp && moe_sp_seen != P) { do_msp = true; moe_sp_seen = P; }
+        double msp_ms[6] = {0}; // 0=shared, 1=gather, 2=gate_up, 3=down, 4=wave_add
+        #define MSP_MARK(slot) do { \
+            if (do_msp) { \
+                [enc endEncoding]; [cmd commit]; [cmd waitUntilCompleted]; \
+                msp_ms[slot] += (cmd.GPUEndTime - cmd.GPUStartTime) * 1000.0; \
+                cmd = sync_command_buffer(linear->queue); enc = [cmd computeCommandEncoder]; \
+                if (first_wv) { for (size_t si = 0; si < first_wv->slab_count; ++si) { id<MTLResource> r = (__bridge id<MTLResource>)first_wv->slabs[si]; if (r) [enc useResource:r usage:MTLResourceUsageRead]; } } \
+            } \
+        } while (0)
         id<MTLCommandBuffer> cmd = sync_command_buffer(linear->queue);
         if (!cmd) { report(error, capacity, @"Could not create prefill MoE command buffer"); return false; }
-        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        id<MTLComputeCommandEncoder> enc = do_msp
+            ? [cmd computeCommandEncoder]
+            : [cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         if (!enc) { report(error, capacity, @"Could not create prefill MoE compute encoder"); return false; }
+        bool is_conc = (enc.dispatchType == MTLDispatchTypeConcurrent);
 
-        if (desc->flags & 1u) {
+        if ((desc->flags & 1u) && !shared_overlapped) {
             size_t g_base = desc->shared_jobs[0].packed_offset;
             size_t u_base = desc->shared_jobs[1].packed_offset;
             bool sh_q8 = (desc->shared_jobs[0].layout.bits == 8u);
-            for (size_t off = 0; off < P; off += PrefillSlabMax) {
-                uint32_t m = (uint32_t)MIN((size_t)PrefillSlabMax, P - off);
+            for (size_t off = 0; off < P; off += sh_slab) {
+                if (is_conc && off > 0) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                uint32_t m = (uint32_t)MIN(sh_slab, P - off);
                 size_t xh_off = off * (size_t)width * sizeof(uint16_t);
                 size_t xs_off = off * ((size_t)width / 64u) * sizeof(float);
                 PrefillGemmParams gp = {m, hidden, width, 0u};
@@ -1533,42 +2028,43 @@ bool emlx_prefill_layer_moe(void *handle, const PrefillMoeDesc *desc, char *erro
                 [enc setBytes:&gp length:sizeof(gp) atIndex:10];
                 [enc dispatchThreadgroups:MTLSizeMake((hidden + 63u) / 64u, (m + 63u) / 64u, 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                if (is_conc) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
+                size_t acc_off = off * (size_t)width * sizeof(float);
                 if (!prefill_encode_proj(enc, a, &desc->shared_jobs[2], a->sh_h, 0, a->sh_h, 0, a->sh_sum, 0,
-                                         a->y_slab, 0, m, error, capacity)) {
+                                         a->accum, acc_off, m, error, capacity)) {
                     [enc endEncoding];
                     return false;
                 }
-                uint32_t sp[3] = {m, width, (uint32_t)off};
+            }
+            if (is_conc) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            if (sum_slots == 0) {
+                // Degenerate empty-routed fallback: scale accum in-place.
+                uint32_t sp[3] = {(uint32_t)P, width, 0u};
                 [enc setComputePipelineState:a->pso_scale_init];
                 [enc setBuffer:a->accum offset:0 atIndex:0];
-                [enc setBuffer:a->y_slab offset:0 atIndex:1];
+                [enc setBuffer:a->accum offset:0 atIndex:1];
                 [enc setBuffer:a->sh_scale_all offset:0 atIndex:2];
                 [enc setBytes:sp length:sizeof(sp) atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake((width + 255u) / 256u, m, 1)
+                [enc dispatchThreadgroups:MTLSizeMake((width + 255u) / 256u, P, 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
+            MSP_MARK(0);
+        } else if ((desc->flags & 1u) && shared_overlapped && sum_slots == 0) {
+            uint32_t sp[3] = {(uint32_t)P, width, 0u};
+            [enc setComputePipelineState:a->pso_scale_init];
+            [enc setBuffer:a->accum offset:0 atIndex:0];
+            [enc setBuffer:a->accum offset:0 atIndex:1];
+            [enc setBuffer:a->sh_scale_all offset:0 atIndex:2];
+            [enc setBytes:sp length:sizeof(sp) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake((width + 255u) / 256u, P, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         }
 
-        // 2. Routed expert waves (each wave <= PrefillMaxSlots = 4096 slots).
+        // 2. Routed expert waves (each wave <= PrefillMaxSlots = 32768 slots, FP16 moe_out!).
         // Upload all waves' tiny metadata once before encoding so EVERY wave runs
         // inside the SAME command buffer with ZERO inter-wave CPU/GPU waits!
-        size_t sum_tiles = 0, sum_slots = 0;
-        const PrefillMoeWave *first_wv = NULL;
-        for (size_t w = 0; w < desc->num_waves; ++w) {
-            const PrefillMoeWave *wv = &desc->waves[w];
-            if (wv->num_tiles == 0 || wv->total_slots == 0) continue;
-            if (wv->total_slots > PrefillMaxSlots) {
-                [enc endEncoding];
-                report(error, capacity, @"Prefill MoE wave exceeds slot capacity");
-                return false;
-            }
-            if (!first_wv) first_wv = wv;
-            sum_tiles += wv->num_tiles;
-            sum_slots += wv->total_slots;
-        }
         if (first_wv && sum_tiles > 0 && sum_slots > 0) {
-            id<MTLDevice> dev = linear->queue.device;
             a->moe_tiles      = prefill_alloc(dev, a->moe_tiles,      sum_tiles * sizeof(PrefillMoeTile), MTLResourceStorageModeShared);
             a->moe_sorted_tok = prefill_alloc(dev, a->moe_sorted_tok, sum_slots * sizeof(uint32_t),       MTLResourceStorageModeShared);
             a->moe_sorted_wt  = prefill_alloc(dev, a->moe_sorted_wt,  sum_slots * sizeof(float),          MTLResourceStorageModeShared);
@@ -1632,6 +2128,7 @@ bool emlx_prefill_layer_moe(void *handle, const PrefillMoeDesc *desc, char *erro
                 if (wv->num_tiles == 0 || wv->total_slots == 0) continue;
                 size_t slots_byte_off = (size_t)slot_off * sizeof(uint32_t);
 
+                if (is_conc && w > first_nonempty_w) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
                 uint32_t gdims[2] = {wv->total_slots, width};
                 [enc setComputePipelineState:a->pso_moe_gather_x];
                 [enc setBuffer:a->x_mlp_h_all offset:0 atIndex:0];
@@ -1642,6 +2139,8 @@ bool emlx_prefill_layer_moe(void *handle, const PrefillMoeDesc *desc, char *erro
                 [enc setBytes:gdims length:sizeof(gdims) atIndex:5];
                 [enc dispatchThreadgroups:MTLSizeMake(wv->total_slots, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                if (is_conc) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                MSP_MARK(1);
 
                 if (use_buckets) {
                     uint32_t counts[3] = {w_b16[w], w_b32[w], w_b64[w]};
@@ -1663,6 +2162,8 @@ bool emlx_prefill_layer_moe(void *handle, const PrefillMoeDesc *desc, char *erro
                         [enc dispatchThreadgroups:MTLSizeMake((hidden + 63u) / 64u, counts[b], 1)
                             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     }
+                    if (is_conc) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    MSP_MARK(2);
                     for (int b = 0; b < 3; ++b) {
                         if (counts[b] == 0u) continue;
                         PrefillMoeParams mp = {width, hidden, counts[b], k};
@@ -1677,6 +2178,8 @@ bool emlx_prefill_layer_moe(void *handle, const PrefillMoeDesc *desc, char *erro
                         [enc dispatchThreadgroups:MTLSizeMake((width + 63u) / 64u, counts[b], 1)
                             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     }
+                    if (is_conc) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    MSP_MARK(3);
                 } else {
                     PrefillMoeParams mp = {width, hidden, wv->num_tiles, k};
                     size_t tiles_byte_off = (size_t)tile_off * sizeof(PrefillMoeTile);
@@ -1690,6 +2193,8 @@ bool emlx_prefill_layer_moe(void *handle, const PrefillMoeDesc *desc, char *erro
                     [enc setBytes:&mp length:sizeof(mp) atIndex:6];
                     [enc dispatchThreadgroups:MTLSizeMake((hidden + 63u) / 64u, wv->num_tiles, 1)
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    if (is_conc) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    MSP_MARK(2);
 
                     [enc setComputePipelineState:pso_dn64];
                     [enc setBuffer:a->moe_h offset:0 atIndex:0];
@@ -1700,10 +2205,14 @@ bool emlx_prefill_layer_moe(void *handle, const PrefillMoeDesc *desc, char *erro
                     [enc setBytes:&mp length:sizeof(mp) atIndex:5];
                     [enc dispatchThreadgroups:MTLSizeMake((width + 63u) / 64u, wv->num_tiles, 1)
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    if (is_conc) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    MSP_MARK(3);
                 }
 
-                struct { uint32_t P, width, k, slot_base, slot_end; } wp = {
-                    (uint32_t)P, width, k, slot_off, slot_off + wv->total_slots
+                uint32_t w_flags = ((w == first_nonempty_w && (desc->flags & 1u)) ? 1u : 0u)
+                                 | ((w == last_nonempty_w && (desc->flags & 2u)) ? 2u : 0u);
+                struct { uint32_t P, width, k, slot_base, slot_end, flags; } wp = {
+                    (uint32_t)P, width, k, slot_off, slot_off + wv->total_slots, w_flags
                 };
                 [enc setComputePipelineState:a->pso_moe_wave_add];
                 [enc setBuffer:a->accum offset:0 atIndex:0];
@@ -1711,15 +2220,17 @@ bool emlx_prefill_layer_moe(void *handle, const PrefillMoeDesc *desc, char *erro
                 [enc setBuffer:a->moe_tok_slots offset:0 atIndex:2];
                 [enc setBuffer:a->moe_sorted_wt offset:0 atIndex:3];
                 [enc setBytes:&wp length:sizeof(wp) atIndex:4];
+                [enc setBuffer:a->res_all offset:0 atIndex:5];
+                [enc setBuffer:a->sh_scale_all offset:0 atIndex:6];
+                [enc setBuffer:a->inj_all offset:0 atIndex:7];
                 [enc dispatchThreadgroups:MTLSizeMake(P, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                MSP_MARK(4);
 
                 tile_off += wv->num_tiles;
                 slot_off += wv->total_slots;
             }
-        }
-
-        // 3. Optional final inject of accumulated MoE output back into 4-stream residual!
-        if (desc->flags & 2u) {
+        } else if (desc->flags & 2u) {
+            // Fallback inject when no routed slots were present in this group.
             uint32_t ip[2] = {(uint32_t)P, width};
             [enc setComputePipelineState:a->pso_accum_inject];
             [enc setBuffer:a->res_all offset:0 atIndex:0];
@@ -1728,9 +2239,21 @@ bool emlx_prefill_layer_moe(void *handle, const PrefillMoeDesc *desc, char *erro
             [enc setBytes:ip length:sizeof(ip) atIndex:3];
             [enc dispatchThreadgroups:MTLSizeMake(P, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         }
+        #undef MSP_MARK
+        if (do_msp) {
+            fprintf(stderr, "STAGE_PROF MOE   P=%zu waves=%zu tiles=%zu slots=%zu: shared=%.2f gather=%.2f gate_up=%.2f down=%.2f wave_add=%.2f (sum=%.2f)\n",
+                    P, desc->num_waves, sum_tiles, sum_slots, msp_ms[0], msp_ms[1], msp_ms[2], msp_ms[3], msp_ms[4],
+                    msp_ms[0]+msp_ms[1]+msp_ms[2]+msp_ms[3]+msp_ms[4]);
+        }
 
         [enc endEncoding];
         [cmd commit];
+        bool can_async = ((desc->flags & 2u) != 0u) && (getenv("EMLX_PREFILL_SYNC_MOE") == NULL);
+        if (can_async) {
+            // Overlap GPU MoE execution with next layer's CPU pre-MoE prep on the same serial queue!
+            a->pending_moe_cmd = cmd;
+            return true;
+        }
         [cmd waitUntilCompleted];
         linear->waits += 1;
         if (cmd.status != MTLCommandBufferStatusCompleted) {
@@ -1750,6 +2273,16 @@ bool emlx_prefill_finish(void *handle, const PrefillFinalDesc *desc, float *out_
             report(error, capacity, @"Invalid prefill finish range");
             return false;
         }
+        // Flush & prime any remaining Metal 4 residency entries (e.g., final layer GQA/QSA state)
+        // overlapped with layer 39's async MoE execution before draining pending_moe_cmd!
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+        if (linear->mtl4) {
+            if (@available(macOS 26.0, *)) {
+                mtl4_prime_residency((EmlxMtl4State *)linear->mtl4, true);
+            }
+        }
+#endif
+        if (!prefill_drain_pending_moe(linear, a, error, capacity)) return false;
         size_t width = a->width;
         size_t ch = 4 * width;
         id<MTLBuffer> norm_buf = (__bridge id<MTLBuffer>)desc->norm_buf;
@@ -1760,10 +2293,11 @@ bool emlx_prefill_finish(void *handle, const PrefillFinalDesc *desc, float *out_
         id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
         if (!cmd || !enc) { report(error, capacity, @"Could not create prefill finish encoder"); return false; }
 
-        // Process requested tail tokens in <= 512-token slabs.
+        // Process requested tail tokens in <= slab_cap slabs.
         size_t out_cursor = 0;
-        for (uint32_t rel = 0; rel < desc->count; rel += PrefillSlabMax) {
-            uint32_t m = MIN((uint32_t)PrefillSlabMax, desc->count - rel);
+        uint32_t fin_slab = (uint32_t)a->slab_cap;
+        for (uint32_t rel = 0; rel < desc->count; rel += fin_slab) {
+            uint32_t m = MIN(fin_slab, desc->count - rel);
             size_t res_off = (size_t)(desc->start_tok + rel) * ch * sizeof(float);
             PrefillHcShape hc = {(uint32_t)width, 0u, desc->eps};
             [enc setComputePipelineState:a->pso_hc_norm_2048];

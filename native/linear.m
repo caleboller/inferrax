@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <fcntl.h>
 #include <arm_neon.h>
 #include <mach/mach.h>
 #include <stdbool.h>
@@ -39,14 +40,35 @@ typedef struct {
     size_t offset, bytes;
 } ResultCopy;
 
+typedef struct {
+    uint32_t enabled;
+    uint32_t count;
+    uint32_t n_branches;
+    uint32_t pad;
+    int8_t parent[16];
+    uint8_t depth[16];
+    uint16_t anc_mask[16];
+    uint8_t branch_len[16];
+    uint8_t branch_fork[16];
+    uint8_t branch_nodes[16][16];
+} TreeMeta;
+
+typedef struct {
+    uint32_t keep;
+    uint32_t has_src;
+    uint32_t src_qk_slot;
+    uint32_t base_pos;
+    uint32_t path[16];
+} TreeAcceptPath;
+
 enum { SimdWidth = 32, ApplyBatchBytes = 32 * 1024 * 1024, BatchBytes = 64 * 1024 * 1024, BufferAlignment = 256 };
 enum { Dense, Affine, SwiGlu, ExpertGrid, DeltaConv, DeltaPrepare, DeltaUpdate, DeltaGate,
        DeltaConvPrepare, DeltaUpdateGate, DeltaAllPair, DeltaAllHead, DeltaAllHead1,
-       GqaPrepare, GqaScores, GqaSoftmax, GqaMix, GqaFused, GqaFused512, GqaFlash, GqaFlashSplit, GqaFlashSplit2, GqaFlashSplit3, GqaFlashSplit4, GqaFlashSplitH1, GqaFlashSplitH2, GqaFlashSplitH3, GqaFlashSplitH4, GqaFlashReduce, GqaAll1, HcNorm, HcNorm2048, HcNorm2048Moe, HcMix, AffineTile,
+       GqaPrepare, GqaScores, GqaSoftmax, GqaMix, GqaFused, GqaFused512, GqaFlash, GqaFlashSplit, GqaFlashSplit2, GqaFlashSplit3, GqaFlashSplit4, GqaFlashSplitH1, GqaFlashSplitH2, GqaFlashSplitH3, GqaFlashSplitH4, GqaFlashSplitSram, GqaFlashReduce, GqaAll1, HcNorm, HcNorm2048, HcNorm2048Moe, HcMix, AffineTile,
        ResidentSelect, ResidentSelect256, ResidentSelectMatch256, ResidentExpert, ResidentCombine, ResidentDownCombine,
-       ResidentMatch, ResidentPairedGateUp, ResidentPairedGateUp4, ResidentPairedDown, ResidentPairedDownR4, ResidentSharedGateUp, ResidentSharedGateUpK2, ResidentSharedGateUpK4, ResidentSharedGateUpQ8, ResidentGateUpFlex, ResidentDownFlex, GreedyTiles, DeltaRepairKernel,
+       ResidentMatch, ResidentPairedGateUp, ResidentPairedGateUp4, ResidentPairedGateUpLo, ResidentPairedGateUpMid, ResidentPairedGateUpHi, ResidentPairedDown, ResidentPairedDownR4, ResidentPairedDownLo, ResidentPairedDownMid, ResidentPairedDownHi, ResidentSharedGateUp, ResidentSharedGateUpK2, ResidentSharedGateUpK4, ResidentSharedGateUpQ8, ResidentGateUpFlex, ResidentDownFlex, GreedyTiles, DeltaRepairKernel,
        PleGateNorm, PleConvAdd,
-       DFlashNorm, DFlashConv, DFlashConvResNorm, DFlashCtxKv, DFlashAttn, DFlashAttn128, DFlashAttn128Q4, DFlashTopkTiles, DFlashTopkMerge,
+       DFlashNorm, DFlashConv, DFlashConvResNorm, DFlashCtxKv, DFlashAttn, DFlashAttn128, DFlashAttn128Q4, DFlashAttn128BlkSplit, DFlashAttn128BlkReduce, DFlashTopkTiles, DFlashTopkMerge,
        AffineLanesK8,
        AffineMultiK8R1,
        AffineByteK8,
@@ -54,26 +76,41 @@ enum { Dense, Affine, SwiGlu, ExpertGrid, DeltaConv, DeltaPrepare, DeltaUpdate, 
        QsaPoolBlocks,
        QsaScoreBlocks,
        QsaTopkBlocks,
+       QsaUnionVerifyBlocks,
        GqaQsaSparseAttn,
        GqaQsaSparseKv,
        GqaQsaSparseSplit,
+       GqaQsaSparseSplitMulti,
+       GqaQsaSparseSplitSram,
        GqaPrepareMrope,
        QsaPrepareQkMrope,
        QsaPoolBlocksMrope,
+       DeltaConvTree,
+       DeltaUpdateTree,
+       DeltaAllHeadTree,
+       GqaPrepareTree,
+       QsaPrepareQkTree,
+       GqaTreeAttn,
+       GqaTreeCompact,
+       PleConvAddTree,
+       PleTreeCompact,
+       HcUpMix16,
        HcUpMix,
        AffineLanes = HcUpMix + 8,
        AffineLanesK4 = AffineLanes + 12,
        AffinePairs = AffineLanesK4 + 8,
-       AffinePairsK4 = AffinePairs + 8,
+       AffinePairsHalf = AffinePairs + 8,
+       AffinePairsK4 = AffinePairsHalf + 8,
        AffineQuadsK4 = AffinePairsK4 + 8,
        AffineQuads = AffineQuadsK4 + 8,
        AffineMultiPairs = AffineQuads + 8,
-       AffineMultiQuads = AffineMultiPairs + 8,
+       AffineMultiPairsHalf = AffineMultiPairs + 8,
+       AffineMultiQuads = AffineMultiPairsHalf + 8,
        AffineMultiK4 = AffineMultiQuads + 8,
        AffineMultiK4R2 = AffineMultiK4 + 8,
        AffineMultiK8R2 = AffineMultiK4R2 + 8,
-       AffineMultiK8R4 = AffineMultiK8R2 + 8,
-       AffineByte = AffineMultiK8R4 + 8,
+       AffineMultiK8Half = AffineMultiK8R2 + 8,
+       AffineByte = AffineMultiK8Half + 8,
        AffineBytePairs = AffineByte + 8,
        AffineByteK4 = AffineBytePairs + 8,
        Affine3Bit = AffineByteK4 + 8,
@@ -131,6 +168,8 @@ static void report(char *error, size_t capacity, NSString *message) {
     uint32_t act_quant; // 0=Off, 1=Auto, 2=Int8, 3=Fp8, 4=MxFp4
     bool has_metal40;
     bool has_metal41;
+    bool has_native_nax;
+    bool has_macos_27_3;
     EmlxPrivPool *priv_pool;
     id<MTLComputePipelineState> pipelines[PipelineCount];
     id<MTLComputePipelineState> u4_nax_128;
@@ -140,9 +179,16 @@ static void report(char *error, size_t capacity, NSString *message) {
     id<MTLComputePipelineState> u4_nax_multi_64;
     id<MTLComputePipelineState> u4_nax_multi_reduce;
     id<MTLComputePipelineState> u4_nax_half_128;
-    id<MTLComputePipelineState> u4_nax_prep_x;
-    id<MTLComputePipelineState> u4_nax_dev_32;
-    id<MTLComputePipelineState> u4_nax_multi_dev_32;
+    id<MTLComputePipelineState> u4_nax_xsum_h;
+    id<MTLComputePipelineState> u4_nax_half_128_xsum;
+    id<MTLComputePipelineState> u4_nax_multi_half_128_xsum;
+    id<MTLComputePipelineState> u4_nax_prep_x_f16;
+    id<MTLComputePipelineState> u4_nax_multi_f16_64;
+    id<MTLComputePipelineState> u4_nax_f16_64;
+    id<MTLComputePipelineState> u4_nax_inline_f16_128;
+    id<MTLComputePipelineState> qsa_score_blocks_nax;
+    id<MTLComputePipelineState> gqa_qsa_sparse_split_nax;
+    id<MTLComputePipelineState> resident_down_nax;
     id<MTLBuffer> nax_scratch;
     id<MTLBuffer> quant_scratch;
     id<MTLBuffer> qsa_scores;
@@ -229,6 +275,18 @@ void *emlx_linear_create(const char *shader_source, char *error, size_t capacity
         linear->act_quant = 1u; // Auto
         linear->has_metal40 = false;
         linear->has_metal41 = false;
+        NSOperatingSystemVersion os = NSProcessInfo.processInfo.operatingSystemVersion;
+        linear->has_macos_27_3 = (os.majorVersion > 27) || (os.majorVersion == 27 && os.minorVersion >= 3);
+        bool native_nax = false;
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+        if (@available(macOS 26.0, *)) {
+            native_nax = [device supportsFamily:MTLGPUFamilyApple10];
+        }
+#endif
+        const char *force_nax = getenv("EMLX_FORCE_NATIVE_NAX");
+        if (force_nax && force_nax[0] == '0') native_nax = false;
+        else if (force_nax && force_nax[0] == '1') native_nax = true;
+        linear->has_native_nax = native_nax;
         linear->priv_pool = [EmlxPrivPool new];
         linear->priv_pool->bufs = [NSMutableArray array];
         NSString *source = [NSString stringWithUTF8String:shader_source];
@@ -283,29 +341,34 @@ void *emlx_linear_create(const char *shader_source, char *error, size_t capacity
         NSString *names[] = {@"dense_gemv", @"affine_gemv", @"swiglu", @"expert_grid", @"delta_conv", @"delta_prepare",
                              @"delta_update", @"delta_gate", @"delta_conv_prepare", @"delta_update_gate", @"delta_all_pair", @"delta_all_head", @"delta_all_head_1",
                              @"gqa_prepare", @"gqa_scores",
-                             @"gqa_softmax", @"gqa_mix", @"gqa_fused", @"gqa_fused512", @"gqa_flash", @"gqa_flash_split", @"gqa_flash_split_2", @"gqa_flash_split_3", @"gqa_flash_split_4", @"gqa_flash_split_h1", @"gqa_flash_split_h2", @"gqa_flash_split_h3", @"gqa_flash_split_h4", @"gqa_flash_reduce", @"gqa_all_1", @"hc_norm", @"hc_norm_2048", @"hc_norm_2048_moe", @"hc_mix", @"affine_tile",
+                             @"gqa_softmax", @"gqa_mix", @"gqa_fused", @"gqa_fused512", @"gqa_flash", @"gqa_flash_split", @"gqa_flash_split_2", @"gqa_flash_split_3", @"gqa_flash_split_4", @"gqa_flash_split_h1", @"gqa_flash_split_h2", @"gqa_flash_split_h3", @"gqa_flash_split_h4", @"gqa_flash_split_sram", @"gqa_flash_reduce", @"gqa_all_1", @"hc_norm", @"hc_norm_2048", @"hc_norm_2048_moe", @"hc_mix", @"affine_tile",
                              @"resident_select", @"resident_select_256", @"resident_select_match_256", @"resident_expert", @"resident_combine", @"resident_down_combine",
-                             @"resident_match", @"resident_paired_gate_up", @"resident_paired_gate_up_4", @"resident_paired_down", @"resident_paired_down_r4", @"resident_shared_gate_up", @"resident_shared_gate_up_k2", @"resident_shared_gate_up_k4", @"resident_shared_gate_up_q8", @"resident_gate_up_flex", @"resident_down_flex", @"greedy_tiles", @"delta_repair",
+                             @"resident_match", @"resident_paired_gate_up", @"resident_paired_gate_up_4", @"resident_paired_gate_up_lo", @"resident_paired_gate_up_mid", @"resident_paired_gate_up_hi", @"resident_paired_down", @"resident_paired_down_r4", @"resident_paired_down_lo", @"resident_paired_down_mid", @"resident_paired_down_hi", @"resident_shared_gate_up", @"resident_shared_gate_up_k2", @"resident_shared_gate_up_k4", @"resident_shared_gate_up_q8", @"resident_gate_up_flex", @"resident_down_flex", @"greedy_tiles", @"delta_repair",
                              @"ple_gate_norm", @"ple_conv_add",
                              @"dflash_rms_norm", @"dflash_conv", @"dflash_conv_res_norm", @"dflash_ctx_kv_write",
-                             @"dflash_attn", @"dflash_attn_128", @"dflash_attn_128_q4", @"dflash_topk_tiles", @"dflash_topk_merge",
+                             @"dflash_attn", @"dflash_attn_128", @"dflash_attn_128_q4", @"dflash_attn_128_blk_split", @"dflash_attn_128_blk_reduce", @"dflash_topk_tiles", @"dflash_topk_merge",
                              @"affine_lanes_k8", @"affine_multi_k8_r1", @"affine_byte_k8",
-                             @"qsa_prepare_qk", @"qsa_pool_blocks", @"qsa_score_blocks", @"qsa_topk_blocks", @"gqa_qsa_sparse_attn", @"gqa_qsa_sparse_kv", @"gqa_qsa_sparse_split",
-                             @"gqa_prepare_mrope", @"qsa_prepare_qk_mrope", @"qsa_pool_blocks_mrope"};
+                             @"qsa_prepare_qk", @"qsa_pool_blocks", @"qsa_score_blocks", @"qsa_topk_blocks", @"qsa_union_verify_blocks", @"gqa_qsa_sparse_attn", @"gqa_qsa_sparse_kv", @"gqa_qsa_sparse_split", @"gqa_qsa_sparse_split_multi", @"gqa_qsa_sparse_split_sram",
+                             @"gqa_prepare_mrope", @"qsa_prepare_qk_mrope", @"qsa_pool_blocks_mrope",
+                             @"delta_conv_tree", @"delta_update_tree", @"delta_all_head_tree",
+                             @"gqa_prepare_tree", @"qsa_prepare_qk_tree", @"gqa_tree_attn", @"gqa_tree_compact",
+                             @"ple_conv_add_tree", @"ple_tree_compact", @"hc_up_mix_16"};
         _Static_assert(sizeof(names) / sizeof(*names) == HcUpMix, "missing Metal pipeline");
         _Static_assert(sizeof(PairTiles) / sizeof(*PairTiles) == AffineLanes - HcUpMix, "missing hc up mix tile");
         _Static_assert(sizeof(LaneTiles) / sizeof(*LaneTiles) == AffineLanesK4 - AffineLanes, "missing lane tile");
         _Static_assert(sizeof(PairTiles) / sizeof(*PairTiles) == AffinePairs - AffineLanesK4, "missing k4 tile");
-        _Static_assert(sizeof(PairTiles) / sizeof(*PairTiles) == AffinePairsK4 - AffinePairs, "missing pair tile");
+        _Static_assert(sizeof(PairTiles) / sizeof(*PairTiles) == AffinePairsHalf - AffinePairs, "missing pair tile");
+        _Static_assert(sizeof(PairTiles) / sizeof(*PairTiles) == AffinePairsK4 - AffinePairsHalf, "missing pair half tile");
         _Static_assert(sizeof(PairTiles) / sizeof(*PairTiles) == AffineQuadsK4 - AffinePairsK4, "missing pair k4 tile");
         _Static_assert(sizeof(PairTiles) / sizeof(*PairTiles) == AffineQuads - AffineQuadsK4, "missing quad k4 tile");
         _Static_assert(sizeof(PairTiles) / sizeof(*PairTiles) == AffineMultiPairs - AffineQuads, "missing quad tile");
-        _Static_assert(sizeof(PairTiles) / sizeof(*PairTiles) == AffineMultiQuads - AffineMultiPairs, "missing multi pair tile");
+        _Static_assert(sizeof(PairTiles) / sizeof(*PairTiles) == AffineMultiPairsHalf - AffineMultiPairs, "missing multi pair tile");
+        _Static_assert(sizeof(PairTiles) / sizeof(*PairTiles) == AffineMultiQuads - AffineMultiPairsHalf, "missing multi pair half tile");
         _Static_assert(sizeof(PairTiles) / sizeof(*PairTiles) == AffineMultiK4 - AffineMultiQuads, "missing multi quad tile");
         _Static_assert(sizeof(PairTiles) / sizeof(*PairTiles) == AffineMultiK4R2 - AffineMultiK4, "missing multi k4 tile");
         _Static_assert(sizeof(PairTiles) / sizeof(*PairTiles) == AffineMultiK8R2 - AffineMultiK4R2, "missing multi k4 r2 tile");
-        _Static_assert(sizeof(PairTiles) / sizeof(*PairTiles) == AffineMultiK8R4 - AffineMultiK8R2, "missing multi k8 r2 tile");
-        _Static_assert(sizeof(PairTiles) / sizeof(*PairTiles) == AffineByte - AffineMultiK8R4, "missing multi k8 r4 tile");
+        _Static_assert(sizeof(PairTiles) / sizeof(*PairTiles) == AffineMultiK8Half - AffineMultiK8R2, "missing multi k8 r2 tile");
+        _Static_assert(sizeof(PairTiles) / sizeof(*PairTiles) == AffineByte - AffineMultiK8Half, "missing multi k8 half tile");
         _Static_assert(sizeof(PairTiles) / sizeof(*PairTiles) == AffineBytePairs - AffineByte, "missing byte tile");
         _Static_assert(sizeof(PairTiles) / sizeof(*PairTiles) == AffineByteK4 - AffineBytePairs, "missing byte pairs tile");
         _Static_assert(sizeof(PairTiles) / sizeof(*PairTiles) == Affine3Bit - AffineByteK4, "missing byte k4 tile");
@@ -317,16 +380,18 @@ void *emlx_linear_create(const char *shader_source, char *error, size_t capacity
                            : i < AffineLanes ? @"hc_up_mix"
                            : i < AffineLanesK4 ? @"affine_lanes"
                            : i < AffinePairs ? @"affine_lanes_k4"
-                           : i < AffinePairsK4 ? @"affine_pairs"
+                           : i < AffinePairsHalf ? @"affine_pairs"
+                           : i < AffinePairsK4 ? @"affine_pairs_half"
                            : i < AffineQuadsK4 ? @"affine_pairs_k4"
                            : i < AffineQuads ? @"affine_quads_k4"
                            : i < AffineMultiPairs ? @"affine_quads"
-                           : i < AffineMultiQuads ? @"affine_multi_pairs"
+                           : i < AffineMultiPairsHalf ? @"affine_multi_pairs"
+                           : i < AffineMultiQuads ? @"affine_multi_pairs_half"
                            : i < AffineMultiK4 ? @"affine_multi_quads"
                            : i < AffineMultiK4R2 ? @"affine_multi_k4"
                            : i < AffineMultiK8R2 ? @"affine_multi_k4_r2"
-                           : i < AffineMultiK8R4 ? @"affine_multi_k8_r2"
-                           : i < AffineByte ? @"affine_multi_k8_r4"
+                           : i < AffineMultiK8Half ? @"affine_multi_k8_r2"
+                           : i < AffineByte ? @"affine_multi_k8_half"
                            : i < AffineBytePairs ? @"affine_byte_tile"
                            : i < AffineByteK4 ? @"affine_byte_pairs"
                            : i < Affine3Bit ? @"affine_byte_k4"
@@ -353,16 +418,18 @@ void *emlx_linear_create(const char *shader_source, char *error, size_t capacity
                 uint32_t val = i < AffineLanes ? PairTiles[i - HcUpMix]
                              : i < AffineLanesK4 ? LaneTiles[i - AffineLanes]
                              : i < AffinePairs ? PairTiles[i - AffineLanesK4]
-                             : i < AffinePairsK4 ? PairTiles[i - AffinePairs]
+                             : i < AffinePairsHalf ? PairTiles[i - AffinePairs]
+                             : i < AffinePairsK4 ? PairTiles[i - AffinePairsHalf]
                              : i < AffineQuadsK4 ? PairTiles[i - AffinePairsK4]
                              : i < AffineQuads ? PairTiles[i - AffineQuadsK4]
                              : i < AffineMultiPairs ? PairTiles[i - AffineQuads]
-                             : i < AffineMultiQuads ? PairTiles[i - AffineMultiPairs]
+                             : i < AffineMultiPairsHalf ? PairTiles[i - AffineMultiPairs]
+                             : i < AffineMultiQuads ? PairTiles[i - AffineMultiPairsHalf]
                              : i < AffineMultiK4 ? PairTiles[i - AffineMultiQuads]
                              : i < AffineMultiK4R2 ? PairTiles[i - AffineMultiK4]
                              : i < AffineMultiK8R2 ? PairTiles[i - AffineMultiK4R2]
-                             : i < AffineMultiK8R4 ? PairTiles[i - AffineMultiK8R2]
-                             : i < AffineByte ? PairTiles[i - AffineMultiK8R4]
+                             : i < AffineMultiK8Half ? PairTiles[i - AffineMultiK8R2]
+                             : i < AffineByte ? PairTiles[i - AffineMultiK8Half]
                              : i < AffineBytePairs ? PairTiles[i - AffineByte]
                              : i < AffineByteK4 ? PairTiles[i - AffineBytePairs]
                              : i < Affine3Bit ? PairTiles[i - AffineByteK4]
@@ -436,33 +503,58 @@ void *emlx_linear_create(const char *shader_source, char *error, size_t capacity
             }
             id<MTLFunction> fn;
             linear->nax_library = naxLib;
-            if ((fn = [naxLib newFunctionWithName:@"u4_nax_inline_128"]))
-                linear->u4_nax_128 = [device newComputePipelineStateWithFunction:fn error:nil];
-            if ((fn = [naxLib newFunctionWithName:@"u4_nax_inline_64"]))
-                linear->u4_nax_64 = [device newComputePipelineStateWithFunction:fn error:nil];
-            if ((fn = [naxLib newFunctionWithName:@"u4_nax_reduce_splitk"]))
-                linear->u4_nax_reduce = [device newComputePipelineStateWithFunction:fn error:nil];
-            if ((fn = [naxLib newFunctionWithName:@"u4_nax_multi_inline_128"]))
-                linear->u4_nax_multi_128 = [device newComputePipelineStateWithFunction:fn error:nil];
-            if ((fn = [naxLib newFunctionWithName:@"u4_nax_multi_inline_64"]))
-                linear->u4_nax_multi_64 = [device newComputePipelineStateWithFunction:fn error:nil];
-            if ((fn = [naxLib newFunctionWithName:@"u4_nax_multi_reduce"]))
-                linear->u4_nax_multi_reduce = [device newComputePipelineStateWithFunction:fn error:nil];
-            if ((fn = [naxLib newFunctionWithName:@"u4_nax_half_128"]))
-                linear->u4_nax_half_128 = [device newComputePipelineStateWithFunction:fn error:nil];
-            if ((fn = [naxLib newFunctionWithName:@"u4_nax_prep_x_dual"]))
-                linear->u4_nax_prep_x = [device newComputePipelineStateWithFunction:fn error:nil];
-            if ((fn = [naxLib newFunctionWithName:@"u4_nax_dev_32"]))
-                linear->u4_nax_dev_32 = [device newComputePipelineStateWithFunction:fn error:nil];
-            if ((fn = [naxLib newFunctionWithName:@"u4_nax_multi_dev_32"]))
-                linear->u4_nax_multi_dev_32 = [device newComputePipelineStateWithFunction:fn error:nil];
-            if (linear->u4_nax_64 && linear->u4_nax_reduce) {
-                linear->nax_scratch = [device newBufferWithLength:(4u << 20) options:MTLResourceStorageModePrivate];
+            // Gate Apple10 hardware NAX decode/verify pipelines so M1-M4 on macOS 26/27
+            // stay on fast SIMD kernels instead of slow emulated NAX.
+            if (linear->has_native_nax) {
+                if ((fn = [naxLib newFunctionWithName:@"u4_nax_inline_128"]))
+                    linear->u4_nax_128 = [device newComputePipelineStateWithFunction:fn error:nil];
+                if ((fn = [naxLib newFunctionWithName:@"u4_nax_inline_64"]))
+                    linear->u4_nax_64 = [device newComputePipelineStateWithFunction:fn error:nil];
+                if ((fn = [naxLib newFunctionWithName:@"u4_nax_reduce_splitk"]))
+                    linear->u4_nax_reduce = [device newComputePipelineStateWithFunction:fn error:nil];
+                if ((fn = [naxLib newFunctionWithName:@"u4_nax_multi_inline_128"]))
+                    linear->u4_nax_multi_128 = [device newComputePipelineStateWithFunction:fn error:nil];
+                if ((fn = [naxLib newFunctionWithName:@"u4_nax_multi_inline_64"]))
+                    linear->u4_nax_multi_64 = [device newComputePipelineStateWithFunction:fn error:nil];
+                if ((fn = [naxLib newFunctionWithName:@"u4_nax_multi_reduce"]))
+                    linear->u4_nax_multi_reduce = [device newComputePipelineStateWithFunction:fn error:nil];
+                if ((fn = [naxLib newFunctionWithName:@"u4_nax_half_128"]))
+                    linear->u4_nax_half_128 = [device newComputePipelineStateWithFunction:fn error:nil];
+                if ((fn = [naxLib newFunctionWithName:@"u4_nax_xsum_h"]))
+                    linear->u4_nax_xsum_h = [device newComputePipelineStateWithFunction:fn error:nil];
+                if ((fn = [naxLib newFunctionWithName:@"u4_nax_half_128_xsum"]))
+                    linear->u4_nax_half_128_xsum = [device newComputePipelineStateWithFunction:fn error:nil];
+                if ((fn = [naxLib newFunctionWithName:@"u4_nax_multi_half_128_xsum"]))
+                    linear->u4_nax_multi_half_128_xsum = [device newComputePipelineStateWithFunction:fn error:nil];
+                if ((fn = [naxLib newFunctionWithName:@"u4_nax_prep_x_f16"]))
+                    linear->u4_nax_prep_x_f16 = [device newComputePipelineStateWithFunction:fn error:nil];
+                if ((fn = [naxLib newFunctionWithName:@"u4_nax_multi_f16_64"]))
+                    linear->u4_nax_multi_f16_64 = [device newComputePipelineStateWithFunction:fn error:nil];
+                if ((fn = [naxLib newFunctionWithName:@"u4_nax_f16_64"]))
+                    linear->u4_nax_f16_64 = [device newComputePipelineStateWithFunction:fn error:nil];
+                if ((fn = [naxLib newFunctionWithName:@"u4_nax_inline_f16_128"]))
+                    linear->u4_nax_inline_f16_128 = [device newComputePipelineStateWithFunction:fn error:nil];
+                if ((fn = [naxLib newFunctionWithName:@"qsa_score_blocks_nax"]))
+                    linear->qsa_score_blocks_nax = [device newComputePipelineStateWithFunction:fn error:nil];
+                if ((fn = [naxLib newFunctionWithName:@"gqa_qsa_sparse_split_nax"])) {
+                    NSError *psoErr = nil;
+                    linear->gqa_qsa_sparse_split_nax = [device newComputePipelineStateWithFunction:fn error:&psoErr];
+                    if (!linear->gqa_qsa_sparse_split_nax && psoErr)
+                        fprintf(stderr, "gqa_qsa_sparse_split_nax PSO error: %s\n", psoErr.localizedDescription.UTF8String);
+                }
+                if ((fn = [naxLib newFunctionWithName:@"resident_paired_down_nax"]))
+                    linear->resident_down_nax = [device newComputePipelineStateWithFunction:fn error:nil];
             }
         }
+        linear->nax_scratch = [device newBufferWithLength:(4u << 20) options:MTLResourceStorageModePrivate];
 #if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
         if (@available(macOS 26.0, *)) {
-            linear->mtl4 = mtl4_state_create(device, (2u << 20), true);
+            EmlxMtl4State *m4s = mtl4_state_create(device, (2u << 20), true);
+            if (m4s) {
+                id<MTLFunction> wfn = [library newFunctionWithName:@"mtl4_wake_noop"];
+                if (wfn) m4s->wake_pso = [device newComputePipelineStateWithFunction:wfn error:nil];
+            }
+            linear->mtl4 = m4s;
         }
 #endif
         return (__bridge_retained void *)linear;
@@ -672,9 +764,9 @@ static bool ensure_staging(EmlxLinear *linear, char *error, size_t capacity) {
     return false;
 }
 
-static void project_opts(EmlxLinear *linear, id<MTLComputeCommandEncoder> encoder,
-                         const Projection *job, Slice slice, size_t first, size_t count, size_t inputs,
-                         bool fast_reduce) {
+static void project_opts_ex(EmlxLinear *linear, id<MTLComputeCommandEncoder> encoder,
+                            const Projection *job, Slice slice, size_t first, size_t count, size_t inputs,
+                            bool fast_reduce, bool x_h_ready) {
     Layout s = job->layout;
     if (s.quant_fmt != 0u && slice.direct && first == 0) {
         uint32_t qfmt = s.quant_fmt - 1u;
@@ -725,32 +817,49 @@ static void project_opts(EmlxLinear *linear, id<MTLComputeCommandEncoder> encode
         for (size_t done = 0; done < inputs;) {
             size_t left = inputs - done;
             if (lanes) {
-                // Low-SRAM (2 KB) BN=32 NSG=1 Pre-Split Dual-Half FP22 NAX for square-ish wide-K
-                // projections (e.g. out_proj 2048x4096) at M = 7..8 (M = 5..6 uses faster 0-barrier PairsK4).
-                if (fast_reduce && left >= 7 && left <= 8 && count >= 1024 && count <= 4096 &&
-                    s.cols >= 4096 && s.cols <= 8192 && s.cols % 2048 == 0 &&
-                    linear->u4_nax_dev_32 && linear->u4_nax_prep_x && linear->u4_nax_reduce && linear->nax_scratch) {
+                // Barrier-free R=2 S=2 half4 stream-X Pairs reading L2-hot pre-converted half x_h directly
+                // (0 barriers, 0 Split-K reduce!) for wide-K medium projections (attn_out 2048x4096) at M = 2..=8.
+                if (fast_reduce && x_h_ready && done == 0u && linear->nax_scratch &&
+                    left >= 2 && left <= 8 && count > 512 && count <= 4096 && count % 2 == 0 &&
+                    s.cols >= 2048 && s.cols % 512 == 0) {
+                    id<MTLComputePipelineState> pp = linear->pipelines[AffinePairsHalf + (left - 1)];
+                    size_t pthreads = pp.maxTotalThreadsPerThreadgroup >= 128 ? 128 : SimdWidth;
+                    [encoder setComputePipelineState:pp];
+                    [encoder setBuffer:linear->nax_scratch offset:0 atIndex:0];
+                    [encoder dispatchThreads:MTLSizeMake((count / 2) * SimdWidth, 1, 1)
+                            threadsPerThreadgroup:MTLSizeMake(pthreads, 1, 1)];
+                    done += left;
+                    continue;
+                }
+                // 4 KB SRAM-fed Single-Half BM=16 BN=64 NSG=2 Split-K=8/4 Hardware NAX for wide-K medium projections
+                // (e.g. attn_out 2048x4096 at M = 9..=16, or fallback when x_h not ready at M = 8..=16).
+                size_t min_nax = x_h_ready ? 9u : 8u;
+                if (fast_reduce && linear->u4_nax_f16_64 && linear->u4_nax_prep_x_f16 && linear->u4_nax_reduce &&
+                    linear->nax_scratch && left >= min_nax && left <= 16 &&
+                    count >= 1024 && count <= 4096 && s.cols >= 4096 && s.cols <= 8192 &&
+                    ((s.cols / 64u) % 16u == 0u)) {
                     const size_t x_sum_off = 262144u, part_off = 524288u;
-                    uint32_t splits = 8u;
-                    size_t part_need = (size_t)splits * left * count * sizeof(float);
-                    if (((s.cols / 64u) % (splits * 4u) == 0u) &&
-                        part_off + part_need <= linear->nax_scratch.length) {
+                    size_t avail_part = linear->nax_scratch.length > part_off ? (linear->nax_scratch.length - part_off) : 0u;
+                    uint32_t splits = (((s.cols / 64u) % 32u == 0u) && (size_t)8u * left * count * sizeof(float) <= avail_part) ? 8u : 4u;
+                    if ((size_t)splits * left * count * sizeof(float) <= avail_part) {
                         struct { uint32_t cols, rows, m, splits; float silu_scale; } np = {
                             s.cols, (uint32_t)count, (uint32_t)left, splits, s.silu_scale
                         };
                         id<MTLResource> nres = linear->nax_scratch;
-                        if (encoder.dispatchType != MTLDispatchTypeSerial)
-                            [encoder memoryBarrierWithResources:&nres count:1];
-                        [encoder setComputePipelineState:linear->u4_nax_prep_x];
-                        [encoder setBuffer:linear->staging offset:slice.input + done * s.cols * sizeof(float) atIndex:0];
-                        [encoder setBuffer:linear->nax_scratch offset:0 atIndex:1];
-                        [encoder setBuffer:linear->nax_scratch offset:x_sum_off atIndex:2];
-                        [encoder setBytes:&np length:sizeof(np) atIndex:3];
-                        [encoder dispatchThreadgroups:MTLSizeMake(s.cols / 64u, left, 1)
-                                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-                        if (encoder.dispatchType != MTLDispatchTypeSerial)
-                            [encoder memoryBarrierWithResources:&nres count:1];
-                        [encoder setComputePipelineState:linear->u4_nax_dev_32];
+                        if (!x_h_ready || done != 0u) {
+                            if (encoder.dispatchType != MTLDispatchTypeSerial)
+                                [encoder memoryBarrierWithResources:&nres count:1];
+                            [encoder setComputePipelineState:linear->u4_nax_prep_x_f16];
+                            [encoder setBuffer:linear->staging offset:slice.input + done * s.cols * sizeof(float) atIndex:0];
+                            [encoder setBuffer:linear->nax_scratch offset:0 atIndex:1];
+                            [encoder setBuffer:linear->nax_scratch offset:x_sum_off atIndex:2];
+                            [encoder setBytes:&np length:sizeof(np) atIndex:3];
+                            [encoder dispatchThreadgroups:MTLSizeMake(s.cols / 64u, left, 1)
+                                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                            if (encoder.dispatchType != MTLDispatchTypeSerial)
+                                [encoder memoryBarrierWithResources:&nres count:1];
+                        }
+                        [encoder setComputePipelineState:linear->u4_nax_f16_64];
                         [encoder setBuffer:linear->nax_scratch offset:0 atIndex:0];
                         [encoder setBuffer:linear->nax_scratch offset:x_sum_off atIndex:1];
                         [encoder setBuffer:weights offset:slice.weights atIndex:2];
@@ -758,8 +867,8 @@ static void project_opts(EmlxLinear *linear, id<MTLComputeCommandEncoder> encode
                         [encoder setBuffer:weights offset:slice.biases atIndex:4];
                         [encoder setBuffer:linear->nax_scratch offset:part_off atIndex:5];
                         [encoder setBytes:&np length:sizeof(np) atIndex:6];
-                        [encoder dispatchThreadgroups:MTLSizeMake((count + 31u) / 32u, 1, splits)
-                                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                        [encoder dispatchThreadgroups:MTLSizeMake((count + 63u) / 64u, 1, splits)
+                                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                         if (encoder.dispatchType != MTLDispatchTypeSerial)
                             [encoder memoryBarrierWithResources:&nres count:1];
                         [encoder setComputePipelineState:linear->u4_nax_reduce];
@@ -772,6 +881,59 @@ static void project_opts(EmlxLinear *linear, id<MTLComputeCommandEncoder> encode
                         done += left;
                         continue;
                     }
+                }
+                // Pre-converted Single-Half BM=16 BN=128 NSG=4 Hardware NAX with deterministic x_sum
+                // for lm_head & tall matrices at M=5..16 (419 GB/s @ M=6, 392 GB/s @ M=8, 307 GB/s @ M=16!):
+                if (fast_reduce && linear->u4_nax_half_128_xsum && linear->u4_nax_prep_x_f16 && linear->nax_scratch &&
+                    left >= 5 && left <= 16 && s.cols >= 2048 && s.cols <= 8192 && ((s.cols / 64u) % 4u == 0u) &&
+                    (count > 32768 || (count >= 4096 && left >= 6))) {
+                    const size_t x_sum_off = 262144u;
+                    struct { uint32_t cols, rows, m, splits; float silu_scale; } np = {
+                        s.cols, (uint32_t)count, (uint32_t)left, 1u, s.silu_scale
+                    };
+                    id<MTLResource> nres = linear->nax_scratch;
+                    if (encoder.dispatchType != MTLDispatchTypeSerial)
+                        [encoder memoryBarrierWithResources:&nres count:1];
+                    [encoder setComputePipelineState:linear->u4_nax_prep_x_f16];
+                    [encoder setBuffer:linear->staging offset:slice.input + done * s.cols * sizeof(float) atIndex:0];
+                    [encoder setBuffer:linear->nax_scratch offset:0 atIndex:1];
+                    [encoder setBuffer:linear->nax_scratch offset:x_sum_off atIndex:2];
+                    [encoder setBytes:&np length:sizeof(np) atIndex:3];
+                    [encoder dispatchThreadgroups:MTLSizeMake(s.cols / 64u, left, 1)
+                            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    if (encoder.dispatchType != MTLDispatchTypeSerial)
+                        [encoder memoryBarrierWithResources:&nres count:1];
+                    [encoder setComputePipelineState:linear->u4_nax_half_128_xsum];
+                    [encoder setBuffer:linear->nax_scratch offset:0 atIndex:0];
+                    [encoder setBuffer:linear->nax_scratch offset:x_sum_off atIndex:1];
+                    [encoder setBuffer:weights offset:slice.weights atIndex:2];
+                    [encoder setBuffer:weights offset:slice.scales atIndex:3];
+                    [encoder setBuffer:weights offset:slice.biases atIndex:4];
+                    [encoder setBuffer:linear->staging offset:slice.result + done * count * sizeof(float) atIndex:5];
+                    [encoder setBytes:&np length:sizeof(np) atIndex:6];
+                    [encoder dispatchThreadgroups:MTLSizeMake((count + 127) / 128, 1, 1)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    done += left;
+                    continue;
+                }
+                // Zero-Prep Single-Half BM=16 BN=128 NSG=4 Hardware NAX fallback:
+                if (fast_reduce && linear->u4_nax_inline_f16_128 && left >= 5 && left <= 16 &&
+                    s.cols >= 2048 && s.cols <= 8192 && ((s.cols / 64u) % 4u == 0u) &&
+                    (count > 32768 || (count >= 4096 && left >= 6))) {
+                    struct { uint32_t cols, rows, m, splits; float silu_scale; } np = {
+                        s.cols, (uint32_t)count, (uint32_t)left, 1u, s.silu_scale
+                    };
+                    [encoder setComputePipelineState:linear->u4_nax_inline_f16_128];
+                    [encoder setBuffer:linear->staging offset:slice.input + done * s.cols * sizeof(float) atIndex:0];
+                    [encoder setBuffer:weights offset:slice.weights atIndex:1];
+                    [encoder setBuffer:weights offset:slice.scales atIndex:2];
+                    [encoder setBuffer:weights offset:slice.biases atIndex:3];
+                    [encoder setBuffer:linear->staging offset:slice.result + done * count * sizeof(float) atIndex:4];
+                    [encoder setBytes:&np length:sizeof(np) atIndex:5];
+                    [encoder dispatchThreadgroups:MTLSizeMake((count + 127) / 128, 1, 1)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    done += left;
+                    continue;
                 }
                 // Zero-Prep Metal 4.1 Hardware uint4b_format Dual-Half FP22 NAX:
                 // 1 single dispatch, ZERO u4_prep, ZERO extra barriers for splits==1!
@@ -861,38 +1023,35 @@ static void project_opts(EmlxLinear *linear, id<MTLComputeCommandEncoder> encode
                     done += left;
                     continue;
                 }
-                // 4-SIMD-per-TG parallel K-reduction for medium-height wide-K 4-bit
-                // projections (e.g. out_proj 2048x4096): 2 rows/TG at left = 2..=3,
-                // 4 rows/TG low-register float4 at left = 4 (-88us over AffinePairs).
-                if (fast_reduce && left == 4 && count > 512 && count <= 4096 && count % 4 == 0 &&
-                    s.cols >= 4096 && s.cols % 2048 == 0) {
-                    id<MTLComputePipelineState> qk4 = linear->pipelines[AffineQuadsK4 + (left - 1)];
-                    if (qk4.maxTotalThreadsPerThreadgroup >= 128) {
-                        [encoder setComputePipelineState:qk4];
-                        if (done) {
-                            [encoder setBufferOffset:slice.input + done * s.cols * sizeof(float) atIndex:0];
-                            [encoder setBufferOffset:slice.result + done * count * sizeof(float) atIndex:2];
-                        }
-                        [encoder dispatchThreadgroups:MTLSizeMake(count / 4, 1, 1)
-                                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                        done += left;
-                        continue;
+                // Barrier-free half4 stream-X Pairs for medium-height wide-K projections (e.g. out_proj 2048x4096)
+                // at left = 2..=4 (1024 SIMDs = full occupancy, zero TG barriers, faster than K4 on cold DRAM!).
+                if (fast_reduce && left >= 2 && left <= 4 && count > 512 && count <= 4096 && count % 2 == 0 &&
+                    s.cols >= 4096 && s.cols % 512 == 0) {
+                    id<MTLComputePipelineState> pp = linear->pipelines[AffinePairs + (left - 1)];
+                    size_t pthreads = pp.maxTotalThreadsPerThreadgroup >= 128 ? 128 : SimdWidth;
+                    [encoder setComputePipelineState:pp];
+                    if (done) {
+                        [encoder setBufferOffset:slice.input + done * s.cols * sizeof(float) atIndex:0];
+                        [encoder setBufferOffset:slice.result + done * count * sizeof(float) atIndex:2];
                     }
+                    [encoder dispatchThreads:MTLSizeMake((count / 2) * SimdWidth, 1, 1)
+                            threadsPerThreadgroup:MTLSizeMake(pthreads, 1, 1)];
+                    done += left;
+                    continue;
                 }
-                if (fast_reduce && ((left >= 2 && left <= 3) || left == 5 || left == 6) && count > 512 && count <= 4096 && count % 2 == 0 &&
-                    s.cols >= 4096 && s.cols % 2048 == 0) {
-                    id<MTLComputePipelineState> pk4 = linear->pipelines[AffinePairsK4 + (left - 1)];
-                    if (pk4.maxTotalThreadsPerThreadgroup >= 128) {
-                        [encoder setComputePipelineState:pk4];
-                        if (done) {
-                            [encoder setBufferOffset:slice.input + done * s.cols * sizeof(float) atIndex:0];
-                            [encoder setBufferOffset:slice.result + done * count * sizeof(float) atIndex:2];
-                        }
-                        [encoder dispatchThreadgroups:MTLSizeMake(count / 2, 1, 1)
-                                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                        done += left;
-                        continue;
+                if (fast_reduce && left >= 5 && left <= 8 && count > 512 && count <= 4096 && count % 2 == 0 &&
+                    s.cols >= 4096 && s.cols % 512 == 0) {
+                    id<MTLComputePipelineState> pp = linear->pipelines[AffinePairs + (left - 1)];
+                    size_t pthreads = pp.maxTotalThreadsPerThreadgroup >= 128 ? 128 : SimdWidth;
+                    [encoder setComputePipelineState:pp];
+                    if (done) {
+                        [encoder setBufferOffset:slice.input + done * s.cols * sizeof(float) atIndex:0];
+                        [encoder setBufferOffset:slice.result + done * count * sizeof(float) atIndex:2];
                     }
+                    [encoder dispatchThreads:MTLSizeMake((count / 2) * SimdWidth, 1, 1)
+                            threadsPerThreadgroup:MTLSizeMake(pthreads, 1, 1)];
+                    done += left;
+                    continue;
                 }
                 // 4-SIMD-per-row parallel K-reduction for wide-K narrow projections
                 // (down 256x8192, inject 4x8192) at left = 1..=8.
@@ -946,10 +1105,10 @@ static void project_opts(EmlxLinear *linear, id<MTLComputeCommandEncoder> encode
                 done += groups * tile;
                 continue;
             }
-            // 8-SIMD-per-row (M=1) and 4-SIMD-per-row (M=1..=8) parallel K-reduction for narrow 8-bit
-            // projections (Qwen4 mlp.gate 256x2048, Mistral 5 routed_expert_down_proj 768x3072).
+            // 8-SIMD-per-row (M=1, wide cols >= 4096) and 4-SIMD-per-row (M=1..=8) parallel K-reduction
+            // for narrow 8-bit projections (Qwen4 mlp.gate 256x2048 uses K4 to cut barrier overhead).
             if (fast_reduce && byte_fast && left == 1 && (s.weight_stride & 7u) == 0u &&
-                s.cols >= 2048 && s.cols % 2048 == 0 && count <= 512) {
+                s.cols >= 4096 && s.cols % 2048 == 0 && count <= 512) {
                 id<MTLComputePipelineState> b8p = linear->pipelines[AffineByteK8];
                 if (b8p.maxTotalThreadsPerThreadgroup >= 256) {
                     [encoder setComputePipelineState:b8p];
@@ -963,9 +1122,10 @@ static void project_opts(EmlxLinear *linear, id<MTLComputeCommandEncoder> encode
                     continue;
                 }
             }
-            if (fast_reduce && byte_fast && left <= 8 && (s.weight_stride & 7u) == 0u &&
+            if (fast_reduce && byte_fast && (s.weight_stride & 7u) == 0u &&
                 s.cols >= 1024 && s.cols % 1024 == 0 && count <= 1024) {
-                id<MTLComputePipelineState> b4p = linear->pipelines[AffineByteK4 + (left - 1)];
+                size_t btile = MIN(left, (size_t)8);
+                id<MTLComputePipelineState> b4p = linear->pipelines[AffineByteK4 + (btile - 1)];
                 if (b4p.maxTotalThreadsPerThreadgroup >= 128) {
                     [encoder setComputePipelineState:b4p];
                     if (done) {
@@ -974,7 +1134,7 @@ static void project_opts(EmlxLinear *linear, id<MTLComputeCommandEncoder> encode
                     }
                     [encoder dispatchThreadgroups:MTLSizeMake(count, 1, 1)
                             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                    done += left;
+                    done += btile;
                     continue;
                 }
             }
@@ -1043,9 +1203,21 @@ static void project_opts(EmlxLinear *linear, id<MTLComputeCommandEncoder> encode
             threadsPerThreadgroup:MTLSizeMake(SimdWidth, 1, 1)];
 }
 
+static void project_opts(EmlxLinear *linear, id<MTLComputeCommandEncoder> encoder,
+                         const Projection *job, Slice slice, size_t first, size_t count, size_t inputs,
+                         bool fast_reduce) {
+    project_opts_ex(linear, encoder, job, slice, first, count, inputs, fast_reduce, false);
+}
+
 static void project(EmlxLinear *linear, id<MTLComputeCommandEncoder> encoder,
                     const Projection *job, Slice slice, size_t first, size_t count, size_t inputs) {
-    project_opts(linear, encoder, job, slice, first, count, inputs, true);
+    project_opts_ex(linear, encoder, job, slice, first, count, inputs, true, false);
+}
+
+static void project_ex(EmlxLinear *linear, id<MTLComputeCommandEncoder> encoder,
+                       const Projection *job, Slice slice, size_t first, size_t count, size_t inputs,
+                       bool x_h_ready) {
+    project_opts_ex(linear, encoder, job, slice, first, count, inputs, true, x_h_ready);
 }
 
 // Model-agnostic fused multi-projection dispatchers: launch 2..=4 direct-packed
@@ -1101,16 +1273,62 @@ static bool build_multi_shape(EmlxLinear *linear, const Projection *jobs, const 
     return true;
 }
 
-static bool project_multi(EmlxLinear *linear, id<MTLComputeCommandEncoder> encoder,
-                          const Projection *jobs, const Slice *slices, size_t n_jobs, size_t inputs) {
+static bool project_multi_ex(EmlxLinear *linear, id<MTLComputeCommandEncoder> encoder,
+                             const Projection *jobs, const Slice *slices, size_t n_jobs, size_t inputs,
+                             bool x_h_ready) {
     MultiShape ms;
     id<MTLResource> __unsafe_unretained bufs[4];
     if (!build_multi_shape(linear, jobs, slices, n_jobs, inputs, false, &ms, bufs)) return false;
-    // Low-SRAM (2 KB) BN=32 NSG=1 Pre-Split Dual-Half FP22 NAX for fused tall multi-projections
-    // at M = 6..8 (beats SIMT by 0.35ms @ M=6, 0.78ms @ M=7, 1.00ms @ M=8; M=5 uses SIMT!).
-    if (inputs >= 6 && inputs <= 8 && ms.cols >= 2048 && ms.cols <= 8192 &&
-        linear->u4_nax_multi_dev_32 && linear->u4_nax_prep_x && linear->u4_nax_multi_reduce && linear->nax_scratch) {
-        const size_t x_sum_off = 262144u, part_off = 524288u;
+    // Low-SRAM BM=16 BN=128 NSG=4 Hardware NAX reading L2-hot mixed_h + deterministic x_sum
+    // for tall multi-projections (attn_in_proj) at M = 9..=16 (M = 2..=8 uses zero-barrier
+    // AffineMultiPairsHalf to avoid 40 per-layer xsum barriers!).
+    if (inputs >= 9 && inputs <= 16 && ms.total_rows >= 4096 && ms.cols >= 2048 && ms.cols <= 8192 &&
+        ((ms.cols / 64u) % 4u == 0u) && linear->u4_nax_multi_half_128_xsum && linear->nax_scratch &&
+        ((x_h_ready && linear->u4_nax_xsum_h) || (!x_h_ready && linear->u4_nax_prep_x_f16))) {
+        const size_t x_h_off = x_h_ready ? 327680u : 0u;
+        const size_t x_sum_off = x_h_ready ? 393216u : 262144u;
+        struct { uint32_t cols, rows, m, splits; float silu_scale; } pp = {
+            ms.cols, ms.total_rows, (uint32_t)inputs, 1u, 0.0f
+        };
+        id<MTLResource> nres = linear->nax_scratch;
+        if (x_h_ready) {
+            [encoder setComputePipelineState:linear->u4_nax_xsum_h];
+            [encoder setBuffer:linear->nax_scratch offset:x_h_off atIndex:0];
+            [encoder setBuffer:linear->nax_scratch offset:x_sum_off atIndex:1];
+            [encoder setBytes:&pp length:sizeof(pp) atIndex:2];
+            [encoder dispatchThreadgroups:MTLSizeMake(ms.cols / 64u, inputs, 1)
+                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        } else {
+            if (encoder.dispatchType != MTLDispatchTypeSerial)
+                [encoder memoryBarrierWithResources:&nres count:1];
+            [encoder setComputePipelineState:linear->u4_nax_prep_x_f16];
+            [encoder setBuffer:linear->staging offset:slices[0].input atIndex:0];
+            [encoder setBuffer:linear->nax_scratch offset:0 atIndex:1];
+            [encoder setBuffer:linear->nax_scratch offset:x_sum_off atIndex:2];
+            [encoder setBytes:&pp length:sizeof(pp) atIndex:3];
+            [encoder dispatchThreadgroups:MTLSizeMake(ms.cols / 64u, inputs, 1)
+                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        }
+        if (encoder.dispatchType != MTLDispatchTypeSerial)
+            [encoder memoryBarrierWithResources:&nres count:1];
+        size_t total_blocks = 0;
+        for (size_t i = 0; i < n_jobs; ++i) total_blocks += (ms.targets[i].rows + 127u) / 128u;
+        [encoder useResources:bufs count:n_jobs usage:MTLResourceUsageRead];
+        [encoder setComputePipelineState:linear->u4_nax_multi_half_128_xsum];
+        [encoder setBuffer:linear->nax_scratch offset:x_h_off atIndex:0];
+        [encoder setBuffer:linear->nax_scratch offset:x_sum_off atIndex:1];
+        [encoder setBuffer:linear->staging offset:0 atIndex:2];
+        [encoder setBytes:&ms length:sizeof(ms) atIndex:3];
+        [encoder dispatchThreadgroups:MTLSizeMake(total_blocks, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return true;
+    }
+    // Double-buffered, spill-free BM=16 BN=64 NSG=2 Single-Half Hardware NAX fallback for narrow M = 9..=16:
+    if (inputs >= 9 && inputs <= 16 && ms.cols >= 2048 && ms.cols <= 8192 &&
+        linear->u4_nax_multi_f16_64 && linear->u4_nax_prep_x_f16 && linear->u4_nax_multi_reduce && linear->nax_scratch) {
+        const size_t x_h_off = 0u;
+        const size_t x_sum_off = 262144u;
+        const size_t part_off = 524288u;
         size_t avail_part = linear->nax_scratch.length > part_off ? (linear->nax_scratch.length - part_off) : 0u;
         uint32_t splits = 1u;
         if (ms.total_rows < 8192) {
@@ -1119,32 +1337,35 @@ static bool project_multi(EmlxLinear *linear, id<MTLComputeCommandEncoder> encod
         }
         if ((ms.cols / 64u) % (splits * 4u) == 0u) {
             size_t total_blocks = 0;
-            for (size_t i = 0; i < n_jobs; ++i) total_blocks += (ms.targets[i].rows + 31u) / 32u;
-            struct { uint32_t cols, rows, m, splits; float silu_scale; } pp = {
-                ms.cols, ms.total_rows, (uint32_t)inputs, splits, 0.0f
-            };
+            for (size_t i = 0; i < n_jobs; ++i) total_blocks += (ms.targets[i].rows + 63u) / 64u;
             id<MTLResource> nres = linear->nax_scratch;
-            if (encoder.dispatchType != MTLDispatchTypeSerial)
-                [encoder memoryBarrierWithResources:&nres count:1];
-            [encoder setComputePipelineState:linear->u4_nax_prep_x];
-            [encoder setBuffer:linear->staging offset:slices[0].input atIndex:0];
-            [encoder setBuffer:linear->nax_scratch offset:0 atIndex:1];
-            [encoder setBuffer:linear->nax_scratch offset:x_sum_off atIndex:2];
-            [encoder setBytes:&pp length:sizeof(pp) atIndex:3];
-            [encoder dispatchThreadgroups:MTLSizeMake(ms.cols / 64u, inputs, 1)
-                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-            if (encoder.dispatchType != MTLDispatchTypeSerial)
-                [encoder memoryBarrierWithResources:&nres count:1];
+            {
+                struct { uint32_t cols, rows, m, splits; float silu_scale; } pp = {
+                    ms.cols, ms.total_rows, (uint32_t)inputs, splits, 0.0f
+                };
+                if (encoder.dispatchType != MTLDispatchTypeSerial)
+                    [encoder memoryBarrierWithResources:&nres count:1];
+                [encoder setComputePipelineState:linear->u4_nax_prep_x_f16];
+                [encoder setBuffer:linear->staging offset:slices[0].input atIndex:0];
+                [encoder setBuffer:linear->nax_scratch offset:0 atIndex:1];
+                [encoder setBuffer:linear->nax_scratch offset:x_sum_off atIndex:2];
+                [encoder setBytes:&pp length:sizeof(pp) atIndex:3];
+                [encoder dispatchThreadgroups:MTLSizeMake(ms.cols / 64u, inputs, 1)
+                        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                if (encoder.dispatchType != MTLDispatchTypeSerial)
+                    [encoder memoryBarrierWithResources:&nres count:1];
+            }
+            uint32_t sp_flags = splits;
             [encoder useResources:bufs count:n_jobs usage:MTLResourceUsageRead];
-            [encoder setComputePipelineState:linear->u4_nax_multi_dev_32];
-            [encoder setBuffer:linear->nax_scratch offset:0 atIndex:0];
+            [encoder setComputePipelineState:linear->u4_nax_multi_f16_64];
+            [encoder setBuffer:linear->nax_scratch offset:x_h_off atIndex:0];
             [encoder setBuffer:linear->nax_scratch offset:x_sum_off atIndex:1];
             if (splits > 1u) [encoder setBuffer:linear->nax_scratch offset:part_off atIndex:2];
             else [encoder setBuffer:linear->staging offset:0 atIndex:2];
             [encoder setBytes:&ms length:sizeof(ms) atIndex:3];
-            [encoder setBytes:&splits length:sizeof(splits) atIndex:4];
+            [encoder setBytes:&sp_flags length:sizeof(sp_flags) atIndex:4];
             [encoder dispatchThreadgroups:MTLSizeMake(total_blocks, 1, splits)
-                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
             if (splits > 1u) {
                 if (encoder.dispatchType != MTLDispatchTypeSerial)
                     [encoder memoryBarrierWithResources:&nres count:1];
@@ -1177,7 +1398,24 @@ static bool project_multi(EmlxLinear *linear, id<MTLComputeCommandEncoder> encod
         return true;
     }
     if (inputs > 8) return false;
-    bool use_quads = (inputs >= 2 && inputs <= 4);
+    // Barrier-free R=2 S=2 half4 stream-X PairsHalf reading L2-hot mixed_h directly for M = 2..=8
+    // (on Metal 4.1, M = 6..=16 tall attn_in_proj already took the faster u4_nax_multi_half_128_xsum path above).
+    if (x_h_ready && inputs >= 2 && inputs <= 8 && linear->nax_scratch &&
+        ms.cols >= 1024 && ms.cols % 512 == 0) {
+        id<MTLComputePipelineState> p = linear->pipelines[AffineMultiPairsHalf + (inputs - 1)];
+        size_t threads = p.maxTotalThreadsPerThreadgroup >= 128 ? 128 : SimdWidth;
+        [encoder useResources:bufs count:n_jobs usage:MTLResourceUsageRead];
+        [encoder setComputePipelineState:p];
+        [encoder setBuffer:linear->nax_scratch offset:327680u atIndex:0];
+        [encoder setBuffer:linear->staging offset:0 atIndex:1];
+        [encoder setBytes:&ms length:sizeof(ms) atIndex:2];
+        [encoder dispatchThreads:MTLSizeMake((size_t)(ms.total_rows / 2u) * SimdWidth, 1, 1)
+           threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+        return true;
+    }
+    // Cold-DRAM proven: half4 stream-X Pairs (R=2) beats Quads (R=4) at M=2..4 (1.45ms vs 1.53ms)
+    // with higher occupancy and zero xa[M] register spills!
+    bool use_quads = false;
     if (use_quads) {
         for (size_t i = 0; i < n_jobs; ++i) {
             if (jobs[i].rows % 4 != 0) { use_quads = false; break; }
@@ -1196,8 +1434,9 @@ static bool project_multi(EmlxLinear *linear, id<MTLComputeCommandEncoder> encod
     return true;
 }
 
-static bool project_multi_k4(EmlxLinear *linear, id<MTLComputeCommandEncoder> encoder,
-                             const Projection *jobs, const Slice *slices, size_t n_jobs, size_t inputs) {
+static bool project_multi_k4_ex(EmlxLinear *linear, id<MTLComputeCommandEncoder> encoder,
+                                const Projection *jobs, const Slice *slices, size_t n_jobs, size_t inputs,
+                                bool x_h_ready) {
     MultiShape ms;
     id<MTLResource> __unsafe_unretained bufs[4];
     if (!build_multi_shape(linear, jobs, slices, n_jobs, inputs, true, &ms, bufs)) return false;
@@ -1217,28 +1456,72 @@ static bool project_multi_k4(EmlxLinear *linear, id<MTLComputeCommandEncoder> en
         }
         return false;
     }
-    // Zero-Prep Metal 4.1 Hardware uint4b NAX Split-K for wide-K prefill (M=9..16);
-    // M=2..8 uses 0-barrier AffineMultiK8R2 (faster than 1-barrier Split-K reduce).
-    if (inputs >= 9 && inputs <= 16 && ms.cols >= 8192 && ms.cols <= 8192 && ms.cols % 4096 == 0 &&
-        linear->nax_scratch && linear->u4_nax_multi_64 && linear->u4_nax_multi_reduce) {
+    // Zero-spill concurrent half4 K8R1 for wide-K M = 2..=16 when hc_norm wrote x_h:
+    // splits 9..16 into 2 concurrent barrier-free tiles of <=8 sharing L2-hot weights (~1.0ms vs 1.88ms NAX!).
+    if (x_h_ready && inputs >= 2 && inputs <= 16 && linear->nax_scratch &&
+        ms.cols >= 8192 && ms.cols % 8192 == 0) {
+        size_t t0 = MIN(inputs, (size_t)8);
+        if (linear->pipelines[AffineMultiK8Half + (t0 - 1)].maxTotalThreadsPerThreadgroup >= 256) {
+            [encoder useResources:bufs count:n_jobs usage:MTLResourceUsageRead];
+            for (size_t done = 0; done < inputs;) {
+                size_t tile = MIN(inputs - done, (size_t)8);
+                MultiShape ms_t = ms;
+                ms_t.inputs = (uint32_t)tile;
+                for (size_t i = 0; i < n_jobs; ++i) {
+                    ms_t.targets[i].out_off = ms.targets[i].out_off + (uint32_t)(done * ms.targets[i].rows);
+                }
+                id<MTLComputePipelineState> p = linear->pipelines[AffineMultiK8Half + (tile - 1)];
+                [encoder setComputePipelineState:p];
+                [encoder setBuffer:linear->nax_scratch offset:done * (size_t)ms.cols * sizeof(uint16_t) atIndex:0];
+                [encoder setBuffer:linear->staging offset:0 atIndex:1];
+                [encoder setBytes:&ms_t length:sizeof(ms_t) atIndex:2];
+                [encoder dispatchThreadgroups:MTLSizeMake(ms.total_rows, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                done += tile;
+            }
+            return true;
+        }
+    }
+    // Single-Half BM=16 BN=64 NAX Split-K=16 for wide-K M=9..16 (fallback when x_h not ready).
+    if (inputs >= 9 && inputs <= 16 && ms.cols == 8192 &&
+        linear->nax_scratch && linear->u4_nax_multi_f16_64 && linear->u4_nax_prep_x_f16 && linear->u4_nax_multi_reduce) {
+        const size_t x_sum_off = 262144u, part_off = 524288u;
+        size_t avail_part = linear->nax_scratch.length > part_off ? (linear->nax_scratch.length - part_off) : 0u;
         uint32_t splits = 16u;
         size_t part_need = (size_t)splits * inputs * ms.total_rows * sizeof(float);
-        if (((ms.cols / 64u) % (splits * 4u) == 0u) && part_need <= linear->nax_scratch.length) {
+        if (((ms.cols / 64u) % (splits * 4u) == 0u) && part_need <= avail_part) {
             size_t total_blocks = 0;
-            for (size_t i = 0; i < n_jobs; ++i) total_blocks += (ms.targets[i].rows + 63) / 64;
+            for (size_t i = 0; i < n_jobs; ++i) total_blocks += (ms.targets[i].rows + 63u) / 64u;
             id<MTLResource> nres = linear->nax_scratch;
+            if (!x_h_ready) {
+                struct { uint32_t cols, rows, m, splits; float silu_scale; } pp = {
+                    ms.cols, ms.total_rows, (uint32_t)inputs, splits, 0.0f
+                };
+                if (encoder.dispatchType != MTLDispatchTypeSerial)
+                    [encoder memoryBarrierWithResources:&nres count:1];
+                [encoder setComputePipelineState:linear->u4_nax_prep_x_f16];
+                [encoder setBuffer:linear->staging offset:slices[0].input atIndex:0];
+                [encoder setBuffer:linear->nax_scratch offset:0 atIndex:1];
+                [encoder setBuffer:linear->nax_scratch offset:x_sum_off atIndex:2];
+                [encoder setBytes:&pp length:sizeof(pp) atIndex:3];
+                [encoder dispatchThreadgroups:MTLSizeMake(ms.cols / 64u, inputs, 1)
+                        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                if (encoder.dispatchType != MTLDispatchTypeSerial)
+                    [encoder memoryBarrierWithResources:&nres count:1];
+            }
             [encoder useResources:bufs count:n_jobs usage:MTLResourceUsageRead];
-            [encoder memoryBarrierWithResources:&nres count:1];
-            [encoder setComputePipelineState:linear->u4_nax_multi_64];
-            [encoder setBuffer:linear->staging offset:slices[0].input atIndex:0];
-            [encoder setBuffer:linear->nax_scratch offset:0 atIndex:1];
-            [encoder setBytes:&ms length:sizeof(ms) atIndex:2];
-            [encoder setBytes:&splits length:sizeof(splits) atIndex:3];
-            [encoder dispatchThreadgroups:MTLSizeMake(total_blocks, (inputs + 7) / 8, splits)
-                    threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-            [encoder memoryBarrierWithResources:&nres count:1];
-            [encoder setComputePipelineState:linear->u4_nax_multi_reduce];
+            [encoder setComputePipelineState:linear->u4_nax_multi_f16_64];
             [encoder setBuffer:linear->nax_scratch offset:0 atIndex:0];
+            [encoder setBuffer:linear->nax_scratch offset:x_sum_off atIndex:1];
+            [encoder setBuffer:linear->nax_scratch offset:part_off atIndex:2];
+            [encoder setBytes:&ms length:sizeof(ms) atIndex:3];
+            [encoder setBytes:&splits length:sizeof(splits) atIndex:4];
+            [encoder dispatchThreadgroups:MTLSizeMake(total_blocks, 1, splits)
+                    threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            if (encoder.dispatchType != MTLDispatchTypeSerial)
+                [encoder memoryBarrierWithResources:&nres count:1];
+            [encoder setComputePipelineState:linear->u4_nax_multi_reduce];
+            [encoder setBuffer:linear->nax_scratch offset:part_off atIndex:0];
             [encoder setBuffer:linear->staging offset:0 atIndex:1];
             [encoder setBytes:&ms length:sizeof(ms) atIndex:2];
             [encoder setBytes:&splits length:sizeof(splits) atIndex:3];
@@ -1249,24 +1532,19 @@ static bool project_multi_k4(EmlxLinear *linear, id<MTLComputeCommandEncoder> en
         }
     }
     if (inputs > 8) return false;
-    bool use_r4 = (inputs >= 7 && inputs <= 8 && ms.cols >= 8192 && ms.cols % 8192 == 0);
-    if (use_r4) {
-        for (size_t i = 0; i < n_jobs; ++i) {
-            if (jobs[i].rows % 4 != 0) { use_r4 = false; break; }
+    // Cold-DRAM proven: half4 K8R1 (0.432ms @ M=4, 0.624ms @ M=8 vs 0.772/0.886ms!) when hc_norm wrote x_h.
+    if (x_h_ready && linear->nax_scratch && ms.cols >= 8192 && ms.cols % 8192 == 0) {
+        id<MTLComputePipelineState> p = linear->pipelines[AffineMultiK8Half + (inputs - 1)];
+        if (p.maxTotalThreadsPerThreadgroup >= 256) {
+            [encoder useResources:bufs count:n_jobs usage:MTLResourceUsageRead];
+            [encoder setComputePipelineState:p];
+            [encoder setBuffer:linear->nax_scratch offset:0 atIndex:0];
+            [encoder setBuffer:linear->staging offset:0 atIndex:1];
+            [encoder setBytes:&ms length:sizeof(ms) atIndex:2];
+            [encoder dispatchThreadgroups:MTLSizeMake(ms.total_rows, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            return true;
         }
-        if (use_r4 && linear->pipelines[AffineMultiK8R4 + (inputs - 1)].maxTotalThreadsPerThreadgroup < 256)
-            use_r4 = false;
-    }
-    if (use_r4) {
-        id<MTLComputePipelineState> p = linear->pipelines[AffineMultiK8R4 + (inputs - 1)];
-        [encoder useResources:bufs count:n_jobs usage:MTLResourceUsageRead];
-        [encoder setComputePipelineState:p];
-        [encoder setBuffer:linear->staging offset:slices[0].input atIndex:0];
-        [encoder setBuffer:linear->staging offset:0 atIndex:1];
-        [encoder setBytes:&ms length:sizeof(ms) atIndex:2];
-        [encoder dispatchThreadgroups:MTLSizeMake(ms.total_rows / 4, 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        return true;
     }
     bool use_r2 = inputs <= 8;
     if (use_r2) {
@@ -1618,6 +1896,75 @@ bool emlx_restore_buffers(void *handle, void *snapshot, void *const *dst_bufs, s
 void emlx_drop_snapshot(void *snapshot) {
     @autoreleasepool {
         if (snapshot) (void)(__bridge_transfer NSArray *)snapshot;
+    }
+}
+
+// Allocate independent Metal buffer clones of `src_bufs[0..count]` in one single blit CB.
+// On success, writes retained `id<MTLBuffer>` handles into `dst_bufs[i]` (owned by caller).
+bool emlx_clone_buffers_raw(void *handle, void *const *src_bufs, void **dst_bufs, size_t count) {
+    @autoreleasepool {
+        if (!handle || !src_bufs || !dst_bufs || count == 0) return false;
+        EmlxLinear *linear = (__bridge EmlxLinear *)handle;
+        id<MTLDevice> dev = linear->queue.device;
+        NSMutableArray<id<MTLBuffer>> *copies = [NSMutableArray arrayWithCapacity:count];
+        id<MTLCommandBuffer> cmd = sync_command_buffer(linear->queue);
+        if (!cmd) return false;
+        id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+        if (!blit) return false;
+        for (size_t i = 0; i < count; ++i) {
+            if (!src_bufs[i]) {
+                [blit endEncoding];
+                return false;
+            }
+            id<MTLBuffer> src = (__bridge id<MTLBuffer>)src_bufs[i];
+            MTLResourceOptions opts = (src.storageMode == MTLStorageModePrivate)
+                ? (MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked)
+                : MTLResourceStorageModeShared;
+            id<MTLBuffer> dst = [dev newBufferWithLength:src.length options:opts];
+            if (!dst) {
+                [blit endEncoding];
+                return false;
+            }
+            [blit copyFromBuffer:src sourceOffset:0 toBuffer:dst destinationOffset:0 size:src.length];
+            [copies addObject:dst];
+        }
+        [blit endEncoding];
+        [cmd commit];
+        ++linear->waits;
+        [cmd waitUntilCompleted];
+        if (cmd.status != MTLCommandBufferStatusCompleted) return false;
+        for (size_t i = 0; i < count; ++i) {
+            dst_bufs[i] = (__bridge_retained void *)copies[i];
+        }
+        return true;
+    }
+}
+
+void emlx_rdadvise_batch(const int *fds, const int64_t *offs, const int32_t *lens, size_t count) {
+    if (!fds || !offs || !lens || count == 0) return;
+    // Deduplicate 16 KiB VM pages in O(1) via a small stack table so repeated
+    // n-grams/tokens never issue redundant F_RDADVISE syscalls.
+    enum { TabSize = 2048, TabMask = TabSize - 1 };
+    uint64_t seen[TabSize];
+    memset(seen, 0, sizeof(seen));
+    for (size_t i = 0; i < count; ++i) {
+        int fd = fds[i];
+        int32_t len = lens[i];
+        int64_t off = offs[i];
+        if (fd < 0 || len <= 0 || off < 0) continue;
+        int64_t pg_start = off & ~(int64_t)16383;
+        int64_t pg_end = (off + (int64_t)len + 16383) & ~(int64_t)16383;
+        int32_t pg_len = (int32_t)(pg_end - pg_start);
+        if (pg_len <= 16384) {
+            uint64_t key = (((uint64_t)(uint32_t)fd) << 40) | ((uint64_t)(pg_start >> 14) + 1ULL);
+            size_t slot = (size_t)((key * 11400714819323198485ULL) >> 53) & TabMask;
+            if (seen[slot] == key) continue;
+            seen[slot] = key;
+        }
+        struct radvisory ra;
+        ra.ra_offset = (off_t)pg_start;
+        ra.ra_count = (int)pg_len;
+        (void)fcntl(fd, F_RDADVISE, &ra);
     }
 }
 

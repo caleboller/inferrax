@@ -55,7 +55,7 @@ API_AVAILABLE(macos(26.0))
     id<MTL4ComputeCommandEncoder> enc4;
     id<MTL4ArgumentTable> arg_table;
     __unsafe_unretained id<MTLComputePipelineState> cur_pso;
-    uint64_t bound_base[16];
+    uint64_t bound_base[31];
     MTL4VisibilityOptions vis_opt;
 }
 - (MTLDispatchType)dispatchType;
@@ -65,6 +65,7 @@ API_AVAILABLE(macos(26.0))
 - (void)setBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index;
 - (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index;
 - (void)dispatchThreadgroups:(MTLSize)threadgroupsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup;
+- (void)dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup;
 - (void)dispatchThreads:(MTLSize)threadsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup;
 - (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained *)resources count:(NSUInteger)count;
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope;
@@ -106,6 +107,7 @@ API_AVAILABLE(macos(26.0))
     uint64_t ev_val;
     uint64_t repair_ev_val;
 
+    id<MTLComputePipelineState> wake_pso;
     EmlxMtl4Encoder *enc_adapter;
 }
 @end
@@ -169,13 +171,46 @@ static inline uint64_t mtl4_ensure_resident(EmlxMtl4State *m4, id<MTLBuffer> buf
 }
 
 API_AVAILABLE(macos(26.0))
-static inline void mtl4_flush_residency(EmlxMtl4State *m4) {
+static inline bool mtl4_flush_residency(EmlxMtl4State *m4) {
     os_unfair_lock_lock(&m4->res_lock);
-    if (m4->res_dirty) {
+    bool was_dirty = m4->res_dirty;
+    if (was_dirty) {
         [m4->res_set commit];
         m4->res_dirty = false;
     }
     os_unfair_lock_unlock(&m4->res_lock);
+    return was_dirty;
+}
+
+// Flush pending residency additions AND submit a 1-thread no-op compute dispatch
+// to `m4->q4` so the macOS Metal 4 driver keeps `m4->res_set` wired and active
+// asynchronously while Metal 3 prefill runs (eliminates round-1 decode stall).
+API_AVAILABLE(macos(26.0))
+static inline void mtl4_prime_residency(EmlxMtl4State *m4, bool force_wake) {
+    if (!m4) return;
+    bool was_dirty = mtl4_flush_residency(m4);
+    if (!was_dirty && !force_wake) return;
+    if (!m4->repair_alloc || !m4->repair_cb || !m4->repair_at || !m4->wake_pso) return;
+    if (m4->repair_ev_val > 0 && m4->ev.signaledValue < m4->repair_ev_val) {
+        // Previous wake is still in flight; don't block prefill unless residency changed.
+        if (!was_dirty) return;
+        [m4->ev waitUntilSignaledValue:m4->repair_ev_val timeoutMS:60000];
+    }
+    [m4->repair_alloc reset];
+    [m4->repair_cb beginCommandBufferWithAllocator:m4->repair_alloc];
+    id<MTL4ComputeCommandEncoder> enc4 = [m4->repair_cb computeCommandEncoder];
+    if (enc4) {
+        [enc4 setArgumentTable:m4->repair_at];
+        [enc4 setComputePipelineState:m4->wake_pso];
+        [m4->repair_at setAddress:m4->ru_gpu atIndex:0];
+        [enc4 dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+        [enc4 endEncoding];
+    }
+    [m4->repair_cb endCommandBuffer];
+    id<MTL4CommandBuffer> arr[1] = { m4->repair_cb };
+    [m4->q4 commit:arr count:1];
+    m4->repair_ev_val = ++m4->ev_val;
+    [m4->q4 signalEvent:m4->ev value:m4->repair_ev_val];
 }
 
 API_AVAILABLE(macos(26.0))
@@ -268,16 +303,18 @@ static void mtl4_unregister_state(EmlxMtl4State *m4) {
     }
 }
 - (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    if (index >= 31) return;
     uint64_t base = mtl4_ensure_resident(state, buffer);
-    if (index < 16) bound_base[index] = base;
+    bound_base[index] = base;
     [arg_table setAddress:(base + offset) atIndex:index];
 }
 - (void)setBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
-    if (index < 16) {
+    if (index < 31) {
         [arg_table setAddress:(bound_base[index] + offset) atIndex:index];
     }
 }
 - (void)setBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
+    if (index >= 31) return;
     size_t aligned = (length + 15u) & ~(size_t)15u;
     if (state->u_cursor + aligned > state->u_cap) {
         state->overflow = true;
@@ -287,7 +324,7 @@ static void mtl4_unregister_state(EmlxMtl4State *m4) {
     state->u_cursor += aligned;
     memcpy(state->u_ptr + off, bytes, length);
     uint64_t addr = state->u_gpu + off;
-    if (index < 16) bound_base[index] = addr;
+    bound_base[index] = addr;
     [arg_table setAddress:addr atIndex:index];
 }
 - (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index {
@@ -295,6 +332,10 @@ static void mtl4_unregister_state(EmlxMtl4State *m4) {
 }
 - (void)dispatchThreadgroups:(MTLSize)threadgroupsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
     [enc4 dispatchThreadgroups:threadgroupsPerGrid threadsPerThreadgroup:threadsPerThreadgroup];
+}
+- (void)dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
+    uint64_t base = mtl4_ensure_resident(state, indirectBuffer);
+    [enc4 dispatchThreadgroupsWithIndirectBuffer:(base + indirectBufferOffset) threadsPerThreadgroup:threadsPerThreadgroup];
 }
 - (void)dispatchThreads:(MTLSize)threadsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
     [enc4 dispatchThreads:threadsPerGrid threadsPerThreadgroup:threadsPerThreadgroup];
@@ -356,7 +397,7 @@ static EmlxMtl4State *mtl4_state_create(id<MTLDevice> device, size_t uniform_byt
     [q4 addResidencySet:rset];
 
     MTL4ArgumentTableDescriptor *atd = [MTL4ArgumentTableDescriptor new];
-    atd.maxBufferBindCount = 16;
+    atd.maxBufferBindCount = 31;
     id<MTL4ArgumentTable> at = [device newArgumentTableWithDescriptor:atd error:&err];
     if (!at) { [rset endResidency]; [q4 removeResidencySet:rset]; return nil; }
 
@@ -402,7 +443,7 @@ static EmlxMtl4State *mtl4_state_create(id<MTLDevice> device, size_t uniform_byt
 
     if (with_repair) {
         MTL4ArgumentTableDescriptor *ratd = [MTL4ArgumentTableDescriptor new];
-        ratd.maxBufferBindCount = 8;
+        ratd.maxBufferBindCount = 16;
         m4->repair_at = [device newArgumentTableWithDescriptor:ratd error:&err];
         m4->repair_alloc = [device newCommandAllocator];
         m4->repair_cb = [device newCommandBuffer];

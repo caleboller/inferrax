@@ -6,7 +6,7 @@ mod prefill;
 
 use crate::checkpoint::Checkpoint;
 use crate::linear::NativeProjection;
-use crate::linear::attention::{CachedFinalBindings, CachedPleBindings, CachedRouteBindings, FinalOut, FinalSpec, LogPool, MAX_ROUTED_ROWS, MropeChunk, PleBinding, PleRoute, PleState, Route, RoutedInput, State};
+use crate::linear::attention::{CachedFinalBindings, CachedPleBindings, CachedRouteBindings, FinalOut, FinalSpec, LogPool, MAX_ROUTED_ROWS, MropeChunk, PleBinding, PleCompactItem, PleRoute, PleState, Route, RoutedInput, State, TreeMeta};
 use crate::qwen::{self, dim};
 use crate::vision::PromptMultimodal;
 use math::{NGrams, STREAMS, ShortConv, gate, inject, mix, norm};
@@ -396,6 +396,65 @@ impl Qwen4 {
         true
     }
 
+    /// Deep-clone all live GPU attention/KV/DeltaNet/QSA/PLE state buffers into an
+    /// independent `Qwen4` instance in one single Metal blit command buffer (< 1 ms).
+    /// Enables concurrent shared-prefix serving without stealing or re-prefilling KV state.
+    pub(crate) fn clone_live(&mut self, c: &Checkpoint, pos: usize) -> Option<Self> {
+        if pos == 0 || !self.can_verify() {
+            return None;
+        }
+        let gpu = c.gpu().ok()?;
+        let mut src_ptrs: Vec<*mut std::ffi::c_void> = Vec::with_capacity(self.layers.len() * 2 + 8);
+        // Track which optional slots were pushed per layer: (has_mem, has_qsa_raw, has_qsa_blk, has_ple_ring).
+        let mut mask: Vec<(bool, bool, bool, bool)> = Vec::with_capacity(self.layers.len());
+        for l in &mut self.layers {
+            let st = l.block.resident_state()?;
+            if !st.is_clean_for_prefill(pos, 0) {
+                return None;
+            }
+            let mem = st.memory_ptr();
+            if mem.is_null() {
+                return None;
+            }
+            src_ptrs.push(mem);
+            let qraw = st.qsa_raw_k_ptr();
+            let qblk = st.qsa_block_k_ptr();
+            let has_raw = !qraw.is_null();
+            let has_blk = !qblk.is_null();
+            if has_raw { src_ptrs.push(qraw); }
+            if has_blk { src_ptrs.push(qblk); }
+            let ple_ring = l.ple.as_ref().map_or(std::ptr::null_mut(), |p| p.gpu_state.ring_ptr());
+            let has_ple = !ple_ring.is_null();
+            if has_ple { src_ptrs.push(ple_ring); }
+            mask.push((true, has_raw, has_blk, has_ple));
+        }
+        let mut cloned = Self::new(c).ok()?;
+        cloned.set_context_limit(self.limit);
+        let dst_ptrs = gpu.clone_buffers_raw(&src_ptrs)?;
+        let mut di = 0usize;
+        for ((dst_l, src_l), &(has_mem, has_raw, has_blk, has_ple)) in
+            cloned.layers.iter_mut().zip(self.layers.iter_mut()).zip(&mask)
+        {
+            let mem = if has_mem { let p = dst_ptrs[di]; di += 1; p } else { std::ptr::null_mut() };
+            let qraw = if has_raw { let p = dst_ptrs[di]; di += 1; p } else { std::ptr::null_mut() };
+            let qblk = if has_blk { let p = dst_ptrs[di]; di += 1; p } else { std::ptr::null_mut() };
+            let ple_ring = if has_ple { let p = dst_ptrs[di]; di += 1; p } else { std::ptr::null_mut() };
+            let src_st = src_l.block.resident_state()?;
+            let dst_st = dst_l.block.resident_state()?;
+            dst_st.adopt_cloned_state(gpu, src_st, mem, qraw, qblk);
+            if let (Some(dst_p), Some(src_p)) = (&mut dst_l.ple, &src_l.ple) {
+                dst_p.ngrams = src_p.ngrams.clone();
+                dst_p.conv = src_p.conv.clone();
+                dst_p.gpu_pos = src_p.gpu_pos;
+                if has_ple {
+                    dst_p.gpu_state.adopt_cloned_ring(gpu, ple_ring);
+                }
+            }
+        }
+        cloned.rope_delta = self.rope_delta;
+        Some(cloned)
+    }
+
     pub(crate) fn save(&mut self, c: &Checkpoint, pos: usize, span: usize) -> Result<Option<Snapshot>, String> {
         if !self.can_verify() { return Err("verification requires resident Qwen4 attention".into()); }
         let gpu = c.gpu()?;
@@ -438,6 +497,160 @@ impl Qwen4 {
         Ok(())
     }
 
+    pub(crate) fn accept_tree(&mut self, c: &Checkpoint, saved: Snapshot, accepted_tokens: &[u32], path: &[u32]) -> Result<(), String> {
+        if !saved.recorded {
+            return Err("tree verification requires recorded snapshot".into());
+        }
+        let width = self.width as u32;
+        let eps = self.eps;
+        let ple_compacts: Vec<PleCompactItem> = self.layers.iter()
+            .filter_map(|l| l.ple.as_ref())
+            .map(|p| PleCompactItem {
+                ring: p.gpu_state.ring_ptr(),
+                width,
+                kernel: p.meta.kernel as u32,
+                dilation: p.meta.dilation as u32,
+                ring_cap: p.meta.ring_cap as u32,
+                eps,
+            })
+            .collect();
+        State::accept_tree(
+            c.gpu()?,
+            self.layers.iter_mut().filter_map(|l| l.block.resident_state()),
+            &ple_compacts,
+            saved.pos,
+            saved.span,
+            path,
+        )?;
+        let rejected = saved.span - accepted_tokens.len();
+        for (p, (ngrams, _, saved_pos)) in self.layers.iter_mut().filter_map(|l| l.ple.as_mut()).zip(saved.ple) {
+            p.gpu_pos = saved_pos + accepted_tokens.len() as u32;
+            p.conv.finish_window(rejected);
+            p.ngrams = ngrams;
+            for &token in accepted_tokens { p.ngrams.rows(token); }
+        }
+        Ok(())
+    }
+
+    /// Evaluate a speculative token tree (`2..=16` nodes in topological order) in one
+    /// routed GPU pass (with token-independent cold-miss recovery if needed).
+    pub(crate) fn forward_tree_capturing(
+        &mut self,
+        c: &Checkpoint,
+        tokens: &[u32],
+        tree: &TreeMeta,
+        start: usize,
+        capture_layers: Option<&[usize]>,
+        greedy_head: Option<(&str, bool)>,
+    ) -> Result<Option<BatchOut>, String> {
+        let n = tokens.len();
+        if !(2..=Self::BATCH_ROWS).contains(&n) || !c.supports_resident_projections() {
+            return Ok(None);
+        }
+        let count = self.layers.len();
+        if count == 0 || self.layers.iter().any(|l| !l.block.mlp.is_routed() || l.ple.as_ref().is_some_and(|p| !p.gpu_ready(c))) {
+            return Ok(None);
+        }
+        let width = self.width;
+        let eps = self.eps;
+        let final_base = self.final_base;
+        let final_ids = self.final_ids;
+        let lm_head_id = self.lm_head_id;
+        let cached_final = self.cached_final.clone();
+        let cap_ids = capture_layers.unwrap_or(&[]);
+        let cap_k = cap_ids.len();
+        let final_cap_slot = cap_ids.iter().position(|&id| id + 1 == count);
+
+        let mut streams: Vec<Vec<f32>> = Vec::with_capacity(n);
+        if let Some(eid) = self.embed_id {
+            let reqs: Vec<(usize, &str, usize)> = tokens
+                .iter()
+                .map(|&tok| (eid, self.embed_base, tok as usize))
+                .collect();
+            c.prefetch_rows_by_id(&reqs);
+        }
+        for &tok in tokens {
+            streams.push(self.embed_at(c, tok, start, None)?);
+        }
+        let mut captures: Vec<Vec<f32>> = if cap_k == 0 {
+            Vec::new()
+        } else {
+            vec![vec![0.0f32; cap_k * width]; n]
+        };
+        let mut i = 0usize;
+        let mut final_out: Option<FinalOut> = None;
+        while i < count {
+            if crate::interrupted() { return Err("interrupted".into()); }
+            let end = count.min(i + State::MAX_DEPTH);
+            let final_spec = if end == count {
+                build_final_spec(c, final_base, final_ids, lm_head_id, Some(&cached_final), greedy_head, final_cap_slot.is_some())?
+            } else {
+                None
+            };
+            let xs: Vec<&[f32]> = streams.iter().map(Vec::as_slice).collect();
+            let mut seq = [(&mut self.layers[i..end], tokens)];
+            let (advanced, batch, layer_caps, fout) = routed_span(
+                c, &mut seq, &xs, start, eps, i, cap_ids, final_spec, None, Some(tree),
+            )?;
+            if advanced == 0 {
+                return Ok(None);
+            }
+            for (slot, data) in layer_caps {
+                for t in 0..n {
+                    let src = &data[t * width..(t + 1) * width];
+                    captures[t][slot * width..(slot + 1) * width].copy_from_slice(src);
+                }
+            }
+            if let Some(err) = batch.iter().find_map(|r| r.failure) {
+                return Err(format!("Qwen4 tree at positions {start}..{}: {err}", start + n));
+            }
+            let last_layer = i + advanced - 1;
+            if batch.iter().all(|r| r.complete) {
+                if let Some(out) = fout {
+                    final_out = Some(out);
+                    break;
+                }
+                for (dst, row) in streams.iter_mut().zip(batch) {
+                    *dst = row.residual;
+                }
+            } else {
+                // Token-independent cold-miss recovery in chunks of <= 8 tokens.
+                let mlp = &self.layers[last_layer].block.mlp;
+                let mut rows_mut = batch;
+                for (t_base, chunk) in rows_mut.chunks_mut(Self::BATCH_TOKENS).enumerate() {
+                    let inputs: Vec<&RoutedInput> = chunk.iter().collect();
+                    let outputs = mlp.selected(c, &inputs)?;
+                    for (j, (row, x)) in chunk.iter_mut().zip(outputs).enumerate() {
+                        if row.selection.is_some() {
+                            math::inject_scaled(&mut row.residual, &x, &row.inject)?;
+                        } else {
+                            inject(&mut row.residual, &x, &row.inject)?;
+                        }
+                        streams[t_base * Self::BATCH_TOKENS + j] = std::mem::take(&mut row.residual);
+                    }
+                }
+            }
+            i += advanced;
+        }
+        if let Some(out) = final_out {
+            if let Some(slot) = final_cap_slot {
+                for (t, v) in out.hidden.iter().enumerate() {
+                    captures[t][slot * width..(slot + 1) * width].copy_from_slice(v);
+                }
+            }
+            return Ok(Some(BatchOut { hidden: out.hidden, captured: captures, greedy: out.tokens }));
+        }
+        let xs: Vec<&[f32]> = streams.iter().map(Vec::as_slice).collect();
+        let mixed = mixers(c, final_base, &xs, eps, false)?;
+        let hidden: Vec<Vec<f32>> = mixed.into_iter().map(|(h, _)| h).collect();
+        if let Some(slot) = final_cap_slot {
+            for (t, v) in hidden.iter().enumerate() {
+                captures[t][slot * width..(slot + 1) * width].copy_from_slice(v);
+            }
+        }
+        Ok(Some(BatchOut { hidden, captured: captures, greedy: None }))
+    }
+
     pub(crate) fn restore(&mut self, snapshot: Snapshot) {
         let mut saved = snapshot.ple.into_iter();
         for layer in &mut self.layers {
@@ -450,6 +663,31 @@ impl Qwen4 {
 
     pub(crate) fn check_position(&self, pos: usize) -> Result<(), String> {
         check_position(pos, self.limit)
+    }
+
+    fn embed_into_1s_at(
+        &self,
+        c: &Checkpoint,
+        token: u32,
+        pos: usize,
+        mm: Option<&PromptMultimodal>,
+        dst: &mut Vec<f32>,
+    ) -> Result<(), String> {
+        if let Some(vis) = mm.and_then(|m| m.embed_at(pos)) {
+            if vis.len() != self.width {
+                return Err(format!("invalid vision embedding width {} != {}", vis.len(), self.width));
+            }
+            dst.clear();
+            dst.extend_from_slice(vis);
+            return Ok(());
+        }
+        dst.clear();
+        let len = match self.embed_id {
+            Some(id) => c.row_into_by_id(id, self.embed_base, token as usize, dst)?,
+            None => c.row_into(self.embed_base, token as usize, dst)?,
+        };
+        if len != self.width { return Err("invalid Qwen4 embedding width".into()); }
+        Ok(())
     }
 
     fn embed_into_at(
@@ -560,7 +798,7 @@ impl Qwen4 {
                 let res = {
                     let mut seq = [(&mut state.layers[..], *tokens)];
                     let xs = [embed_buf.as_slice()];
-                    routed_span(c, &mut seq, &xs, *start, eps, 0, cap_ids, final_spec, mrope)
+                    routed_span(c, &mut seq, &xs, *start, eps, 0, cap_ids, final_spec, mrope, None)
                 };
                 state.embed_buf = embed_buf;
                 match res {
@@ -700,7 +938,7 @@ impl Qwen4 {
                     let final_spec = if end == count {
                         build_final_spec(c, final_base, final_ids, lm_head_id, Some(&cached_final), greedy_head, final_cap_slot.is_some()).ok().flatten()
                     } else { None };
-                    match routed_span(c, &mut layers, &xs, start, eps, i, cap_ids, final_spec, mrope) {
+                    match routed_span(c, &mut layers, &xs, start, eps, i, cap_ids, final_spec, mrope, None) {
                         Ok((0, _, _, _)) => continue, // no submission, eligible for the ordinary path
                         Ok((advanced, batch, layer_caps, final_out)) => {
                             for (slot, data) in layer_caps {
@@ -1036,7 +1274,7 @@ fn mix_active(c: &Checkpoint, base: &str, spans: &mut [Vec<Result<Vec<f32>, Stri
 
 fn routed_span(c: &Checkpoint, sequences: &mut [(&mut [Layer], &[u32])], streams: &[&[f32]], pos: usize, eps: f32,
                first_layer: usize, capture_layers: &[usize], final_spec: Option<FinalSpec<'_>>,
-               mrope: Option<MropeChunk<'_>>)
+               mrope: Option<MropeChunk<'_>>, tree: Option<&TreeMeta>)
     -> Result<(usize, Vec<RoutedInput>, Vec<(usize, Vec<f32>)>, Option<FinalOut>), String>
 {
     let batch_size = sequences.len();
@@ -1057,7 +1295,11 @@ fn routed_span(c: &Checkpoint, sequences: &mut [(&mut [Layer], &[u32])], streams
             if batch_size == 1 {
                 let (layers, tokens) = &sequences[0];
                 let ple = layers[j].ple.as_ref().ok_or("inconsistent PLE layer across batch")?;
-                let (embeds, ng) = ple.peek_embeddings(c, tokens)?;
+                let (embeds, ng) = if let Some(tm) = tree {
+                    ple.peek_embeddings_tree(c, tokens, &tm.parent[..tokens.len()])?
+                } else {
+                    ple.peek_embeddings(c, tokens)?
+                };
                 ple_embeds[j] = Some((embeds, vec![ng]));
             } else {
                 let mut embeds = Vec::new();
@@ -1105,7 +1347,11 @@ fn routed_span(c: &Checkpoint, sequences: &mut [(&mut [Layer], &[u32])], streams
     }
     let slabs = cache.as_deref().map_or(&[][..], |c| c.slab_handles());
     let tail = (routes.len() == total_layers).then_some(final_spec).flatten();
-    let (advanced, rows, final_out) = State::routed(c.gpu()?, &mut routes, streams, pos, eps, slabs, tail, mrope)
+    let (advanced, rows, final_out) = if let Some(tm) = tree {
+        State::routed_tree(c.gpu()?, &mut routes, streams, pos, eps, slabs, tail, tm)
+    } else {
+        State::routed(c.gpu()?, &mut routes, streams, pos, eps, slabs, tail, mrope)
+    }
         .map_err(|e| format!("Qwen4 at positions {pos}..{}: {e}", pos + span))?;
     drop(cache);
     let any_selected = routes[..advanced].iter().any(|r| {
@@ -1197,7 +1443,12 @@ impl Ple {
         let heads = dim(cfg, "heads_per_ngram")?;
         let embed = dim(cfg, "ple_embed_dim")?;
         let read = |key| c.integers(&format!("{base}.ple_embedding.{key}"));
-        let mults = read("layer_multipliers")?;
+        let mults = read("layer_multipliers").map_err(|e| {
+            format!(
+                "{e} (this Qwen4 checkpoint omits PLE metadata tensors, e.g. pruned-PLE `-4bit-text` conversions; \
+                 use a full-PLE MLX checkpoint such as lmstudio-community/Qwen4-35B-A3B-MLX-4bit)"
+            )
+        })?;
         let sizes = read("ngram_heads_vocab_sizes")?;
         if mults.len() != n || sizes.is_empty() || !embed.is_multiple_of(sizes.len()) {
             return Err(format!("invalid {base} n-gram dimensions"));
@@ -1326,18 +1577,70 @@ impl Ple {
         let m = &self.meta;
         let mut ng = self.ngrams.clone();
         let mut embeds = Vec::with_capacity(tokens.len() * m.embed_dim);
-        for &token in tokens {
-            for row in ng.rows(token) {
-                let s_idx = row / m.rows_per_shard;
+        let heads = m.embed_dim / m.head_dim;
+        // Prefetch 128 tokens (<= 2048 rows) ahead via batched F_RDADVISE so cold
+        // 11 GiB PLE table lookups run at full NVMe hardware queue depth.
+        let mut chunk_rows: Vec<(usize, usize)> = Vec::with_capacity(128 * heads);
+        let mut prefetch_reqs: Vec<(usize, &str, usize)> = Vec::with_capacity(128 * heads);
+        for tok_chunk in tokens.chunks(128) {
+            chunk_rows.clear();
+            prefetch_reqs.clear();
+            for &token in tok_chunk {
+                for row in ng.rows(token) {
+                    let s_idx = row / m.rows_per_shard;
+                    let local_row = row % m.rows_per_shard;
+                    chunk_rows.push((s_idx, local_row));
+                    if let Some(id) = m.shard_ids[s_idx] {
+                        prefetch_reqs.push((id, m.shard_names[s_idx].as_str(), local_row));
+                    }
+                }
+            }
+            c.prefetch_rows_by_id(&prefetch_reqs);
+            for &(s_idx, local_row) in &chunk_rows {
                 let shard = &m.shard_names[s_idx];
                 let len = match m.shard_ids[s_idx] {
-                    Some(id) => c.row_into_by_id(id, shard, row % m.rows_per_shard, &mut embeds)?,
-                    None => c.row_into(shard, row % m.rows_per_shard, &mut embeds)?,
+                    Some(id) => c.row_into_by_id(id, shard, local_row, &mut embeds)?,
+                    None => c.row_into(shard, local_row, &mut embeds)?,
                 };
                 if len != m.head_dim { return Err(format!("invalid {shard} head width")); }
             }
         }
         Ok((embeds, ng))
+    }
+
+    fn peek_embeddings_tree(&self, c: &Checkpoint, tokens: &[u32], parents: &[i8]) -> Result<(Vec<f32>, NGrams), String> {
+        let m = &self.meta;
+        let mut states: Vec<NGrams> = Vec::with_capacity(tokens.len());
+        let heads = m.embed_dim / m.head_dim;
+        let mut plan: Vec<(usize, usize)> = Vec::with_capacity(tokens.len() * heads);
+        let mut prefetch_reqs: Vec<(usize, &str, usize)> = Vec::with_capacity(tokens.len() * heads);
+        for (idx, (&token, &par)) in tokens.iter().zip(parents).enumerate() {
+            let mut ng = if idx == 0 {
+                self.ngrams.clone()
+            } else {
+                states[par as usize].clone()
+            };
+            for row in ng.rows(token) {
+                let s_idx = row / m.rows_per_shard;
+                let local_row = row % m.rows_per_shard;
+                plan.push((s_idx, local_row));
+                if let Some(id) = m.shard_ids[s_idx] {
+                    prefetch_reqs.push((id, m.shard_names[s_idx].as_str(), local_row));
+                }
+            }
+            states.push(ng);
+        }
+        c.prefetch_rows_by_id(&prefetch_reqs);
+        let mut embeds = Vec::with_capacity(tokens.len() * m.embed_dim);
+        for &(s_idx, local_row) in &plan {
+            let shard = &m.shard_names[s_idx];
+            let len = match m.shard_ids[s_idx] {
+                Some(id) => c.row_into_by_id(id, shard, local_row, &mut embeds)?,
+                None => c.row_into(shard, local_row, &mut embeds)?,
+            };
+            if len != m.head_dim { return Err(format!("invalid {shard} head width")); }
+        }
+        Ok((embeds, states.into_iter().next().unwrap_or_else(|| self.ngrams.clone())))
     }
 
     fn route_ple<'a>(&'a mut self, c: &'a Checkpoint, embeds: Vec<f32>) -> Result<Option<PleRoute<'a>>, String> {

@@ -1148,3 +1148,172 @@ fn mistral5_wy_nax_gdp_and_sparse_mqa_match_serial_decode() {
         tok_pf = inferrax::greedy_token(&l).unwrap();
     }
 }
+
+#[test]
+fn qwen35_affine_u4_single_cb_matches_cpu_with_single_wait_per_token() {
+    // Regression test for Issue #16: 4-bit g64 MLX affine Qwen3.5 checkpoints must hit
+    // the single-command-buffer GpuQwen35 engine (1 Metal wait/token instead of hundreds)
+    // and match the exact CPU fallback across prefill + continuation decode.
+    let f = Fixture::new();
+    let hidden = 256usize;
+    let inter = 512usize;
+    let vocab = 16usize;
+    let nq = 2usize;
+    let nk = 1usize;
+    let head_dim = 128usize;
+    let lin_nk = 1usize;
+    let lin_nv = 2usize;
+    let lin_dk = 128usize;
+    let lin_dv = 128usize;
+    let conv_k = 4usize;
+    let channels = 2 * lin_nk * lin_dk + lin_nv * lin_dv;
+
+    f.json("config.json", json!({
+        "model_type": "qwen3_5",
+        "text_config": {
+            "model_type": "qwen3_5_text",
+            "vocab_size": vocab,
+            "hidden_size": hidden,
+            "intermediate_size": inter,
+            "num_hidden_layers": 2,
+            "num_attention_heads": nq,
+            "num_key_value_heads": nk,
+            "head_dim": head_dim,
+            "linear_num_key_heads": lin_nk,
+            "linear_num_value_heads": lin_nv,
+            "linear_key_head_dim": lin_dk,
+            "linear_value_head_dim": lin_dv,
+            "linear_conv_kernel_dim": conv_k,
+            "layer_types": ["linear_attention", "full_attention"],
+            "rms_norm_eps": 1e-6,
+            "partial_rotary_factor": 0.25,
+            "rope_theta": 100000.0,
+            "attn_output_gate": true,
+            "attention_bias": false,
+            "tie_word_embeddings": false,
+            "max_position_embeddings": 128
+        },
+        "quantization": {"bits": 4, "group_size": 64}
+    }));
+
+    struct Q35Builder {
+        header: serde_json::Map<String, Value>,
+        bytes: Vec<u8>,
+    }
+    impl Q35Builder {
+        fn add_raw(&mut self, name: &str, dtype: &str, shape: &[usize], raw: &[u8]) {
+            let start = self.bytes.len();
+            self.bytes.extend_from_slice(raw);
+            self.header.insert(
+                format!("language_model.{name}"),
+                json!({"dtype": dtype, "shape": shape, "data_offsets": [start, self.bytes.len()]}),
+            );
+        }
+        fn add_f32(&mut self, name: &str, shape: &[usize], vals: &[f32]) {
+            let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+            self.add_raw(name, "F32", shape, &raw);
+        }
+        fn add_u4(&mut self, base: &str, rows: usize, cols: usize, seed: usize) {
+            let groups = cols / 64;
+            let codes: Vec<u8> = (0..rows * (cols / 2))
+                .map(|i| ((i.wrapping_mul(13 + seed) ^ (i / 19) ^ (seed * 37)) & 0xff) as u8)
+                .collect();
+            let scales: Vec<u8> = (0..rows * groups)
+                .flat_map(|g| (0x3a80u16 + ((g + seed) % 5) as u16 * 8).to_le_bytes())
+                .collect();
+            let biases: Vec<u8> = (0..rows * groups)
+                .flat_map(|g| (0xbc00u16 + ((g + seed) % 3) as u16 * 8).to_le_bytes())
+                .collect();
+            self.add_raw(&format!("{base}.weight"), "U32", &[rows, cols / 8], &codes);
+            self.add_raw(&format!("{base}.scales"), "BF16", &[rows, groups], &scales);
+            self.add_raw(&format!("{base}.biases"), "BF16", &[rows, groups], &biases);
+        }
+    }
+
+    let mut b = Q35Builder { header: serde_json::Map::new(), bytes: Vec::new() };
+    let emb: Vec<f32> = (0..vocab * hidden)
+        .map(|i| {
+            let tok = i / hidden;
+            let c = i % hidden;
+            let sgn = if (tok * 3 + c) % 2 == 0 { 1.0 } else { -1.0 };
+            sgn * (((tok * 7 + c * 5) % 9 + 1) as f32) * 0.04
+        })
+        .collect();
+    b.add_f32("model.embed_tokens.weight", &[vocab, hidden], &emb);
+    b.add_u4("lm_head", vocab, hidden, 1);
+    b.add_f32("model.norm.weight", &[hidden], &vec![0.05; hidden]);
+
+    for li in 0..2usize {
+        let l = format!("model.layers.{li}");
+        b.add_f32(&format!("{l}.input_layernorm.weight"), &[hidden], &vec![0.05; hidden]);
+        b.add_f32(&format!("{l}.post_attention_layernorm.weight"), &[hidden], &vec![0.05; hidden]);
+        b.add_u4(&format!("{l}.mlp.gate_proj"), inter, hidden, 20 + li * 4);
+        b.add_u4(&format!("{l}.mlp.up_proj"), inter, hidden, 21 + li * 4);
+        b.add_u4(&format!("{l}.mlp.down_proj"), hidden, inter, 22 + li * 4);
+        if li == 0 {
+            let conv_w: Vec<f32> = (0..channels * conv_k)
+                .map(|i| ((((i * 11) % 9) as f32) - 4.0) * 0.02)
+                .collect();
+            b.add_f32(&format!("{l}.linear_attn.conv1d.weight"), &[channels, conv_k, 1], &conv_w);
+            b.add_f32(&format!("{l}.linear_attn.A_log"), &[lin_nv], &[-2.1, -1.8]);
+            b.add_f32(&format!("{l}.linear_attn.dt_bias"), &[lin_nv], &[0.1, -0.15]);
+            b.add_f32(&format!("{l}.linear_attn.norm.weight"), &[lin_dv], &vec![1.0; lin_dv]);
+            b.add_u4(&format!("{l}.linear_attn.in_proj_qkv"), channels, hidden, 2);
+            b.add_u4(&format!("{l}.linear_attn.in_proj_z"), lin_nv * lin_dv, hidden, 3);
+            b.add_u4(&format!("{l}.linear_attn.in_proj_b"), lin_nv, hidden, 4);
+            b.add_u4(&format!("{l}.linear_attn.in_proj_a"), lin_nv, hidden, 5);
+            b.add_u4(&format!("{l}.linear_attn.out_proj"), hidden, lin_nv * lin_dv, 6);
+        } else {
+            b.add_f32(&format!("{l}.self_attn.q_norm.weight"), &[head_dim], &vec![0.05; head_dim]);
+            b.add_f32(&format!("{l}.self_attn.k_norm.weight"), &[head_dim], &vec![0.05; head_dim]);
+            b.add_u4(&format!("{l}.self_attn.q_proj"), 2 * nq * head_dim, hidden, 7);
+            b.add_u4(&format!("{l}.self_attn.k_proj"), nk * head_dim, hidden, 8);
+            b.add_u4(&format!("{l}.self_attn.v_proj"), nk * head_dim, hidden, 9);
+            b.add_u4(&format!("{l}.self_attn.o_proj"), hidden, nq * head_dim, 10);
+        }
+    }
+    f.shard("model.safetensors", Value::Object(b.header), &b.bytes);
+
+    let prompt: Vec<u32> = (0..12).map(|i| (i * 5 + 1) as u32 % vocab as u32).collect();
+
+    // CPU fallback (shared_cache_bytes == 0 disables GpuQwen35).
+    let mut cpu_ckpt = f.open().unwrap();
+    cpu_ckpt.set_shared_cache_bytes(0);
+    let mut cpu_dec = cpu_ckpt.decoder().unwrap();
+    let mut cpu_logits = Vec::new();
+    for &t in &prompt {
+        cpu_logits = cpu_dec.step(t).unwrap();
+    }
+    let mut cpu_toks = vec![inferrax::greedy_token(&cpu_logits).unwrap()];
+    for _ in 0..4 {
+        let l = cpu_dec.step(*cpu_toks.last().unwrap()).unwrap();
+        cpu_toks.push(inferrax::greedy_token(&l).unwrap());
+    }
+
+    // Single-CB GPU path (shared_cache_bytes > 0).
+    let mut gpu_ckpt = f.open().unwrap();
+    gpu_ckpt.set_shared_cache_bytes(64 << 20);
+    let mut gpu_dec = gpu_ckpt.decoder().unwrap();
+    gpu_dec.advance(&prompt[..prompt.len() - 1]).unwrap();
+    let gpu_logits = gpu_dec.step(*prompt.last().unwrap()).unwrap();
+    let pf_err = gpu_logits
+        .iter()
+        .zip(&cpu_logits)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(pf_err < 2e-2, "Qwen3.5 4-bit single-CB prefill logits mismatch: max_err={pf_err}");
+
+    let mut gpu_toks = vec![inferrax::greedy_token(&gpu_logits).unwrap()];
+    let waits_before = gpu_ckpt.metal_waits();
+    for _ in 0..4 {
+        let tok = gpu_dec.greedy(&[*gpu_toks.last().unwrap()]).unwrap();
+        gpu_toks.push(tok);
+    }
+    let waits_after = gpu_ckpt.metal_waits();
+    assert_eq!(gpu_toks, cpu_toks, "Qwen3.5 4-bit single-CB greedy tokens diverged from CPU");
+    assert!(
+        waits_after - waits_before <= 4,
+        "expected <= 1 Metal wait per token on 4-bit Qwen3.5 single-CB path, got {} waits for 4 tokens",
+        waits_after - waits_before
+    );
+}

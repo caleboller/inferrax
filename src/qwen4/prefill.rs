@@ -6,7 +6,7 @@
 //! cascades) while executing projections, GQA FlashAttention, and grouped MoE
 //! on hardware Metal 4.1 NAX tensor cores.
 
-use super::{Layer, Qwen4, STREAMS, build_final_spec};
+use super::{Layer, Qwen4, build_final_spec};
 use crate::checkpoint::Checkpoint;
 use crate::linear::NativeProjection;
 use crate::linear::attention::{CachedRouteBindings, FinalSpec, build_cached_bindings};
@@ -19,7 +19,7 @@ use std::ptr;
 use std::rc::Rc;
 
 const DEFAULT_PREFILL_MIN: usize = 64;
-const DFLASH_CAPTURE_WINDOW: usize = 2048;
+const DFLASH_CAPTURE_WINDOW: usize = 256;
 
 fn prefill_min_tokens() -> usize {
     static MIN_TOK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -218,11 +218,24 @@ impl Qwen4 {
         };
 
         let mut final_hidden = Vec::new();
-        let mut res_host = Vec::new();
         let mut top_ids = Vec::new();
         let mut top_wts = Vec::new();
         let mut cap_scratch = Vec::new();
-        let mut buckets: Vec<Vec<(u32, u32, f32)>> = vec![Vec::new(); 256];
+        let mut exp_counts = [0u32; 256];
+        let mut exp_offsets = [0u32; 257];
+        let mut exp_cursor = [0u32; 256];
+        let mut flat_tok: Vec<u32> = Vec::new();
+        let mut flat_rank: Vec<u8> = Vec::new();
+        let mut flat_wt: Vec<f32> = Vec::new();
+        let mut wave_tiles: Vec<PrefillMoeTile> = Vec::new();
+        let mut wave_tok: Vec<u32> = Vec::new();
+        let mut wave_wt: Vec<f32> = Vec::new();
+        let mut wave_ranges: Vec<(usize, usize, usize, usize)> = Vec::new();
+        let mut waves_ffi: Vec<PrefillMoeWave> = Vec::new();
+        let mut unique_experts: Vec<u32> = Vec::with_capacity(256);
+        let mut hot_ids: Vec<u32> = Vec::with_capacity(256);
+        let mut counts_tmp: Vec<usize> = Vec::with_capacity(256);
+        let mut group_tok_slots: Vec<u32> = Vec::new();
 
         let poison_all = |layers: &mut [Layer]| {
             for l in layers {
@@ -234,36 +247,42 @@ impl Qwen4 {
 
         let mut slab_off = 0usize;
         let prof = std::env::var_os("EMLX_PREFILL_PROF").is_some();
-        let (mut t_emb, mut t_pre_delta, mut t_pre_gqa, mut t_exp, mut t_moe, mut t_fin) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let (mut t_emb, mut t_pre_delta, mut t_pre_gqa, mut t_cpu, mut t_exp, mut t_moe, mut t_fin) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let outer_max = std::env::var("EMLX_PREFILL_OUTER_MAX")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&v| v >= 256)
+            .unwrap_or(PREFILL_OUTER_MAX);
         while slab_off < tokens.len() {
-            let p = (tokens.len() - slab_off).min(PREFILL_OUTER_MAX);
+            let p = (tokens.len() - slab_off).min(outer_max);
             let slab_tokens = &tokens[slab_off..slab_off + p];
             let is_last_slab = slab_off + p == tokens.len();
 
-            // 1. Build initial 4-stream embeddings for all P tokens in this outer slab.
+            // 1. Decode 1-stream embeddings directly into shared Metal emb_1s buffer (zero 805 MiB res_host,
+            //    zero 4x CPU replication, zero memcpy -> GPU broadcasts 1->4 into private res_all in 0.8ms!).
             let t0 = prof.then(std::time::Instant::now);
-            res_host.clear();
-            res_host.reserve(p * STREAMS * width);
+            let emb_dst = match gpu.prefill_begin_1s_map(p, width) {
+                Ok(s) => s,
+                Err(e) => {
+                    poison_all(&mut self.layers);
+                    return Err(e);
+                }
+            };
             let mut tmp_emb = std::mem::take(&mut self.embed_buf);
             let slab_start = start + slab_off;
             for (j, &tok) in slab_tokens.iter().enumerate() {
-                if let Err(e) = self.embed_into_at(c, tok, slab_start + j, mm, &mut tmp_emb) {
+                if let Err(e) = self.embed_into_1s_at(c, tok, slab_start + j, mm, &mut tmp_emb) {
                     self.embed_buf = tmp_emb;
                     poison_all(&mut self.layers);
                     return Err(e);
                 }
-                res_host.extend_from_slice(&tmp_emb);
+                emb_dst[j * width..(j + 1) * width].copy_from_slice(&tmp_emb);
             }
             self.embed_buf = tmp_emb;
             let slab_mrope: Option<(Vec<u32>, [u64; 2])> = mm.and_then(|m| {
                 m.chunk_needs_mrope(slab_start, p)
                     .then(|| (m.chunk_mrope_flat(slab_start, p), m.axis_bits))
             });
-
-            if let Err(e) = gpu.prefill_begin(&res_host, p, width) {
-                poison_all(&mut self.layers);
-                return Err(e);
-            }
             if let Some(t) = t0 { t_emb += t.elapsed().as_secs_f64() * 1000.0; }
 
             // 2. Layer-major loop across all 40 layers over this P-token outer slab!
@@ -404,6 +423,9 @@ impl Qwen4 {
                         qsa_blk_mrope_pos: qbm_ptr,
                         mrope_axis_lo: mp_lo,
                         mrope_axis_hi: mp_hi,
+                        shared_jobs: shared_projs[i],
+                        shared_hidden: hidden as u32,
+                        kv_reserve_toks: (start + tokens.len() + 256).min(self.limit) as u32,
                     };
                     let cap_slice = (cap_local_len > 0).then_some(&mut cap_scratch[..cap_local_len as usize * width]);
                     let tp0 = prof.then(std::time::Instant::now);
@@ -438,24 +460,30 @@ impl Qwen4 {
                     }
                 }
 
-                // 3. Bucket P * top_k assignments by expert_id (0..255) for grouped NAX MoE!
-                for b in &mut buckets {
-                    b.clear();
+                // 3. Zero-allocation counting sort of P * top_k assignments by expert_id (0..255)!
+                let tc0 = prof.then(std::time::Instant::now);
+                let total_assign = p * top_k;
+                exp_counts[..experts].fill(0);
+                for &eid_u32 in &top_ids[..total_assign] {
+                    let eid = eid_u32 as usize;
+                    if eid >= experts {
+                        poison_all(&mut self.layers);
+                        return Err(format!("invalid routed expert id {eid}"));
+                    }
+                    exp_counts[eid] += 1;
                 }
-                for tok in 0..p {
-                    for rank in 0..top_k {
-                        let eid = top_ids[tok * top_k + rank] as usize;
-                        if eid >= experts {
-                            poison_all(&mut self.layers);
-                            return Err(format!("invalid routed expert id {eid}"));
-                        }
-                        buckets[eid].push((tok as u32, rank as u32, top_wts[tok * top_k + rank]));
+                let mut acc = 0u32;
+                unique_experts.clear();
+                for e in 0..experts {
+                    exp_offsets[e] = acc;
+                    exp_cursor[e] = acc;
+                    let cnt = exp_counts[e];
+                    if cnt > 0 {
+                        unique_experts.push(e as u32);
+                        acc += cnt;
                     }
                 }
-                let unique_experts: Vec<u32> = (0..experts)
-                    .filter(|&e| !buckets[e].is_empty())
-                    .map(|e| e as u32)
-                    .collect();
+                exp_offsets[experts] = acc;
 
                 let expected_gu = if (moe_flags & 1) != 0 {
                     (width * hidden / 8 * 5) as u32
@@ -471,23 +499,60 @@ impl Qwen4 {
                 let bytes_per_expert = 2usize * expected_gu as usize + expected_dn as usize;
                 let max_exp_per_group = ((cache_budget / 4) / bytes_per_expert).clamp(1, experts);
                 let num_groups = unique_experts.len().div_ceil(max_exp_per_group).max(1);
+                let single_group = num_groups == 1;
+
+                flat_tok.resize(total_assign, 0);
+                flat_wt.resize(total_assign, 0.0);
+                group_tok_slots.resize(total_assign, 0);
+                if single_group {
+                    for tok in 0..p {
+                        let base = tok * top_k;
+                        for rank in 0..top_k {
+                            let idx = base + rank;
+                            let eid = top_ids[idx] as usize;
+                            let pos = exp_cursor[eid] as usize;
+                            exp_cursor[eid] = (pos + 1) as u32;
+                            flat_tok[pos] = tok as u32;
+                            flat_wt[pos] = top_wts[idx];
+                            group_tok_slots[idx] = pos as u32;
+                        }
+                    }
+                } else {
+                    flat_rank.resize(total_assign, 0);
+                    for tok in 0..p {
+                        let base = tok * top_k;
+                        for rank in 0..top_k {
+                            let idx = base + rank;
+                            let eid = top_ids[idx] as usize;
+                            let pos = exp_cursor[eid] as usize;
+                            exp_cursor[eid] = (pos + 1) as u32;
+                            flat_tok[pos] = tok as u32;
+                            flat_rank[pos] = rank as u8;
+                            flat_wt[pos] = top_wts[idx];
+                        }
+                    }
+                }
 
                 // Classify hot experts in this layer (top half by token count when prefill is
                 // non-trivial) so bounded SLRU caches retain hot experts across all layers.
                 let hot_threshold = if p >= 64 && unique_experts.len() > 16 {
-                    let mut counts: Vec<usize> = unique_experts.iter().map(|&e| buckets[e as usize].len()).collect();
-                    counts.sort_unstable();
-                    counts[counts.len() / 2].max(2)
+                    counts_tmp.clear();
+                    counts_tmp.extend(unique_experts.iter().map(|&e| exp_counts[e as usize] as usize));
+                    counts_tmp.sort_unstable();
+                    counts_tmp[counts_tmp.len() / 2].max(2)
                 } else {
                     usize::MAX
                 };
+                if let Some(t) = tc0 { t_cpu += t.elapsed().as_secs_f64() * 1000.0; }
 
                 for (g_idx, group_exps) in unique_experts.chunks(max_exp_per_group).enumerate() {
-                    let hot_ids: Vec<u32> = group_exps
-                        .iter()
-                        .copied()
-                        .filter(|&e| buckets[e as usize].len() >= hot_threshold)
-                        .collect();
+                    hot_ids.clear();
+                    hot_ids.extend(
+                        group_exps
+                            .iter()
+                            .copied()
+                            .filter(|&e| exp_counts[e as usize] as usize >= hot_threshold),
+                    );
                     let te0 = prof.then(std::time::Instant::now);
                     let (addrs, slabs) = match c.ensure_experts_resident(
                         &switch_names_owned,
@@ -507,66 +572,120 @@ impl Qwen4 {
                     };
 
                     // Partition this cache group's assignments into GPU slot waves (<= PREFILL_MAX_SLOTS)
-                    // sharing ONE flat group_tok_slots table so all waves execute in ONE command buffer!
-                    struct WaveBuf {
-                        tiles: Vec<PrefillMoeTile>,
-                        sorted_tok: Vec<u32>,
-                        sorted_wt: Vec<f32>,
-                    }
-                    let mut group_tok_slots = vec![u32::MAX; p * top_k];
-                    let mut wave_bufs: Vec<WaveBuf> = Vec::new();
-                    let mut cur = WaveBuf {
-                        tiles: Vec::new(),
-                        sorted_tok: Vec::new(),
-                        sorted_wt: Vec::new(),
-                    };
-                    let mut global_slot_base = 0u32;
-                    for &eid_u32 in group_exps {
-                        let items = &buckets[eid_u32 as usize];
-                        for chunk64 in items.chunks(64) {
-                            if cur.sorted_tok.len() + chunk64.len() > PREFILL_MAX_SLOTS {
-                                global_slot_base += cur.sorted_tok.len() as u32;
-                                wave_bufs.push(cur);
-                                cur = WaveBuf {
-                                    tiles: Vec::new(),
-                                    sorted_tok: Vec::new(),
-                                    sorted_wt: Vec::new(),
-                                };
+                    // sharing ONE flat group_tok_slots table with ZERO per-wave heap allocations!
+                    let tc1 = prof.then(std::time::Instant::now);
+                    wave_tiles.clear();
+                    wave_ranges.clear();
+                    let (src_tok_ptr, src_wt_ptr) = if single_group {
+                        let mut cur_tile_start = 0usize;
+                        let mut cur_slot_start = 0usize;
+                        let mut cur_slots = 0usize;
+                        for &eid_u32 in group_exps {
+                            let s0 = exp_offsets[eid_u32 as usize] as usize;
+                            let s1 = exp_offsets[eid_u32 as usize + 1] as usize;
+                            let mut off_e = s0;
+                            while off_e < s1 {
+                                let len = (s1 - off_e).min(64);
+                                if cur_slots + len > PREFILL_MAX_SLOTS {
+                                    wave_ranges.push((
+                                        cur_tile_start,
+                                        wave_tiles.len() - cur_tile_start,
+                                        cur_slot_start,
+                                        cur_slots,
+                                    ));
+                                    cur_tile_start = wave_tiles.len();
+                                    cur_slot_start = off_e;
+                                    cur_slots = 0;
+                                }
+                                wave_tiles.push(PrefillMoeTile {
+                                    expert_id: eid_u32,
+                                    slot_start: cur_slots as u32,
+                                    len: len as u32,
+                                    pad: 0,
+                                });
+                                cur_slots += len;
+                                off_e += len;
                             }
-                            let slot_start = cur.sorted_tok.len() as u32;
-                            for &(tok, rank, wt) in chunk64 {
-                                let sl = cur.sorted_tok.len() as u32;
-                                cur.sorted_tok.push(tok);
-                                cur.sorted_wt.push(wt);
-                                group_tok_slots[tok as usize * top_k + rank as usize] =
-                                    global_slot_base + sl;
-                            }
-                            cur.tiles.push(PrefillMoeTile {
-                                expert_id: eid_u32,
-                                slot_start,
-                                len: chunk64.len() as u32,
-                                pad: 0,
-                            });
                         }
-                    }
-                    if !cur.tiles.is_empty() {
-                        wave_bufs.push(cur);
-                    }
+                        if cur_slots > 0 {
+                            wave_ranges.push((
+                                cur_tile_start,
+                                wave_tiles.len() - cur_tile_start,
+                                cur_slot_start,
+                                cur_slots,
+                            ));
+                        }
+                        (flat_tok.as_ptr(), flat_wt.as_ptr())
+                    } else {
+                        group_tok_slots.fill(u32::MAX);
+                        wave_tok.clear();
+                        wave_wt.clear();
+                        let mut cur_tile_start = 0usize;
+                        let mut cur_slot_start = 0usize;
+                        let mut cur_slots = 0usize;
+                        for &eid_u32 in group_exps {
+                            let s0 = exp_offsets[eid_u32 as usize] as usize;
+                            let s1 = exp_offsets[eid_u32 as usize + 1] as usize;
+                            let mut off_e = s0;
+                            while off_e < s1 {
+                                let len = (s1 - off_e).min(64);
+                                if cur_slots + len > PREFILL_MAX_SLOTS {
+                                    wave_ranges.push((
+                                        cur_tile_start,
+                                        wave_tiles.len() - cur_tile_start,
+                                        cur_slot_start,
+                                        cur_slots,
+                                    ));
+                                    cur_tile_start = wave_tiles.len();
+                                    cur_slot_start = wave_tok.len();
+                                    cur_slots = 0;
+                                }
+                                let slot_start = cur_slots as u32;
+                                for k_i in off_e..off_e + len {
+                                    let tok = flat_tok[k_i];
+                                    let rank = flat_rank[k_i] as usize;
+                                    let wt = flat_wt[k_i];
+                                    let global_sl = wave_tok.len() as u32;
+                                    wave_tok.push(tok);
+                                    wave_wt.push(wt);
+                                    group_tok_slots[tok as usize * top_k + rank] = global_sl;
+                                }
+                                wave_tiles.push(PrefillMoeTile {
+                                    expert_id: eid_u32,
+                                    slot_start,
+                                    len: len as u32,
+                                    pad: 0,
+                                });
+                                cur_slots += len;
+                                off_e += len;
+                            }
+                        }
+                        if cur_slots > 0 {
+                            wave_ranges.push((
+                                cur_tile_start,
+                                wave_tiles.len() - cur_tile_start,
+                                cur_slot_start,
+                                cur_slots,
+                            ));
+                        }
+                        (wave_tok.as_ptr(), wave_wt.as_ptr())
+                    };
 
-                    let waves: Vec<PrefillMoeWave> = wave_bufs
-                        .iter()
-                        .map(|wb| PrefillMoeWave {
-                            tiles: wb.tiles.as_ptr(),
-                            num_tiles: wb.tiles.len() as u32,
-                            total_slots: wb.sorted_tok.len() as u32,
-                            sorted_tok: wb.sorted_tok.as_ptr(),
-                            sorted_wt: wb.sorted_wt.as_ptr(),
+                    waves_ffi.clear();
+                    for &(t_off, t_len, s_off, s_len) in &wave_ranges {
+                        waves_ffi.push(PrefillMoeWave {
+                            tiles: unsafe { wave_tiles.as_ptr().add(t_off) },
+                            num_tiles: t_len as u32,
+                            total_slots: s_len as u32,
+                            sorted_tok: unsafe { src_tok_ptr.add(s_off) },
+                            sorted_wt: unsafe { src_wt_ptr.add(s_off) },
                             tok_slots: group_tok_slots.as_ptr(),
                             expert_addrs: flat_addrs.as_ptr(),
                             slabs: slabs.as_ptr(),
                             slab_count: slabs.len(),
-                        })
-                        .collect();
+                        });
+                    }
+                    if let Some(t) = tc1 { t_cpu += t.elapsed().as_secs_f64() * 1000.0; }
 
                     let flags = (if g_idx == 0 { 1u32 } else { 0u32 })
                         | (if g_idx + 1 == num_groups { 2u32 } else { 0u32 })
@@ -578,8 +697,8 @@ impl Qwen4 {
                         top_k: top_k as u32,
                         flags,
                         shared_jobs: shared_projs[i],
-                        waves: waves.as_ptr(),
-                        num_waves: waves.len(),
+                        waves: waves_ffi.as_ptr(),
+                        num_waves: waves_ffi.len(),
                     };
                     let tm0 = prof.then(std::time::Instant::now);
                     if let Err(e) = gpu.prefill_layer_moe(&moe_desc) {
@@ -651,10 +770,10 @@ impl Qwen4 {
             }
         }
         if prof {
-            let tot = t_emb + t_pre_delta + t_pre_gqa + t_exp + t_moe + t_fin;
+            let tot = t_emb + t_pre_delta + t_pre_gqa + t_cpu + t_exp + t_moe + t_fin;
             eprintln!(
-                "PREFILL_PROF n={} start={} total={:.1}ms (emb={:.1} delta30={:.1} gqa10={:.1} experts_io={:.1} moe_gpu={:.1} finish={:.1})",
-                tokens.len(), start, tot, t_emb, t_pre_delta, t_pre_gqa, t_exp, t_moe, t_fin
+                "PREFILL_PROF n={} start={} total={:.1}ms (emb={:.1} delta30={:.1} gqa10={:.1} cpu_sort={:.1} experts_io={:.1} moe_gpu={:.1} finish={:.1})",
+                tokens.len(), start, tot, t_emb, t_pre_delta, t_pre_gqa, t_cpu, t_exp, t_moe, t_fin
             );
         }
 

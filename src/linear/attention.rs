@@ -45,6 +45,96 @@ pub(crate) struct QsaShape {
     pub block_topk: u32, // zero disables sparse QSA
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct TreeMeta {
+    pub enabled: u32,
+    pub count: u32,
+    pub n_branches: u32,
+    pub pad: u32,
+    pub parent: [i8; 16],
+    pub depth: [u8; 16],
+    pub anc_mask: [u16; 16],
+    pub branch_len: [u8; 16],
+    pub branch_fork: [u8; 16],
+    pub branch_nodes: [[u8; 16]; 16],
+}
+
+impl TreeMeta {
+    pub(crate) fn from_parents(parents: &[i8]) -> Result<Self, String> {
+        let n = parents.len();
+        if !(2..=MAX_ROUTED_ROWS).contains(&n) || parents[0] != -1 {
+            return Err("invalid speculative tree topology".into());
+        }
+        let mut meta = Self {
+            enabled: 1,
+            count: n as u32,
+            n_branches: 0,
+            pad: 0,
+            parent: [-1; 16],
+            depth: [0; 16],
+            anc_mask: [0; 16],
+            branch_len: [0; 16],
+            branch_fork: [0; 16],
+            branch_nodes: [[0; 16]; 16],
+        };
+        let mut has_child = [false; 16];
+        meta.anc_mask[0] = 1;
+        for i in 1..n {
+            let p = parents[i];
+            if p < 0 || (p as usize) >= i {
+                return Err("speculative tree must be in topological order".into());
+            }
+            let pu = p as usize;
+            meta.parent[i] = p;
+            meta.depth[i] = meta.depth[pu] + 1;
+            meta.anc_mask[i] = meta.anc_mask[pu] | (1u16 << i);
+            has_child[pu] = true;
+        }
+        let mut leaves: Vec<usize> = (0..n).filter(|&i| !has_child[i]).collect();
+        leaves.sort_by(|&a, &b| meta.depth[b].cmp(&meta.depth[a]).then_with(|| a.cmp(&b)));
+        let mut visited = [false; 16];
+        for (bi, leaf) in leaves.into_iter().enumerate() {
+            let mut path = [0u8; 16];
+            let mut len = 0usize;
+            let mut cur = leaf as i32;
+            while cur >= 0 {
+                path[len] = cur as u8;
+                len += 1;
+                cur = meta.parent[cur as usize] as i32;
+            }
+            path[..len].reverse();
+            let mut fork = len;
+            for d in 0..len {
+                if !visited[path[d] as usize] {
+                    fork = d;
+                    break;
+                }
+            }
+            for &node in &path[..len] {
+                visited[node as usize] = true;
+            }
+            meta.branch_len[bi] = len as u8;
+            meta.branch_fork[bi] = fork as u8;
+            meta.branch_nodes[bi][..len].copy_from_slice(&path[..len]);
+            meta.n_branches = (bi + 1) as u32;
+        }
+        debug_assert!(visited[..n].iter().all(|&v| v));
+        Ok(meta)
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct PleCompactItem {
+    pub ring: *mut c_void,
+    pub width: u32,
+    pub kernel: u32,
+    pub dilation: u32,
+    pub ring_cap: u32,
+    pub eps: f32,
+}
+
 pub(crate) struct State {
     shape: Shape,
     qsa: QsaShape,
@@ -140,6 +230,14 @@ impl PleState {
     pub(crate) fn ring_ptr_mut(&mut self) -> *mut *mut c_void { &mut self.ring }
     fn ptr_mut(&mut self) -> *mut *mut c_void { &mut self.ring }
     pub(crate) fn bind_pool_pub(&mut self, gpu: &Linear) { self.bind_pool(gpu); }
+    pub(crate) fn adopt_cloned_ring(&mut self, gpu: &Linear, ring: *mut c_void) {
+        self.bind_pool(gpu);
+        if !self.ring.is_null() {
+            // SAFETY: replacing any prior owned ring buffer on this fresh state.
+            unsafe { emlx_pool_recycle(self.pool, self.ring) };
+        }
+        self.ring = ring;
+    }
     fn bind_pool(&mut self, gpu: &Linear) {
         if self.pool.is_null() {
             // SAFETY: gpu handle is live; pool is independently ref-counted.
@@ -465,6 +563,13 @@ pub(crate) struct FinalOut {
 }
 
 unsafe extern "C" {
+    fn emlx_attention_apply_tree(
+        handle: *mut c_void, layers: *const AttentionLayer, depth: usize,
+        inputs: *const *const f32, outputs: *const *mut f32, count: usize,
+        slabs: *const *mut c_void, slab_count: usize,
+        tail: *mut FinalTail, tree: *const TreeMeta,
+        advanced: *mut usize, error: *mut c_char, capacity: usize,
+    ) -> bool;
     fn emlx_attention_apply(
         handle: *mut c_void, layers: *const AttentionLayer, depth: usize,
         inputs: *const *const f32, outputs: *const *mut f32, count: usize,
@@ -607,8 +712,40 @@ impl State {
     }
     pub(crate) fn memory_ptr(&self) -> *mut c_void { self.memory }
     pub(crate) fn memory_ptr_mut(&mut self) -> *mut *mut c_void { &mut self.memory }
+    pub(crate) fn qsa_raw_k_ptr(&self) -> *mut c_void { self.qsa_raw_k }
+    pub(crate) fn qsa_block_k_ptr(&self) -> *mut c_void { self.qsa_block_k }
     pub(crate) fn qk_slot(&self) -> u32 { self.qk_slot }
     pub(crate) fn qk_slot_ptr_mut(&mut self) -> *mut u32 { &mut self.qk_slot }
+    pub(crate) fn adopt_cloned_state(
+        &mut self,
+        gpu: &Linear,
+        src: &State,
+        memory: *mut c_void,
+        qsa_raw_k: *mut c_void,
+        qsa_block_k: *mut c_void,
+    ) {
+        self.bind_pool(gpu);
+        if !self.memory.is_null() {
+            unsafe { emlx_pool_recycle(self.pool, self.memory) };
+        }
+        if !self.qsa_raw_k.is_null() {
+            unsafe { emlx_pool_recycle(self.pool, self.qsa_raw_k) };
+        }
+        if !self.qsa_block_k.is_null() {
+            unsafe { emlx_pool_recycle(self.pool, self.qsa_block_k) };
+        }
+        self.memory = memory;
+        self.qsa_raw_k = qsa_raw_k;
+        self.qsa_block_k = qsa_block_k;
+        self.shape = src.shape;
+        self.qsa = src.qsa;
+        self.qk_slot = src.qk_slot;
+        self.backup_qk_slot = src.qk_slot;
+        self.from_backup = false;
+        self.recording = None;
+        self.poisoned = false;
+        self.max_pos = src.max_pos;
+    }
     pub(crate) fn restore_prompt_meta(&mut self, pos: usize, qk_slot: u32) {
         self.shape.pos = pos as u32;
         self.qk_slot = qk_slot;
@@ -771,6 +908,22 @@ impl State {
     pub(crate) fn routed(gpu: &Linear, layers: &mut [Route<'_>], streams: &[&[f32]], pos: usize, eps: f32,
                          slabs: &[*mut c_void], final_spec: Option<FinalSpec<'_>>,
                          mrope: Option<MropeChunk<'_>>)
+        -> Result<(usize, Vec<RoutedInput>, Option<FinalOut>), String>
+    {
+        Self::routed_inner(gpu, layers, streams, pos, eps, slabs, final_spec, mrope, None)
+    }
+
+    pub(crate) fn routed_tree(gpu: &Linear, layers: &mut [Route<'_>], streams: &[&[f32]], pos: usize, eps: f32,
+                              slabs: &[*mut c_void], final_spec: Option<FinalSpec<'_>>,
+                              tree: &TreeMeta)
+        -> Result<(usize, Vec<RoutedInput>, Option<FinalOut>), String>
+    {
+        Self::routed_inner(gpu, layers, streams, pos, eps, slabs, final_spec, None, Some(tree))
+    }
+
+    fn routed_inner(gpu: &Linear, layers: &mut [Route<'_>], streams: &[&[f32]], pos: usize, eps: f32,
+                    slabs: &[*mut c_void], final_spec: Option<FinalSpec<'_>>,
+                    mrope: Option<MropeChunk<'_>>, tree: Option<&TreeMeta>)
         -> Result<(usize, Vec<RoutedInput>, Option<FinalOut>), String>
     {
         if !(1..=MAX_ROUTED_ROWS).contains(&streams.len()) || !(1..=Self::MAX_DEPTH).contains(&layers.len()) || !eps.is_finite() || eps <= 0. {
@@ -1109,10 +1262,11 @@ impl State {
         // SAFETY: work, targets, scratch buffers, optional tail_storage/projections and
         // borrowed route tables remain fixed through synchronous FFI completion.
         let mut advanced = 0;
+        let tree_ptr = tree.map_or(ptr::null(), |t| t as *const TreeMeta);
         let ok = unsafe {
-            emlx_attention_apply(gpu.handle.as_ptr(), descriptors.as_ptr(), descriptors.len(),
+            emlx_attention_apply_tree(gpu.handle.as_ptr(), descriptors.as_ptr(), descriptors.len(),
                 in_ptrs.as_ptr(), out_ptrs.as_ptr(), n_rows, slabs.as_ptr(), slabs.len(),
-                tail_ptr, &mut advanced, scratch.error_buf.as_mut_ptr().cast(), scratch.error_buf.len())
+                tail_ptr, tree_ptr, &mut advanced, scratch.error_buf.as_mut_ptr().cast(), scratch.error_buf.len())
         };
         let n_desc = descriptors.len();
         descriptors.clear();

@@ -36,9 +36,11 @@ struct Sequence<'a> {
     id: String,
     decoder: Option<Decoder<'a>>,
     dflash: Option<dflash2::Session>,
+    pending_tree: Option<dflash2::DraftTree>,
     prefix_offset: usize,
     prompt_len: usize,
     computed: usize,
+    prompt_tokens: Vec<u32>,
     fed_tokens: Vec<u32>,
     image_keys: Vec<ImageSpanKey>,
     multimodal: Option<Arc<PromptMultimodal>>,
@@ -46,6 +48,15 @@ struct Sequence<'a> {
     pending_checkpoints: Vec<usize>,
     resume_drafting: usize,
     mtp_acc_ewma: f32,
+}
+
+struct DeferredSubmit {
+    id: String,
+    tokens: Vec<u32>,
+    max_new: usize,
+    checkpoints: Vec<usize>,
+    multimodal: Option<Arc<PromptMultimodal>>,
+    wait_lcp: usize,
 }
 
 struct PrefixEntry<'a> {
@@ -141,6 +152,7 @@ pub struct Scheduler<'a> {
     core: EngineCore,
     sequences: HashMap<Handle, Sequence<'a>>,
     ids: HashMap<String, Handle>,
+    deferred: VecDeque<DeferredSubmit>,
     pending: Vec<Event>,
     stop_ids: Vec<i32>,
     vocab: u32,
@@ -189,8 +201,8 @@ impl<'a> Scheduler<'a> {
     /// model remains authoritative for every emitted token.
     pub fn with_dflash2(checkpoint: &'a Checkpoint, draft: &'a DFlash2, max_sequences: usize,
                         token_budget: usize, max_drafts: usize) -> Result<Self, String> {
-        if max_drafts == 0 || max_drafts > draft.max_drafts() {
-            return Err(format!("DFlash2 max_drafts must be between 1 and {}", draft.max_drafts()));
+        if max_drafts == 0 || max_drafts >= Qwen4::BATCH_ROWS {
+            return Err(format!("DFlash2 max_drafts must be between 1 and {}", Qwen4::BATCH_ROWS - 1));
         }
         Self::build(checkpoint, Some(draft), max_sequences, token_budget, max_drafts, None, 0)
     }
@@ -198,10 +210,8 @@ impl<'a> Scheduler<'a> {
     /// Build a scheduler with explicit concurrency, token budget, optional
     /// `max_model_len` override, optional DFlash2 draft model, and prefix cache capacity.
     pub fn with_options(checkpoint: &'a Checkpoint, dflash: Option<&'a DFlash2>, opts: SchedulerOptions) -> Result<Self, String> {
-        if let Some(df) = dflash {
-            if opts.lookahead == 0 || opts.lookahead > df.max_drafts() {
-                return Err(format!("DFlash2 max_drafts must be between 1 and {}", df.max_drafts()));
-            }
+        if dflash.is_some() && (opts.lookahead == 0 || opts.lookahead >= Qwen4::BATCH_ROWS) {
+            return Err(format!("DFlash2 max_drafts must be between 1 and {}", Qwen4::BATCH_ROWS - 1));
         }
         Self::build(
             checkpoint,
@@ -266,6 +276,7 @@ impl<'a> Scheduler<'a> {
             .filter(|&token| token < vocab).map(|token| token as i32).collect();
         Ok(Self {
             checkpoint, core, sequences: HashMap::new(), ids: HashMap::new(),
+            deferred: VecDeque::new(),
             pending: Vec::new(), stop_ids, vocab, max_sequences,
             max_model_len_override: max_model_len, context_limit, digits: None, dflash, builtin_mtp, head,
             failure: None, draft_stats: DraftStats::default(),
@@ -354,12 +365,89 @@ impl<'a> Scheduler<'a> {
         let multimodal = multimodal.filter(|m| !m.is_empty());
         let new_image_keys: Vec<ImageSpanKey> = multimodal.as_ref().map_or_else(Vec::new, |m| m.keys());
         self.healthy()?;
-        if self.ids.contains_key(id) || self.pending.iter().any(|e| e.id == id) {
+        if self.ids.contains_key(id)
+            || self.pending.iter().any(|e| e.id == id)
+            || self.deferred.iter().any(|d| d.id == id)
+        {
             return Err(format!("duplicate request id: {id}"));
         }
         if let Some(token) = tokens.iter().find(|&&token| token >= self.vocab) {
             return Err(format!("token {token} outside vocabulary of size {}", self.vocab));
         }
+        let _ = i64::try_from(max_new).map_err(|_| "max_new exceeds i64::MAX")?;
+
+        // Coalesce concurrent cold long-prefix prefills: if another request is already
+        // prefilling a shared prefix >= 512 tokens that is longer than anything cached,
+        // wait until that leader passes the shared boundary and clones its live GPU state
+        // into `prefix_cache` instead of re-prefilling the same prefix concurrently.
+        const COALESCE_MIN_LCP: usize = 512;
+        if self.prefix_cache_cap > 0
+            && self.max_sequences > 1
+            && tokens.len() > COALESCE_MIN_LCP
+            && max_new > 0
+            && tokens.len() <= self.context_limit
+        {
+            let best_cached = self.best_cached_match_len(&tokens, &new_image_keys);
+            let mut best_leader: Option<(Handle, usize)> = None;
+            for (&h, seq) in &self.sequences {
+                if seq.computed >= seq.prompt_len || seq.prompt_tokens.is_empty() {
+                    continue;
+                }
+                let lcp = multimodal_lcp(&tokens, &new_image_keys, &seq.prompt_tokens, &seq.image_keys);
+                let share = lcp.min(tokens.len().saturating_sub(1));
+                if share.saturating_sub(best_cached) >= COALESCE_MIN_LCP && share > seq.computed {
+                    if best_leader.is_none_or(|(_, bl)| share > bl) {
+                        best_leader = Some((h, share));
+                    }
+                }
+            }
+            if let Some((leader_h, share)) = best_leader {
+                if let Some(leader) = self.sequences.get_mut(&leader_h) {
+                    if share < leader.prompt_len && !leader.pending_checkpoints.contains(&share) {
+                        leader.pending_checkpoints.push(share);
+                        leader.pending_checkpoints.sort_unstable();
+                    }
+                }
+                self.deferred.push_back(DeferredSubmit {
+                    id: id.to_owned(),
+                    tokens,
+                    max_new,
+                    checkpoints: checkpoints.to_vec(),
+                    multimodal,
+                    wait_lcp: share,
+                });
+                return Ok(CacheLookup::default());
+            }
+        }
+
+        self.admit_now(id, tokens, max_new, checkpoints, multimodal)
+    }
+
+    fn best_cached_match_len(&self, tokens: &[u32], image_keys: &[ImageSpanKey]) -> usize {
+        let mut best = 0usize;
+        for e in &self.prefix_cache {
+            if e.decoder.position() != Some(e.tokens.len()) || e.tokens.is_empty() {
+                continue;
+            }
+            let lcp = multimodal_lcp(tokens, image_keys, &e.tokens, &e.image_keys);
+            if lcp == e.tokens.len() && e.tokens.len() < tokens.len() {
+                best = best.max(e.tokens.len());
+            } else if let Some(sp) = e.snapshots.iter().map(|s| s.pos()).filter(|&sp| sp > 0 && sp <= lcp && sp < tokens.len() && sp <= e.tokens.len()).max() {
+                best = best.max(sp);
+            }
+        }
+        best
+    }
+
+    fn admit_now(
+        &mut self,
+        id: &str,
+        tokens: Vec<u32>,
+        max_new: usize,
+        checkpoints: &[usize],
+        multimodal: Option<Arc<PromptMultimodal>>,
+    ) -> Result<CacheLookup, String> {
+        let new_image_keys: Vec<ImageSpanKey> = multimodal.as_ref().map_or_else(Vec::new, |m| m.keys());
         let max_tokens = i64::try_from(max_new).map_err(|_| "max_new exceeds i64::MAX")?;
         let mut matched: Option<(PrefixEntry<'a>, bool)> = None;
         let mut best_miss_lcp = 0usize;
@@ -383,6 +471,7 @@ impl<'a> Scheduler<'a> {
                 if lcp == e.tokens.len()
                     && e.tokens.len() < tokens.len()
                     && (self.dflash.is_none()
+                        || e.dflash.is_none()
                         || e.dflash.as_ref().is_some_and(|s| s.fed_and_pending() == e.tokens.len()))
                 {
                     if best.is_none_or(|(_, bl, _)| e.tokens.len() > bl) {
@@ -407,26 +496,83 @@ impl<'a> Scheduler<'a> {
                 }
             }
             if let Some((idx, _, rewind_snap)) = best {
-                if let Some(mut entry) = self.prefix_cache.remove(idx) {
-                    if let Some(sidx) = rewind_snap {
-                        let snap_pos = entry.snapshots[sidx].pos();
-                        let ok = entry.decoder.restore_prompt_snapshot(&entry.snapshots[sidx]);
-                        if ok {
-                            entry.tokens.truncate(snap_pos);
-                            entry.image_keys.retain(|k| k.start + k.n_tokens <= snap_pos);
-                            entry.snapshots.retain(|s| s.pos() <= snap_pos);
-                            if let Some(df) = self.dflash {
-                                entry.dflash = df.session().ok().map(|mut s| {
-                                    s.skip_context(snap_pos);
-                                    s
+                // Under concurrent serving (`max_sequences > 1`), clone the warm GPU prefix
+                // state in < 1 ms so simultaneous requests all hit the same prefix cache entry
+                // instead of the first request removing it and forcing peers to re-prefill.
+                if self.max_sequences > 1 {
+                    if let Some(mut cloned_dec) = self.prefix_cache[idx].decoder.clone_live() {
+                        let entry = &self.prefix_cache[idx];
+                        let cloned_entry = if let Some(sidx) = rewind_snap {
+                            let snap_pos = entry.snapshots[sidx].pos();
+                            if cloned_dec.restore_prompt_snapshot(&entry.snapshots[sidx]) {
+                                let toks = entry.tokens[..snap_pos].to_vec();
+                                let mut imgs = entry.image_keys.clone();
+                                imgs.retain(|k| k.start + k.n_tokens <= snap_pos);
+                                let dflash = self.dflash.and_then(|df| {
+                                    df.session().ok().map(|mut s| {
+                                        s.skip_context(snap_pos);
+                                        s.push_history(&toks);
+                                        s
+                                    })
                                 });
+                                let snaps = cloned_dec.snapshot_prompt().into_iter().collect();
+                                Some((PrefixEntry { tokens: toks, image_keys: imgs, decoder: cloned_dec, dflash, snapshots: snaps }, true))
+                            } else {
+                                None
                             }
-                            matched = Some((entry, true));
                         } else {
-                            self.prefix_cache.push_back(entry);
+                            let toks = entry.tokens.clone();
+                            let imgs = entry.image_keys.clone();
+                            let dflash = self.dflash.and_then(|df| {
+                                df.session().ok().map(|mut s| {
+                                    s.skip_context(toks.len());
+                                    s.push_history(&toks);
+                                    s
+                                })
+                            });
+                            let snaps = cloned_dec.snapshot_prompt().into_iter().collect();
+                            Some((PrefixEntry { tokens: toks, image_keys: imgs, decoder: cloned_dec, dflash, snapshots: snaps }, false))
+                        };
+                        if let Some(ce) = cloned_entry {
+                            if let Some(kept) = self.prefix_cache.remove(idx) {
+                                self.prefix_cache.push_back(kept);
+                            }
+                            matched = Some(ce);
                         }
-                    } else {
-                        matched = Some((entry, false));
+                    }
+                }
+                if matched.is_none() {
+                    if let Some(mut entry) = self.prefix_cache.remove(idx) {
+                        if let Some(sidx) = rewind_snap {
+                            let snap_pos = entry.snapshots[sidx].pos();
+                            let ok = entry.decoder.restore_prompt_snapshot(&entry.snapshots[sidx]);
+                            if ok {
+                                entry.tokens.truncate(snap_pos);
+                                entry.image_keys.retain(|k| k.start + k.n_tokens <= snap_pos);
+                                entry.snapshots.retain(|s| s.pos() <= snap_pos);
+                                if let Some(df) = self.dflash {
+                                    entry.dflash = df.session().ok().map(|mut s| {
+                                        s.skip_context(snap_pos);
+                                        s.push_history(&entry.tokens);
+                                        s
+                                    });
+                                }
+                                matched = Some((entry, true));
+                            } else {
+                                self.prefix_cache.push_back(entry);
+                            }
+                        } else {
+                            if entry.dflash.is_none() {
+                                if let Some(df) = self.dflash {
+                                    entry.dflash = df.session().ok().map(|mut s| {
+                                        s.skip_context(entry.tokens.len());
+                                        s.push_history(&entry.tokens);
+                                        s
+                                    });
+                                }
+                            }
+                            matched = Some((entry, false));
+                        }
                     }
                 }
             }
@@ -495,20 +641,24 @@ impl<'a> Scheduler<'a> {
         };
         if let Some(session) = &mut dflash {
             session.observe_tokens(suffix_u32);
+            session.push_history(suffix_u32);
         }
         let pending_checkpoints = if self.prefix_cache_cap > 0 {
             select_prefill_checkpoints(checkpoints, cached_len, tokens.len())
         } else {
             Vec::new()
         };
+        let prompt_len = tokens.len();
         self.ids.insert(id.to_owned(), handle);
         self.sequences.insert(handle, Sequence {
             id: id.to_owned(),
             decoder,
             dflash,
+            pending_tree: None,
             prefix_offset: cached_len,
-            prompt_len: tokens.len(),
+            prompt_len,
             computed: cached_len,
+            prompt_tokens: if cached_len < prompt_len { tokens } else { Vec::new() },
             fed_tokens,
             image_keys: new_image_keys,
             multimodal,
@@ -536,6 +686,9 @@ impl<'a> Scheduler<'a> {
             && !seq.dflash.as_ref().is_some_and(|s| s.fed_and_pending() == seq.computed)
         {
             return;
+        }
+        if let Some(s) = &mut seq.dflash {
+            s.truncate_history(seq.computed);
         }
         trim_entry_snapshots(&mut seq.snapshots, 6);
         let retained_keys: Vec<ImageSpanKey> = seq.image_keys.into_iter()
@@ -570,8 +723,62 @@ impl<'a> Scheduler<'a> {
     /// Cancel either a waiting or running request immediately. Preserves any valid
     /// already-computed GPU prefix state in the bounded prefix cache so stop-sequence
     /// completions and aborts still hit cache on follow-up turns.
+    fn push_cloned_prefix(&mut self, tokens: Vec<u32>, image_keys: Vec<ImageSpanKey>, decoder: Decoder<'a>) {
+        if self.prefix_cache_cap == 0 || tokens.is_empty() || decoder.position() != Some(tokens.len()) {
+            return;
+        }
+        let retained_keys: Vec<ImageSpanKey> = image_keys
+            .into_iter()
+            .filter(|k| k.start + k.n_tokens <= tokens.len())
+            .collect();
+        if let Some(pos) = self.prefix_cache.iter().position(|e| e.tokens == tokens && e.image_keys == retained_keys) {
+            self.prefix_cache.remove(pos);
+        }
+        while self.prefix_cache.len() >= self.prefix_cache_cap {
+            self.prefix_cache.pop_front();
+        }
+        self.prefix_cache.push_back(PrefixEntry {
+            tokens,
+            image_keys: retained_keys,
+            decoder,
+            dflash: None,
+            snapshots: Vec::new(),
+        });
+    }
+
+    fn drain_ready_deferred(&mut self) {
+        if self.deferred.is_empty() {
+            return;
+        }
+        let count = self.deferred.len();
+        for _ in 0..count {
+            let Some(def) = self.deferred.pop_front() else { break };
+            let def_keys: Vec<ImageSpanKey> = def.multimodal.as_ref().map_or_else(Vec::new, |m| m.keys());
+            let cached_now = self.best_cached_match_len(&def.tokens, &def_keys);
+            let still_has_leader = cached_now < def.wait_lcp
+                && self.sequences.values().any(|seq| {
+                    seq.computed < seq.prompt_len
+                        && seq.computed < def.wait_lcp
+                        && !seq.prompt_tokens.is_empty()
+                        && multimodal_lcp(&def.tokens, &def_keys, &seq.prompt_tokens, &seq.image_keys) >= def.wait_lcp
+                });
+            if still_has_leader {
+                self.deferred.push_back(def);
+                continue;
+            }
+            if let Err(err) = self.admit_now(&def.id, def.tokens, def.max_new, &def.checkpoints, def.multimodal) {
+                self.pending.push(Event { id: def.id, token: None, finished: true, error: Some(err) });
+            }
+        }
+    }
+
     pub fn cancel(&mut self, id: &str) -> Result<(), String> {
         self.healthy()?;
+        if let Some(pos) = self.deferred.iter().position(|d| d.id == id) {
+            self.deferred.remove(pos);
+            self.pending.push(Event { id: id.to_owned(), token: None, finished: true, error: Some("cancelled".into()) });
+            return Ok(());
+        }
         let handle = *self.ids.get(id).ok_or_else(|| format!("unknown request id: {id}"))?;
         self.core.finish(&[handle], FinishReason::Abort).map_err(|e| e.to_string())?;
         if let Some(seq) = self.sequences.remove(&handle) {
@@ -579,12 +786,13 @@ impl<'a> Scheduler<'a> {
         }
         self.ids.remove(id);
         self.pending.push(Event { id: id.to_owned(), token: None, finished: true, error: Some("cancelled".into()) });
+        self.drain_ready_deferred();
         Ok(())
     }
 
-    /// Pending cancellation events count as work, so a drain loop delivers them.
+    /// Pending cancellation events and deferred coalesced submits count as work.
     pub fn is_empty(&self) -> bool {
-        self.sequences.is_empty() && self.pending.is_empty()
+        self.sequences.is_empty() && self.pending.is_empty() && self.deferred.is_empty()
     }
 
     /// Execute one upstream plan and commit its outputs. Partial prompt chunks
@@ -607,6 +815,9 @@ impl<'a> Scheduler<'a> {
     }
 
     fn tick_inner(&mut self) -> Result<Vec<Event>, String> {
+        if self.sequences.is_empty() && !self.deferred.is_empty() {
+            self.drain_ready_deferred();
+        }
         let plan = self.core.schedule().map_err(|e| e.to_string())?;
         if !plan.preempted.is_empty() || !plan.snapshot_restores.is_empty() {
             return Err("unexpected preemption or prefix restore without matching decoder state".into());
@@ -664,9 +875,37 @@ impl<'a> Scheduler<'a> {
             };
             let target_start = time_target.then(std::time::Instant::now);
             let mut mid_snaps: Vec<crate::decoder::PromptSnapshot> = Vec::new();
+            let mut mid_clones: Vec<(usize, Decoder<'a>)> = Vec::new();
+            let mut used_tree = false;
             let mut outputs = if verify {
-                Decoder::verify_chunks_capturing(&mut active, capture_layers)
+                let tree_opt = if active.len() == 1 && last - first == 1 {
+                    self.sequences.get_mut(&plan.handles[first]).and_then(|s| s.pending_tree.take())
+                } else {
+                    for idx in first..last {
+                        if let Some(s) = self.sequences.get_mut(&plan.handles[idx]) {
+                            s.pending_tree = None;
+                        }
+                    }
+                    None
+                };
+                if let Some(tree) = tree_opt {
+                    let (dec0, toks0) = &mut active[0];
+                    let n = toks0.len();
+                    if n >= 2 && n <= tree.tokens.len() && *toks0 == &tree.tokens[..n] {
+                        used_tree = true;
+                        vec![dec0.verify_tree_capturing(toks0, &tree.parents[..n], capture_layers)]
+                    } else {
+                        Decoder::verify_chunks_capturing(&mut active, capture_layers)
+                    }
+                } else {
+                    Decoder::verify_chunks_capturing(&mut active, capture_layers)
+                }
             } else {
+                for idx in first..last {
+                    if let Some(s) = self.sequences.get_mut(&plan.handles[idx]) {
+                        s.pending_tree = None;
+                    }
+                }
                 let single_cps: Vec<usize> = if self.prefix_cache_cap > 0 && last - first == 1 && active.len() == 1 {
                     let h0 = plan.handles[first];
                     self.sequences.get(&h0).map_or_else(Vec::new, |seq| {
@@ -682,6 +921,11 @@ impl<'a> Scheduler<'a> {
                     Vec::new()
                 };
                 if !single_cps.is_empty() {
+                    let clone_cps: Vec<usize> = single_cps
+                        .iter()
+                        .copied()
+                        .filter(|&cp| self.deferred.iter().any(|d| d.wait_lcp == cp))
+                        .collect();
                     let (dec, toks) = &mut active[0];
                     let res = self.ordinary_with_checkpoints(
                         dec,
@@ -690,7 +934,9 @@ impl<'a> Scheduler<'a> {
                         emits[0],
                         capture_layers,
                         &single_cps,
+                        &clone_cps,
                         &mut mid_snaps,
+                        &mut mid_clones,
                     );
                     vec![res.map(|(ids, cap)| (ids, 0, 0, cap))]
                 } else {
@@ -724,6 +970,7 @@ impl<'a> Scheduler<'a> {
                         let advanced = if verify { ids.len() } else { plan.scheduled[i] as usize };
                         if let Some(session) = &mut sequence.dflash {
                             session.observe_tokens(&ids);
+                            session.push_history(&ids);
                             if captured.len() < advanced {
                                 session.skip_context(advanced - captured.len());
                             }
@@ -738,7 +985,11 @@ impl<'a> Scheduler<'a> {
                             self.draft_stats.accepted += hits;
                             self.draft_stats.replayed += replayed;
                             if let Some(session) = &mut sequence.dflash {
-                                session.observe_verification(count, hits);
+                                if used_tree {
+                                    session.observe_tree_verification(count, hits);
+                                } else {
+                                    session.observe_verification(count, hits);
+                                }
                                 if replayed == 0 {
                                     if let Some(ms) = target_ms {
                                         session.observe_verify_timing(count, hits, ms);
@@ -764,12 +1015,45 @@ impl<'a> Scheduler<'a> {
                             }
                         }
                         sequence.computed += advanced;
+                        if sequence.computed >= sequence.prompt_len {
+                            sequence.prompt_tokens.clear();
+                        }
+                        let mut publish_clones: Vec<(Vec<u32>, Vec<ImageSpanKey>, Decoder<'a>)> = Vec::new();
                         if self.prefix_cache_cap > 0 {
-                            sequence.fed_tokens.extend_from_slice(&chunk_tokens[..advanced]);
+                            if verify {
+                                sequence.fed_tokens.push(chunk_tokens[0]);
+                                sequence.fed_tokens.extend_from_slice(&ids[..advanced - 1]);
+                            } else {
+                                sequence.fed_tokens.extend_from_slice(&chunk_tokens[..advanced]);
+                            }
                             if !verify {
                                 if !mid_snaps.is_empty() && i == first {
                                     for s in mid_snaps.drain(..) {
                                         push_snapshot(&mut sequence.snapshots, s);
+                                    }
+                                }
+                                if !mid_clones.is_empty() && i == first {
+                                    for (cp, cloned_dec) in mid_clones.drain(..) {
+                                        if sequence.fed_tokens.len() >= cp {
+                                            publish_clones.push((
+                                                sequence.fed_tokens[..cp].to_vec(),
+                                                sequence.image_keys.clone(),
+                                                cloned_dec,
+                                            ));
+                                        }
+                                    }
+                                }
+                                // If any deferred peer waits at this exact chunk boundary (`computed`),
+                                // clone the live prefix state directly into `prefix_cache` now!
+                                if self.deferred.iter().any(|d| d.wait_lcp == sequence.computed)
+                                    && sequence.fed_tokens.len() == sequence.computed
+                                {
+                                    if let Some(cloned_dec) = decoder.clone_live() {
+                                        publish_clones.push((
+                                            sequence.fed_tokens.clone(),
+                                            sequence.image_keys.clone(),
+                                            cloned_dec,
+                                        ));
                                     }
                                 }
                                 sequence.pending_checkpoints.retain(|&cp| cp > sequence.computed);
@@ -787,6 +1071,7 @@ impl<'a> Scheduler<'a> {
                         }
                         let start = sampled.len();
                         sampled.extend(ids.iter().map(|&id| id as i32));
+                        sequence.pending_tree = None;
                         if !ids.is_empty() && plan.num_draft_tokens_next > 0 && sequence.computed >= sequence.resume_drafting {
                             let req = self.core.request(handle).ok_or("scheduled request disappeared")?;
                             let remaining = (req.max_tokens - req.num_output()).max(0) as usize;
@@ -794,34 +1079,55 @@ impl<'a> Scheduler<'a> {
                                 .min(remaining.saturating_sub(ids.len() + 1))
                                 .min(decoder.context_limit().saturating_sub(sequence.computed + 1));
                             if cap > 0 && !sampled[start..].iter().any(|id| self.stop_ids.contains(id)) {
-                                let proposed: Vec<i32> = if let (Some(df), Some(session)) = (self.dflash, &mut sequence.dflash) {
+                                let seq_count = self.sequences.len();
+                                let sequence = self.sequences.get_mut(&handle).ok_or("scheduled decoder disappeared")?;
+                                if let (Some(df), Some(session)) = (self.dflash, &mut sequence.dflash) {
                                     let anchor = *ids.last().expect("nonempty ids");
-                                    df.propose(session, self.checkpoint, &self.head, anchor, cap)?
-                                        .into_iter().map(|id| id as i32).collect()
-                                } else if self.builtin_mtp {
-                                    let anchor = *ids.last().expect("nonempty ids");
-                                    // Dynamically match MTP draft depth to the acceptance regime so
-                                    // moderate-acceptance realistic text saves lm_head + verify bandwidth
-                                    // (depth 2) while high-acceptance code uses full depth 3+.
-                                    let eff_cap = if sequence.mtp_acc_ewma < 0.40 {
-                                        cap.min(1)
-                                    } else if sequence.mtp_acc_ewma < 1.55 {
-                                        cap.min(2)
+                                    let use_tree = seq_count == 1 && cap >= 2;
+                                    if use_tree {
+                                        let tree = df.propose_tree(
+                                            session, self.checkpoint, &self.head, anchor, cap, &self.stop_ids,
+                                        )?;
+                                        if tree.tokens.len() >= 2 {
+                                            drafts.extend(tree.tokens[1..].iter().map(|&id| id as i32));
+                                            sequence.pending_tree = Some(tree);
+                                        }
                                     } else {
-                                        cap
-                                    };
-                                    decoder.propose_mtp(anchor, eff_cap)?
-                                        .into_iter().map(|id| id as i32).collect()
-                                } else if sequence.prefix_offset > 0 && !sequence.fed_tokens.is_empty() {
-                                    let full: Vec<i32> = sequence.fed_tokens.iter().map(|&t| t as i32).collect();
-                                    lookahead::propose(&full, &sampled[start..], cap, self.vocab, self.digits.as_ref())
+                                        let proposed: Vec<i32> = df
+                                            .propose(session, self.checkpoint, &self.head, anchor, cap)?
+                                            .into_iter().map(|id| id as i32).collect();
+                                        drafts.extend(proposed.into_iter().take_while(|id| !self.stop_ids.contains(id)));
+                                    }
                                 } else {
-                                    lookahead::propose(&req.tokens, &sampled[start..], cap, self.vocab, self.digits.as_ref())
-                                };
-                                drafts.extend(proposed.into_iter().take_while(|id| !self.stop_ids.contains(id)));
+                                    let proposed: Vec<i32> = if self.builtin_mtp {
+                                        let anchor = *ids.last().expect("nonempty ids");
+                                        // Dynamically match MTP draft depth to the acceptance regime so
+                                        // moderate-acceptance realistic text saves lm_head + verify bandwidth
+                                        // (depth 2) while high-acceptance code uses full depth 3+.
+                                        let eff_cap = if sequence.mtp_acc_ewma < 0.40 {
+                                            cap.min(1)
+                                        } else if sequence.mtp_acc_ewma < 1.55 {
+                                            cap.min(2)
+                                        } else {
+                                            cap
+                                        };
+                                        decoder.propose_mtp(anchor, eff_cap)?
+                                            .into_iter().map(|id| id as i32).collect()
+                                    } else if sequence.prefix_offset > 0 && !sequence.fed_tokens.is_empty() {
+                                        let full: Vec<i32> = sequence.fed_tokens.iter().map(|&t| t as i32).collect();
+                                        lookahead::propose(&full, &sampled[start..], cap, self.vocab, self.digits.as_ref())
+                                    } else {
+                                        lookahead::propose(&req.tokens, &sampled[start..], cap, self.vocab, self.digits.as_ref())
+                                    };
+                                    drafts.extend(proposed.into_iter().take_while(|id| !self.stop_ids.contains(id)));
+                                }
                             }
                         }
+                        let sequence = self.sequences.get_mut(&handle).ok_or("scheduled decoder disappeared")?;
                         sequence.decoder = Some(decoder);
+                        for (ptoks, pkeys, pdec) in publish_clones {
+                            self.push_cloned_prefix(ptoks, pkeys, pdec);
+                        }
                     }
                     Err(error) => {
                         // Finish before commit, which skips removed plan handles.
@@ -864,6 +1170,7 @@ impl<'a> Scheduler<'a> {
                 }
             }
         }
+        self.drain_ready_deferred();
         if plan.is_empty() && !self.sequences.is_empty() {
             return Err("core made no progress with live requests".into());
         }
@@ -914,7 +1221,9 @@ impl<'a> Scheduler<'a> {
         emit: bool,
         capture_layers: Option<&[usize]>,
         checkpoints: &[usize],
+        clone_at: &[usize],
         snaps_out: &mut Vec<crate::decoder::PromptSnapshot>,
+        clones_out: &mut Vec<(usize, Decoder<'a>)>,
     ) -> Result<(Vec<u32>, Vec<Vec<f32>>), String> {
         let mut captured_all = Vec::new();
         let mut rel = 0usize;
@@ -926,6 +1235,11 @@ impl<'a> Scheduler<'a> {
             captured_all.extend(cap);
             if let Some(snap) = decoder.snapshot_prompt() {
                 snaps_out.push(snap);
+            }
+            if clone_at.contains(&cp) {
+                if let Some(cloned) = decoder.clone_live() {
+                    clones_out.push((cp, cloned));
+                }
             }
             rel = next_rel;
         }
@@ -967,6 +1281,7 @@ impl<'a> Scheduler<'a> {
             if sequence.dflash.is_none() {
                 let mut session = df.session()?;
                 session.observe_i32(&request.tokens);
+                session.push_history_i32(&request.tokens);
                 sequence.dflash = Some(session);
             }
         }

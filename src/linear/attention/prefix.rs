@@ -1,5 +1,5 @@
 //! Bounded forward factors for resolving a partially accepted Delta window.
-use super::{Linear, MAX_ROUTED_ROWS, Shape, State, emlx_pool_recycle, emlx_pool_release, emlx_pool_retain, metal_error};
+use super::{Linear, MAX_ROUTED_ROWS, PleCompactItem, QsaShape, Shape, State, emlx_pool_recycle, emlx_pool_release, emlx_pool_retain, metal_error};
 use std::{ffi::{c_char, c_void}, ptr, rc::Rc};
 
 // One private allocation per verification window, partitioned by Delta
@@ -54,10 +54,28 @@ struct DeltaRepair {
     src_qk_slot: u32,
 }
 
+#[repr(C)]
+struct GqaCompactItem {
+    shape: Shape,
+    qsa: QsaShape,
+    memory: *mut c_void,
+    qsa_raw_k: *mut c_void,
+    qsa_block_k: *mut c_void,
+    weights_buf: *mut c_void,
+}
+
 unsafe extern "C" {
     fn emlx_attention_log(handle: *mut c_void, bytes: usize) -> *mut c_void;
     fn emlx_delta_repair(handle: *mut c_void, layers: *const DeltaRepair, count: usize, keep: usize,
                          error: *mut c_char, capacity: usize) -> bool;
+    fn emlx_tree_accept(
+        handle: *mut c_void,
+        delta_layers: *const DeltaRepair, delta_count: usize,
+        gqa_layers: *const GqaCompactItem, gqa_count: usize,
+        ple_layers: *const PleCompactItem, ple_count: usize,
+        path: *const u32, keep: usize, base_pos: u32,
+        error: *mut c_char, capacity: usize,
+    ) -> bool;
 }
 
 impl State {
@@ -142,6 +160,60 @@ impl State {
             }
         }
         for state in layers {
+            state.shape.pos = (start + keep) as u32;
+            state.recording = None;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn accept_tree<'a>(gpu: &Linear, layers: impl Iterator<Item = &'a mut Self>,
+                                  ple_compacts: &[PleCompactItem],
+                                  start: usize, span: usize, path: &[u32]) -> Result<(), String> {
+        let keep = path.len();
+        let mut layers: Vec<_> = layers.collect();
+        if !(1..=span).contains(&keep) || path[0] != 0
+            || path.windows(2).any(|w| w[1] <= w[0])
+            || path.iter().any(|&idx| (idx as usize) >= span)
+            || layers.iter().any(|s| s.poisoned || s.from_backup
+                || s.shape.pos as usize != start + span
+                || (s.shape.conv != 0 && !s.recording.as_ref()
+                    .is_some_and(|r| r.start == start && r.span == span)))
+        {
+            return Err("invalid verified attention tree prefix".into());
+        }
+        let delta_jobs: Vec<_> = layers.iter().filter(|s| s.shape.conv != 0).map(|s| DeltaRepair {
+            shape: s.shape,
+            source: if start == 0 { ptr::null_mut() } else { s.backup },
+            memory: s.memory,
+            log: s.log(),
+            src_qk_slot: if start == 0 { 0 } else { s.backup_qk_slot },
+        }).collect();
+        let gqa_jobs: Vec<_> = layers.iter().filter(|s| s.shape.conv == 0).map(|s| GqaCompactItem {
+            shape: Shape { pos: start as u32, ..s.shape },
+            qsa: s.qsa,
+            memory: s.memory,
+            qsa_raw_k: s.qsa_raw_k,
+            qsa_block_k: s.qsa_block_k,
+            weights_buf: s.weights_buf_ptr(),
+        }).collect();
+        let mut error = [0_u8; 4096];
+        // SAFETY: all layer states, backups, logs, KV/QSA/PLE buffers and path stay live for submission.
+        let ok = unsafe {
+            emlx_tree_accept(
+                gpu.handle.as_ptr(),
+                delta_jobs.as_ptr(), delta_jobs.len(),
+                gqa_jobs.as_ptr(), gqa_jobs.len(),
+                ple_compacts.as_ptr(), ple_compacts.len(),
+                path.as_ptr(), keep, start as u32,
+                error.as_mut_ptr().cast(), error.len(),
+            )
+        };
+        if !ok {
+            for state in &mut layers { state.poisoned = true; }
+            return Err(metal_error(&error));
+        }
+        for state in layers {
+            if state.shape.conv > 1 { state.qk_slot = 0; }
             state.shape.pos = (start + keep) as u32;
             state.recording = None;
         }

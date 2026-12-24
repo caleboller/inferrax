@@ -204,8 +204,11 @@ static inline uint32_t quant_nax_k_align(uint32_t fmt) {
 }
 
 static inline bool quant_nax_supported_shape(EmlxLinear *linear, uint32_t fmt, uint32_t rows, uint32_t cols) {
+    if (!linear->has_metal41 || !linear->has_native_nax) return false;
+    // macOS 27.2.1 Metal compiler/driver hangs on MxInt8 NAX shaders (fixed in 27.3).
+    if (fmt == QuantFmtMxInt8 && !linear->has_macos_27_3) return false;
     uint32_t ka = quant_nax_k_align(fmt);
-    return linear->has_metal41 && rows >= 16u && ka != 0u && cols >= ka && (cols % ka == 0u);
+    return rows >= 16u && ka != 0u && cols >= ka && (cols % ka == 0u);
 }
 
 // Pick Split-K factor for small-M NAX so total TGs saturate all 40 Apple Silicon cores.
@@ -932,7 +935,7 @@ uint32_t emlx_linear_get_act_quant(void *handle) {
 bool emlx_quant_has_metal41(void *linear_handle) {
     if (!linear_handle) return false;
     EmlxLinear *linear = (__bridge EmlxLinear *)linear_handle;
-    return linear->has_metal41;
+    return linear->has_metal41 && linear->has_native_nax;
 }
 
 void *emlx_quant_upload(void *linear_handle, const uint8_t *bytes, size_t len,

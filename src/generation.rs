@@ -58,8 +58,22 @@ fn install_sigint_bridge(shutdown: Arc<AtomicBool>) -> thread::JoinHandle<()> {
 }
 
 fn tokenizer(dir: &Path) -> Result<Tokenizer, String> {
-    let mut t = Tokenizer::from_file(dir.join("tokenizer.json"))
-        .map_err(|e| format!("tokenizer.json: {e}"))?;
+    let primary = dir.join("tokenizer.json");
+    let compat = dir.join("tokenizer-compat").join("tokenizer.json");
+    let path = if primary.is_file() {
+        primary
+    } else if compat.is_file() {
+        compat
+    } else {
+        return Err(format!(
+            "tokenizer.json: not found in {} (also checked tokenizer-compat/tokenizer.json; \
+             if this checkpoint only ships tiktoken.model, copy tokenizer-compat/tokenizer.json \
+             from the base model repo)",
+            dir.display()
+        ));
+    };
+    let mut t = Tokenizer::from_file(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
     t.with_padding(None);
     t.with_truncation(None)
         .map_err(|e| format!("disabling truncation: {e}"))?;
@@ -182,11 +196,12 @@ pub(super) fn run(cmd: &str, dir: &Path, args: &[OsString]) -> Result<(), String
         }
         args = rest;
     }
-    let cache_bytes = expert.unwrap_or(0);
-    let shared_bytes = shared.unwrap_or(0);
     let start = Instant::now();
     // SAFETY: all generation commands require completed, immutable checkpoints.
     let mut model = unsafe { Checkpoint::open(dir) }?;
+    let (rec_shared, rec_expert) = inferrax::server::recommended_cache_budgets(&model);
+    let cache_bytes = expert.unwrap_or(rec_expert);
+    let shared_bytes = shared.unwrap_or(rec_shared);
     if let Some(q) = target_quant {
         model.set_target_quant(q);
     }
@@ -211,8 +226,8 @@ pub(super) fn run(cmd: &str, dir: &Path, args: &[OsString]) -> Result<(), String
             // SAFETY: immutable DFlash2 draft checkpoint directory.
             let mut draft = unsafe { DFlash2::open_with_format(Path::new(dpath), &model, fmt) }?;
             let max_drafts = lookahead
-                .unwrap_or_else(|| 5.min(draft.max_drafts()))
-                .min(draft.max_drafts());
+                .unwrap_or_else(|| draft.max_tree_drafts())
+                .min(draft.max_tree_drafts());
             match draft_clip.unwrap_or(None) {
                 None => draft.set_throughput_sizing(true, 0),
                 Some(c) => draft.set_adaptive_clip(c, 0),
@@ -907,8 +922,9 @@ pub(super) fn chat(dir: &Path, raw_args: &[OsString]) -> Result<(), String> {
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_owned();
-    let effective_shared = if model_type == "mistral_large5" && shared_bytes == (2048 << 20) {
-        6144 << 20
+    let (rec_shared, _) = inferrax::server::recommended_cache_budgets(&model);
+    let effective_shared = if shared_bytes == (2048 << 20) {
+        rec_shared
     } else {
         shared_bytes
     };
@@ -961,24 +977,28 @@ pub(super) fn chat(dir: &Path, raw_args: &[OsString]) -> Result<(), String> {
             )?
         }
         None => {
-            let eff_la = if lookahead > 0 {
+            let mut eff_la = if lookahead > 0 {
                 lookahead
             } else if model.has_mistral5_mtp() {
                 3
             } else {
                 0
             };
-            let mut s = Scheduler::with_options(
-                &model,
-                None,
-                SchedulerOptions {
-                    max_sequences: 1,
-                    token_budget: 24576,
-                    lookahead: eff_la,
-                    max_model_len: effective_len,
-                    prefix_cache_entries: 4,
-                },
-            )?;
+            let opts = |la| SchedulerOptions {
+                max_sequences: 1,
+                token_budget: 24576,
+                lookahead: la,
+                max_model_len: effective_len,
+                prefix_cache_entries: 4,
+            };
+            let mut s = match Scheduler::with_options(&model, None, opts(eff_la)) {
+                Err(error) if lookahead == 0 && eff_la > 0 && error.contains("lookahead requires resident") => {
+                    eprintln!("inferrax: speculative decoding unavailable for this checkpoint ({error}); continuing without it");
+                    eff_la = 0;
+                    Scheduler::with_options(&model, None, opts(0))?
+                }
+                other => other?,
+            };
             if eff_la > 0 && !model.has_mistral5_mtp() {
                 s.set_draft_tokenizer(formatter.tokenizer());
             }

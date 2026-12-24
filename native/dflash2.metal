@@ -1391,8 +1391,8 @@ struct DFlashRopeShape {
     float eps, theta;
 };
 
-inline void rms_rope_head(device const float *src, device float *dst, device const ushort *w,
-                          uint hd, uint pos, float eps, float theta, uint lane) {
+inline void rms_rope_head_f16(device const float *src, device half *dst, device const ushort *w,
+                              uint hd, uint pos, float eps, float theta, uint lane) {
     float ss = 0.0f;
     for (uint i = lane; i < hd; i += 32) {
         float v = src[i];
@@ -1406,16 +1406,16 @@ inline void rms_rope_head(device const float *src, device float *dst, device con
         float b = src[i + half_d] * inv * dflash_bf16(w[i + half_d]);
         float angle = float(pos) * exp2(float(i) * neg_log2_step);
         float sn = sin(angle), cs = cos(angle);
-        dst[i] = a * cs - b * sn;
-        dst[i + half_d] = a * sn + b * cs;
+        dst[i] = half(clamp(a * cs - b * sn, -65504.0f, 65504.0f));
+        dst[i + half_d] = half(clamp(a * sn + b * cs, -65504.0f, 65504.0f));
     }
 }
 
-// Normalize + NeoX RoPE context K and store (K, V) into ring buffer [2, ring_cap, nk * hd].
+// Normalize + NeoX RoPE context K and store FP16 (K, V) into ring buffer [2, ring_cap, nk * hd].
 kernel void dflash_ctx_kv_write(device const float *ck [[buffer(0)]],
                                 device const float *cv [[buffer(1)]],
                                 device const ushort *k_norm [[buffer(2)]],
-                                device float *kv_cache [[buffer(3)]],
+                                device half *kv_cache [[buffer(3)]],
                                 constant DFlashRopeShape &s [[buffer(4)]],
                                 uint2 pos [[threadgroup_position_in_grid]],
                                 uint lane [[thread_index_in_simdgroup]]) {
@@ -1425,14 +1425,14 @@ kernel void dflash_ctx_kv_write(device const float *ck [[buffer(0)]],
     uint slot = abs_pos % s.ring_cap;
     device const float *k_src = ck + ulong(t) * kv_dim + h * s.hd;
     device const float *v_src = cv + ulong(t) * kv_dim + h * s.hd;
-    device float *k_dst = kv_cache + ulong(slot) * kv_dim + h * s.hd;
-    device float *v_dst = kv_cache + ulong(s.ring_cap + slot) * kv_dim + h * s.hd;
-    rms_rope_head(k_src, k_dst, k_norm, s.hd, abs_pos, s.eps, s.theta, lane);
-    for (uint i = lane; i < s.hd; i += 32) v_dst[i] = v_src[i];
+    device half *k_dst = kv_cache + ulong(slot) * kv_dim + h * s.hd;
+    device half *v_dst = kv_cache + ulong(s.ring_cap + slot) * kv_dim + h * s.hd;
+    rms_rope_head_f16(k_src, k_dst, k_norm, s.hd, abs_pos, s.eps, s.theta, lane);
+    for (uint i = lane; i < s.hd; i += 32) v_dst[i] = half(clamp(v_src[i], -65504.0f, 65504.0f));
 }
 
 struct DFlashAttnShape {
-    uint block_len, nq, nk, hd, ring_cap, window, total_ctx, causal, out_f16;
+    uint block_len, nq, nk, hd, ring_cap, window, total_ctx, causal, out_f16, splits;
     float eps, theta;
 };
 
@@ -1461,7 +1461,7 @@ inline void rms_rope_head_tg(device const float *src, threadgroup float *dst, de
 // + block KV. Eliminates DFlashPropQk kernel launch, barrier, and s_q/s_pk round-trips.
 // 4 SIMD groups (128 threads) per (query_head, block_pos). Supports hd <= 128, block_len <= 8.
 kernel void dflash_attn(device const float *q [[buffer(0)]],
-                        device const float *kv_cache [[buffer(1)]],
+                        device const half *kv_cache [[buffer(1)]],
                         device const float *pk [[buffer(2)]],
                         device const float *pv [[buffer(3)]],
                         device uchar *out_raw [[buffer(4)]],
@@ -1511,22 +1511,28 @@ kernel void dflash_attn(device const float *q [[buffer(0)]],
     float sum = 0.0f;
     for (uint idx = sg; idx < total_keys; idx += STRIPES) {
         float part = 0.0f;
-        device const float *vp;
+        float vv[4] = {};
         if (idx < ctx_count) {
             uint slot = (ctx_lo + idx) % s.ring_cap;
-            device const float *kp = kv_cache + ulong(slot) * kv_dim + kv_h * s.hd;
-            vp = kv_cache + ulong(s.ring_cap + slot) * kv_dim + kv_h * s.hd;
+            device const half *kp = kv_cache + ulong(slot) * kv_dim + kv_h * s.hd;
+            device const half *vp = kv_cache + ulong(s.ring_cap + slot) * kv_dim + kv_h * s.hd;
             for (uint j = 0; j < 4; ++j) {
                 uint d = lane + j * 32;
-                if (d < s.hd) part += qv[j] * kp[d];
+                if (d < s.hd) {
+                    part += qv[j] * float(kp[d]);
+                    vv[j] = float(vp[d]);
+                }
             }
         } else {
             uint bi = idx - ctx_count;
             threadgroup const float *kp = tg_pk + bi * 128;
-            vp = pv + ulong(bi) * kv_dim + kv_h * s.hd;
+            device const float *vp = pv + ulong(bi) * kv_dim + kv_h * s.hd;
             for (uint j = 0; j < 4; ++j) {
                 uint d = lane + j * 32;
-                if (d < s.hd) part += qv[j] * kp[d];
+                if (d < s.hd) {
+                    part += qv[j] * kp[d];
+                    vv[j] = vp[d];
+                }
             }
         }
         float score = simd_sum(part);
@@ -1535,7 +1541,7 @@ kernel void dflash_attn(device const float *q [[buffer(0)]],
             sum = sum * keep + 1.0f;
             for (uint j = 0; j < 4; ++j) {
                 uint d = lane + j * 32;
-                if (d < s.hd) acc[j] = acc[j] * keep + vp[d];
+                if (d < s.hd) acc[j] = acc[j] * keep + vv[j];
             }
             best = score;
         } else {
@@ -1543,7 +1549,7 @@ kernel void dflash_attn(device const float *q [[buffer(0)]],
             sum += p;
             for (uint j = 0; j < 4; ++j) {
                 uint d = lane + j * 32;
-                if (d < s.hd) acc[j] += p * vp[d];
+                if (d < s.hd) acc[j] += p * vv[j];
             }
         }
     }
@@ -1600,7 +1606,7 @@ inline void rms_rope_head_tg_128(device const float *src, threadgroup float *dst
 // for hd == 128 and even (nq / nk). Halves redundant KV reads & block-K RoPE work
 // while dispatching 8 * block_len TGs (~40 TGs on M5 Max = full core occupancy).
 kernel void dflash_attn_128(device const float *q [[buffer(0)]],
-                            device const float *kv_cache [[buffer(1)]],
+                            device const half *kv_cache [[buffer(1)]],
                             device const float *pk [[buffer(2)]],
                             device const float *pv [[buffer(3)]],
                             device uchar *out_raw [[buffer(4)]],
@@ -1648,8 +1654,8 @@ kernel void dflash_attn_128(device const float *q [[buffer(0)]],
         float4 kv, vv;
         if (idx < ctx_count) {
             uint slot = (ctx_lo + idx) % s.ring_cap;
-            kv = reinterpret_cast<device const float4 *>(kv_cache + ulong(slot) * kv_dim + kv_h * 128u)[lane];
-            vv = reinterpret_cast<device const float4 *>(kv_cache + ulong(s.ring_cap + slot) * kv_dim + kv_h * 128u)[lane];
+            kv = float4(reinterpret_cast<device const half4 *>(kv_cache + ulong(slot) * kv_dim + kv_h * 128u)[lane]);
+            vv = float4(reinterpret_cast<device const half4 *>(kv_cache + ulong(s.ring_cap + slot) * kv_dim + kv_h * 128u)[lane]);
         } else {
             uint bi = idx - ctx_count;
             kv = reinterpret_cast<threadgroup const float4 *>(tg_pk + bi * 128)[lane];
@@ -1715,7 +1721,7 @@ kernel void dflash_attn_128(device const float *q [[buffer(0)]],
 // High-occupancy 4-Q-head-per-TG, 8-stripe (256 threads) fused Q/K RMSNorm + NeoX RoPE + GQA
 // for hd == 128 and (nq / nk) % 4 == 0: halves KV reads & doubles stripe parallelism vs 2-head 4-stripe.
 kernel void dflash_attn_128_q4(device const float *q [[buffer(0)]],
-                               device const float *kv_cache [[buffer(1)]],
+                               device const half *kv_cache [[buffer(1)]],
                                device const float *pk [[buffer(2)]],
                                device const float *pv [[buffer(3)]],
                                device uchar *out_raw [[buffer(4)]],
@@ -1766,8 +1772,8 @@ kernel void dflash_attn_128_q4(device const float *q [[buffer(0)]],
         float4 kv, vv;
         if (idx < ctx_count) {
             uint slot = (ctx_lo + idx) % s.ring_cap;
-            kv = reinterpret_cast<device const float4 *>(kv_cache + ulong(slot) * kv_dim + kv_h * 128u)[lane];
-            vv = reinterpret_cast<device const float4 *>(kv_cache + ulong(s.ring_cap + slot) * kv_dim + kv_h * 128u)[lane];
+            kv = float4(reinterpret_cast<device const half4 *>(kv_cache + ulong(slot) * kv_dim + kv_h * 128u)[lane]);
+            vv = float4(reinterpret_cast<device const half4 *>(kv_cache + ulong(s.ring_cap + slot) * kv_dim + kv_h * 128u)[lane]);
         } else {
             uint bi = idx - ctx_count;
             kv = reinterpret_cast<threadgroup const float4 *>(tg_pk + bi * 128u)[lane];
@@ -1824,6 +1830,192 @@ kernel void dflash_attn_128_q4(device const float *q [[buffer(0)]],
             else reinterpret_cast<device float *>(out_raw)[oidx] = res;
         }
     }
+}
+
+// Block-shared Split-K FP16-KV attention for hd == 128, (nq / nk) % 4 == 0, block_len <= 8:
+// Each TG (256 threads = 8 SIMDs) owns 4 Q heads x ALL block_len tokens (32 queries) and
+// streams a split of the FP16 KV ring ONCE into 8 KB threadgroup SRAM via 128-bit coalesced
+// uint4 loads -> 16x less KV DRAM traffic than per-token FP32 attention.
+kernel void dflash_attn_128_blk_split(device const float *q [[buffer(0)]],
+                                      device const half *kv_cache [[buffer(1)]],
+                                      device const float *pk [[buffer(2)]],
+                                      device const float *pv [[buffer(3)]],
+                                      device float *partial_o [[buffer(4)]],
+                                      device const ushort *q_norm [[buffer(5)]],
+                                      device const ushort *k_norm [[buffer(6)]],
+                                      constant DFlashAttnShape &s [[buffer(7)]],
+                                      device float2 *partial_ml [[buffer(8)]],
+                                      uint2 pos [[threadgroup_position_in_grid]],
+                                      uint lane [[thread_index_in_simdgroup]],
+                                      uint sg [[simdgroup_index_in_threadgroup]],
+                                      uint tid [[thread_index_in_threadgroup]]) {
+    constexpr uint QH = 4;
+    constexpr uint TK = 16;
+    threadgroup uint4 tg_k_raw[TK * 16]; // 4 KB (aliases float[8][128] or half[16][128])
+    threadgroup uint4 tg_v_raw[TK * 16]; // 4 KB (half[16][128])
+
+    uint h0 = pos.x * QH;
+    uint sp = pos.y;
+    uint kv_h = h0 / (s.nq / s.nk);
+    uint kv_dim = s.nk * 128u;
+    float scale = rsqrt(128.0f);
+
+    threadgroup float *tg_tmp = reinterpret_cast<threadgroup float *>(tg_k_raw);
+    half4 qv[QH];
+    float4 acc[QH];
+    float best[QH], sum[QH];
+    if (sg < s.block_len) {
+        uint q_pos = s.total_ctx + sg;
+        #pragma clang loop unroll(full)
+        for (uint qh = 0; qh < QH; ++qh) {
+            rms_rope_head_tg_128(q + ulong(sg) * s.nq * 128u + (h0 + qh) * 128u,
+                                 tg_tmp + sg * 128u, q_norm, q_pos, s.eps, s.theta, scale, lane);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            qv[qh] = half4(reinterpret_cast<threadgroup const float4 *>(tg_tmp + sg * 128u)[lane]);
+            acc[qh] = float4(0.0f);
+            best[qh] = -INFINITY;
+            sum[qh] = 0.0f;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint min_pos0 = (s.total_ctx + 1u > s.window) ? (s.total_ctx + 1u - s.window) : 0u;
+    uint ctx_lo = min(min_pos0, s.total_ctx);
+    uint ctx_count = s.total_ctx - ctx_lo;
+    uint c_chunk = (ctx_count + s.splits - 1u) / s.splits;
+    uint c_start = sp * c_chunk;
+    uint c_end = min(ctx_count, c_start + c_chunk);
+
+    uint my_min_pos = (s.total_ctx + sg + 1u > s.window) ? (s.total_ctx + sg + 1u - s.window) : 0u;
+    uint kv_u4_stride = s.nk * 16u;
+    device const uint4 *kv_u4 = reinterpret_cast<device const uint4 *>(kv_cache);
+    uint t_k = tid >> 4;
+    uint t_v = tid & 15u;
+    ulong v_ring_u4 = ulong(s.ring_cap) * kv_u4_stride;
+
+    for (uint tile_base = c_start; tile_base < c_end; tile_base += TK) {
+        uint n_tile = min(TK, c_end - tile_base);
+        if (t_k < n_tile) {
+            uint slot = (ctx_lo + tile_base + t_k) % s.ring_cap;
+            ulong base_u4 = ulong(slot) * kv_u4_stride + ulong(kv_h) * 16u + t_v;
+            tg_k_raw[t_k * 16u + t_v] = kv_u4[base_u4];
+            tg_v_raw[t_k * 16u + t_v] = kv_u4[v_ring_u4 + base_u4];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg < s.block_len) {
+            threadgroup const half4 *tk_h4 = reinterpret_cast<threadgroup const half4 *>(tg_k_raw);
+            threadgroup const half4 *tv_h4 = reinterpret_cast<threadgroup const half4 *>(tg_v_raw);
+            bool all_valid = (ctx_lo + tile_base >= my_min_pos);
+            uint j = 0u;
+            if (all_valid) {
+                for (; j + 3u < n_tile; j += 4u) {
+                    half4 k0 = tk_h4[(j + 0u) * 32u + lane];
+                    half4 k1 = tk_h4[(j + 1u) * 32u + lane];
+                    half4 k2 = tk_h4[(j + 2u) * 32u + lane];
+                    half4 k3 = tk_h4[(j + 3u) * 32u + lane];
+                    float4 v0 = float4(tv_h4[(j + 0u) * 32u + lane]);
+                    float4 v1 = float4(tv_h4[(j + 1u) * 32u + lane]);
+                    float4 v2 = float4(tv_h4[(j + 2u) * 32u + lane]);
+                    float4 v3 = float4(tv_h4[(j + 3u) * 32u + lane]);
+                    #pragma clang loop unroll(full)
+                    for (uint qh = 0; qh < QH; ++qh) {
+                        float s0 = simd_sum(float(dot(qv[qh], k0)));
+                        float s1 = simd_sum(float(dot(qv[qh], k1)));
+                        float s2 = simd_sum(float(dot(qv[qh], k2)));
+                        float s3 = simd_sum(float(dot(qv[qh], k3)));
+                        float mt = max(max(s0, s1), max(s2, s3));
+                        float mn = max(best[qh], mt);
+                        float alpha = (best[qh] == -INFINITY) ? 0.0f : exp(best[qh] - mn);
+                        float p0 = exp(s0 - mn), p1 = exp(s1 - mn), p2 = exp(s2 - mn), p3 = exp(s3 - mn);
+                        best[qh] = mn;
+                        sum[qh] = sum[qh] * alpha + ((p0 + p1) + (p2 + p3));
+                        acc[qh] = fma(p3, v3, fma(p2, v2, fma(p1, v1, fma(p0, v0, acc[qh] * alpha))));
+                    }
+                }
+            }
+            for (; j < n_tile; ++j) {
+                if (!all_valid && (ctx_lo + tile_base + j < my_min_pos)) continue;
+                half4 kv = tk_h4[j * 32u + lane];
+                float4 vv = float4(tv_h4[j * 32u + lane]);
+                #pragma clang loop unroll(full)
+                for (uint qh = 0; qh < QH; ++qh) {
+                    float sc = simd_sum(float(dot(qv[qh], kv)));
+                    float mn = max(best[qh], sc);
+                    float alpha = (best[qh] == -INFINITY) ? 0.0f : exp(best[qh] - mn);
+                    float p = exp(sc - mn);
+                    best[qh] = mn;
+                    sum[qh] = sum[qh] * alpha + p;
+                    acc[qh] = fma(p, vv, acc[qh] * alpha);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (sp + 1u == s.splits) {
+        if (sg < s.block_len) {
+            rms_rope_head_tg_128(pk + ulong(sg) * kv_dim + kv_h * 128u,
+                                 tg_tmp + sg * 128u, k_norm, s.total_ctx + sg, s.eps, s.theta, 1.0f, lane);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg < s.block_len) {
+            uint blk_count = s.causal ? (sg + 1u) : s.block_len;
+            for (uint bi = 0; bi < blk_count; ++bi) {
+                half4 kv = half4(reinterpret_cast<threadgroup const float4 *>(tg_tmp + bi * 128u)[lane]);
+                float4 vv = reinterpret_cast<device const float4 *>(pv + ulong(bi) * kv_dim + kv_h * 128u)[lane];
+                #pragma clang loop unroll(full)
+                for (uint qh = 0; qh < QH; ++qh) {
+                    float sc = simd_sum(float(dot(qv[qh], kv)));
+                    float mn = max(best[qh], sc);
+                    float alpha = (best[qh] == -INFINITY) ? 0.0f : exp(best[qh] - mn);
+                    float p = exp(sc - mn);
+                    best[qh] = mn;
+                    sum[qh] = sum[qh] * alpha + p;
+                    acc[qh] = fma(p, vv, acc[qh] * alpha);
+                }
+            }
+        }
+    }
+
+    if (sg < s.block_len) {
+        #pragma clang loop unroll(full)
+        for (uint qh = 0; qh < QH; ++qh) {
+            ulong idx = (ulong(h0 + qh) * s.block_len + sg) * s.splits + sp;
+            reinterpret_cast<device float4 *>(partial_o + idx * 128u)[lane] = acc[qh];
+            if (lane == 0) {
+                partial_ml[idx] = float2(best[qh], sum[qh]);
+            }
+        }
+    }
+}
+
+kernel void dflash_attn_128_blk_reduce(device const float *partial_o [[buffer(0)]],
+                                       device const float2 *partial_ml [[buffer(1)]],
+                                       device uchar *out_raw [[buffer(2)]],
+                                       constant DFlashAttnShape &s [[buffer(3)]],
+                                       uint2 pos [[threadgroup_position_in_grid]],
+                                       uint tid [[thread_index_in_threadgroup]]) {
+    uint h = pos.x, b = pos.y;
+    ulong base_idx = (ulong(h) * s.block_len + b) * s.splits;
+    float top = -INFINITY;
+    for (uint sp = 0; sp < s.splits; ++sp) {
+        top = max(top, partial_ml[base_idx + sp].x);
+    }
+    float total = 0.0f, value = 0.0f;
+    if (top > -INFINITY) {
+        for (uint sp = 0; sp < s.splits; ++sp) {
+            float2 ml = partial_ml[base_idx + sp];
+            if (ml.x > -INFINITY) {
+                float w = exp(ml.x - top);
+                total += ml.y * w;
+                value += partial_o[(base_idx + sp) * 128u + tid] * w;
+            }
+        }
+    }
+    float res = total > 0.0f ? (value / total) : 0.0f;
+    ulong oidx = ulong(b) * s.nq * 128u + h * 128u + tid;
+    if (s.out_f16) reinterpret_cast<device half *>(out_raw)[oidx] = half(res);
+    else reinterpret_cast<device float *>(out_raw)[oidx] = res;
 }
 
 struct TopKEntry {

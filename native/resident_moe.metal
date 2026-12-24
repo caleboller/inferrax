@@ -5,6 +5,7 @@ struct SharedGate4 {
     device const ushort *scales;
     device const ushort *biases;
     uint enabled;
+    uint cfg;
 };
 
 // Bit zero stops the grid on a miss. Higher bits identify bad router
@@ -38,11 +39,31 @@ inline void resident_select_256_simd(constant ResidentMoE &s,
     }
     float sh_val;
     if (sg_gate.enabled) {
-        Seq4Row sr = seq4_row(sg_gate.words, sg_gate.scales, sg_gate.biases, s.width, 0);
-        Seq4Row st[1] = { sr };
-        float ssum[1][1] = {};
-        seq4_dot<1, 1>(x + ulong(token) * s.width, st, s.width, lane, ssum);
-        sh_val = ssum[0][0];
+        if (s.width >= 1024u && s.width % 1024u == 0u) {
+            uint lg = lane >> 3;
+            device const float4 *x4 = reinterpret_cast<device const float4 *>(x + ulong(token) * s.width);
+            float acc = 0.0f;
+            for (uint col = 0; col < s.width; col += 1024u) {
+                uint wi = (col >> 3) + lane, gi = (col >> 6) + lg, xo = (col >> 2) + lane * 2u;
+                uint pw[4] = { sg_gate.words[wi], sg_gate.words[wi + 32u], sg_gate.words[wi + 64u], sg_gate.words[wi + 96u] };
+                #pragma clang loop unroll(full)
+                for (uint st = 0; st < 4u; ++st) {
+                    half sc = half(unpack_bf16_1(sg_gate.scales[gi + st * 4u]));
+                    half bi = half(unpack_bf16_1(sg_gate.biases[gi + st * 4u]));
+                    uint p = pw[st];
+                    half4 wa = fma(half4(p & 15u, (p >> 4) & 15u, (p >> 8) & 15u, (p >> 12) & 15u), sc, bi);
+                    half4 wb = fma(half4((p >> 16) & 15u, (p >> 20) & 15u, (p >> 24) & 15u, p >> 28), sc, bi);
+                    acc += float(dot(wa, half4(x4[xo + st * 64u])) + dot(wb, half4(x4[xo + st * 64u + 1u])));
+                }
+            }
+            sh_val = simd_sum(acc);
+        } else {
+            Seq4Row sr = seq4_row(sg_gate.words, sg_gate.scales, sg_gate.biases, s.width, 0);
+            Seq4Row st[1] = { sr };
+            float ssum[1][1] = {};
+            seq4_dot<1, 1>(x + ulong(token) * s.width, st, s.width, lane, ssum);
+            sh_val = ssum[0][0];
+        }
         if (lane == 0) shared[token] = sh_val;
     } else {
         sh_val = shared[token];
@@ -147,9 +168,9 @@ kernel void resident_select_256(constant ResidentMoE &s [[buffer(0)]],
                              inject, selected, sg_gate, x, token, lane, nullptr);
 }
 
-// Single-threadgroup fused router selection + expert matching for 2..=8 tokens
+// Single-threadgroup fused router selection + expert matching for 2..=16 tokens
 // (experts == 256, k <= 8). Eliminates the separate resident_match launch and
-// its full-GPU barrier on every layer during verification and paired batches.
+// its full-GPU barrier on every layer during verification and tree batches.
 kernel void resident_select_match_256(constant ResidentMoE &s [[buffer(0)]],
                                       device const float *logits [[buffer(1)]],
                                       device float *shared [[buffer(2)]],
@@ -167,26 +188,155 @@ kernel void resident_select_match_256(constant ResidentMoE &s [[buffer(0)]],
                                       uint lane [[thread_index_in_simdgroup]],
                                       uint sg [[simdgroup_index_in_threadgroup]],
                                       uint n_sg [[simdgroups_per_threadgroup]]) {
-    threadgroup uint tg_ids[72];
-    if (tid < 72) tg_ids[tid] = 0xFFFFFFFFu;
+    threadgroup uint tg_ids[144];
+    threadgroup atomic_uint tg_tmask[256];
+    threadgroup uchar tg_slot_map[256 * 16];
+    threadgroup atomic_uint tg_u0, tg_u1, tg_u2;
+    uint n_threads = n_sg * 32u;
+    for (uint i = tid; i < 144u; i += n_threads) tg_ids[i] = 0xFFFFFFFFu;
+    for (uint i = tid; i < 256u; i += n_threads) atomic_store_explicit(&tg_tmask[i], 0u, memory_order_relaxed);
+    if (tid == 0) {
+        atomic_store_explicit(&tg_u0, 0u, memory_order_relaxed);
+        atomic_store_explicit(&tg_u1, 0u, memory_order_relaxed);
+        atomic_store_explicit(&tg_u2, 0u, memory_order_relaxed);
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     resident_select_256_simd(s, logits, shared, table, ids, scores, status, stop,
                              inject, selected, sg_gate, x, sg, lane, tg_ids);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint slots = n_sg * (s.k + 1);
+    bool compact_ind = (s.flags == 0u) && ((sg_gate.cfg & 4u) != 0u);
+    if (!compact_ind) {
+        if (tid < slots && !*stop) {
+            uint my_id = tg_ids[tid];
+            uint before = 0, after = slots, total = 0;
+            for (uint i = 0; i < slots; ++i) {
+                if (tg_ids[i] == my_id) {
+                    ++total;
+                    before += uint(i < tid);
+                    if (i > tid) after = min(after, i);
+                }
+            }
+            uint left = total - before;
+            uint owned = (before % 4 == 0) ? min(left, 4u) : 0u;
+            matches[tid] = (owned << 8) | after;
+        }
+        return;
+    }
+    // O(1) 256-bucket SRAM expert deduplication + 3-bucket indirect worklist:
+    //   Bucket 0 (cnt 1..2)      @ matches[32  + u*3] -> low-register SIMT (100% occupancy!)
+    //   Bucket 1 (cnt 3..4)      @ matches[448 + u*3] -> R=2 SIMT gate+up / R=4 down
+    //   Bucket 2 (cnt >= hi_min) @ matches[608 + u*5] -> Metal 4.1 4KB-SRAM fused NAX (or SIMT)
+    bool use_nax_hi = (sg_gate.cfg & 8u) != 0u;
+    uint hi_min = (use_nax_hi && ((sg_gate.cfg & 16u) != 0u)) ? 3u : 5u;
     if (tid < slots && !*stop) {
         uint my_id = tg_ids[tid];
-        uint before = 0, after = slots, total = 0;
-        for (uint i = 0; i < slots; ++i) {
-            if (tg_ids[i] == my_id) {
-                ++total;
-                before += uint(i < tid);
-                if (i > tid) after = min(after, i);
+        if (my_id < 256u) {
+            uint tok = tid / (s.k + 1u);
+            tg_slot_map[my_id * 16u + tok] = uchar(tid);
+            atomic_fetch_or_explicit(&tg_tmask[my_id], 1u << tok, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!*stop) {
+        for (uint e = tid; e < 256u; e += n_threads) {
+            uint m = atomic_load_explicit(&tg_tmask[e], memory_order_relaxed);
+            if (!m) continue;
+            uint cnt = popcount(m);
+            uint lead = 0u;
+            uint w[4] = {0u, 0u, 0u, 0u};
+            uint idx = 0u;
+            while (m) {
+                uint tok = ctz(m);
+                m &= m - 1u;
+                uint sl = uint(tg_slot_map[e * 16u + tok]);
+                if (idx == 0u) lead = sl;
+                w[idx >> 2] |= (sl << ((idx & 3u) * 8u));
+                ++idx;
+            }
+            if (cnt <= 2u) {
+                uint u = atomic_fetch_add_explicit(&tg_u0, 1u, memory_order_relaxed);
+                uint base = 32u + u * 3u;
+                matches[base + 0u] = (lead << 8) | cnt;
+                matches[base + 1u] = w[0];
+                matches[base + 2u] = w[1];
+            } else if (cnt < hi_min) {
+                uint u = atomic_fetch_add_explicit(&tg_u1, 1u, memory_order_relaxed);
+                uint base = 448u + u * 3u;
+                matches[base + 0u] = (lead << 8) | cnt;
+                matches[base + 1u] = w[0];
+                matches[base + 2u] = w[1];
+            } else {
+                uint u = atomic_fetch_add_explicit(&tg_u2, 1u, memory_order_relaxed);
+                uint base = 608u + u * 5u;
+                matches[base + 0u] = (lead << 8) | cnt;
+                matches[base + 1u] = w[0];
+                matches[base + 2u] = w[1];
+                matches[base + 3u] = w[2];
+                matches[base + 4u] = w[3];
             }
         }
-        uint left = total - before;
-        uint owned = (before % 4 == 0) ? min(left, 4u) : 0u;
-        matches[tid] = (owned << 8) | after;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        if (*stop) {
+            for (uint i = 0u; i < 32u; ++i) matches[i] = 0u;
+        } else {
+            uint u0_r = atomic_load_explicit(&tg_u0, memory_order_relaxed);
+            uint u1_r = atomic_load_explicit(&tg_u1, memory_order_relaxed);
+            uint u2_r = atomic_load_explicit(&tg_u2, memory_order_relaxed);
+            uint stride = s.k + 1u;
+            uint sw[4] = {0u, 0u, 0u, 0u};
+            for (uint t = 0u; t < n_sg; ++t) {
+                uint sl = t * stride;
+                sw[t >> 2] |= (sl << ((t & 3u) * 8u));
+            }
+            uint u0_all = u0_r, u1_all = u1_r, u2_all = u2_r;
+            if (n_sg <= 2u) {
+                uint sh_base = 32u + u0_r * 3u;
+                u0_all = u0_r + 1u;
+                matches[sh_base + 0u] = (0u << 8) | n_sg;
+                matches[sh_base + 1u] = sw[0];
+                matches[sh_base + 2u] = sw[1];
+            } else if (n_sg < hi_min) {
+                uint sh_base = 448u + u1_r * 3u;
+                u1_all = u1_r + 1u;
+                matches[sh_base + 0u] = (0u << 8) | n_sg;
+                matches[sh_base + 1u] = sw[0];
+                matches[sh_base + 2u] = sw[1];
+            } else {
+                uint sh_base = 608u + u2_r * 5u;
+                u2_all = u2_r + 1u;
+                matches[sh_base + 0u] = (0u << 8) | n_sg;
+                matches[sh_base + 1u] = sw[0];
+                matches[sh_base + 2u] = sw[1];
+                matches[sh_base + 3u] = sw[2];
+                matches[sh_base + 4u] = sw[3];
+            }
+
+            bool overlap_sh = (sg_gate.cfg & 1u) != 0u;
+            uint u0_gu = overlap_sh ? u0_r : u0_all;
+            uint u1_gu = overlap_sh ? u1_r : u1_all;
+            uint u2_gu = overlap_sh ? u2_r : u2_all;
+
+            bool use_nax_gu = (sg_gate.cfg & 8u) != 0u;
+            bool use_nax_dn = (sg_gate.cfg & 32u) != 0u;
+            uint gu_lo_x  = s.hidden / 4u;
+            uint gu_mid_x = s.hidden / 8u;
+            uint gu_hi_x  = use_nax_gu ? (s.hidden / 64u) : (s.hidden / 4u);
+            uint dn_x     = s.width / 16u;
+            uint dn_mid_x = use_nax_dn ? (s.width / 64u) : dn_x;
+            uint dn_hi_x  = use_nax_dn ? (s.width / 64u) : dn_x;
+
+            matches[0]  = u0_gu ? gu_lo_x  : 0u; matches[1]  = u0_gu;  matches[2]  = u0_gu ? 1u : 0u;
+            matches[4]  = u1_gu ? gu_mid_x : 0u; matches[5]  = u1_gu;  matches[6]  = u1_gu ? 1u : 0u;
+            matches[8]  = u2_gu ? gu_hi_x  : 0u; matches[9]  = u2_gu;  matches[10] = u2_gu ? 1u : 0u;
+            matches[12] = u0_all ? dn_x : 0u;    matches[13] = u0_all; matches[14] = u0_all ? 1u : 0u;
+            matches[16] = u1_all ? dn_mid_x : 0u; matches[17] = u1_all; matches[18] = u1_all ? 1u : 0u;
+            matches[20] = u2_all ? dn_hi_x : 0u; matches[21] = u2_all; matches[22] = u2_all ? 1u : 0u;
+            matches[24] = 0u;                    matches[25] = 0u;     matches[26] = 0u;
+            matches[28] = 0u;                    matches[29] = 0u;     matches[30] = 0u;
+        }
     }
 }
 
@@ -465,6 +615,63 @@ kernel void resident_down_combine(constant ResidentMoE &s [[buffer(0)]],
     threadgroup float vals[9][4];
     threadgroup uint bad_flags[9];
     if (stop) return;
+    if (s.hidden == 512 && s.width >= 1024u && (s.width & 3u) == 0u) {
+        uint col = group * 4u;
+        uint lg = lane >> 3;
+        ResidentPlane plane = selected[rank];
+        ulong elements = ulong(512u) * s.width;
+        ulong ws = 64u, ps = 8u;
+        device const uint *words = plane.down + ulong(col) * ws;
+        device const ushort *sc_base = reinterpret_cast<device const ushort *>(plane.down + elements / 8);
+        device const ushort *scales = sc_base + ulong(col) * ps;
+        device const ushort *biases = sc_base + elements / 64 + ulong(col) * ps;
+        device const float4 *xr4 = reinterpret_cast<device const float4 *>(hidden + ulong(rank) * 512u);
+        half4 x0a = half4(xr4[lane * 2u]), x0b = half4(xr4[lane * 2u + 1u]);
+        half4 x1a = half4(xr4[64u + lane * 2u]), x1b = half4(xr4[64u + lane * 2u + 1u]);
+        bool all_ok = true;
+        #pragma clang loop unroll(full)
+        for (uint r = 0; r < 4; ++r) {
+            uint pa = words[r * ws + lane], pb = words[r * ws + 32u + lane];
+            half sc0 = half(unpack_bf16_1(scales[r * ps + lg])), bi0 = half(unpack_bf16_1(biases[r * ps + lg]));
+            half sc1 = half(unpack_bf16_1(scales[r * ps + 4u + lg])), bi1 = half(unpack_bf16_1(biases[r * ps + 4u + lg]));
+            half4 wa0 = fma(half4(pa & 15u, (pa >> 4) & 15u, (pa >> 8) & 15u, (pa >> 12) & 15u), sc0, bi0);
+            half4 wb0 = fma(half4((pa >> 16) & 15u, (pa >> 20) & 15u, (pa >> 24) & 15u, pa >> 28), sc0, bi0);
+            half4 wa1 = fma(half4(pb & 15u, (pb >> 4) & 15u, (pb >> 8) & 15u, (pb >> 12) & 15u), sc1, bi1);
+            half4 wb1 = fma(half4((pb >> 16) & 15u, (pb >> 20) & 15u, (pb >> 24) & 15u, pb >> 28), sc1, bi1);
+            float v = simd_sum(float(dot(wa0, x0a) + dot(wb0, x0b)) + float(dot(wa1, x1a) + dot(wb1, x1b)));
+            if (lane == 0) {
+                bool ok = isfinite(v);
+                vals[rank][r] = ok ? v : 0.0f;
+                all_ok &= ok;
+            }
+        }
+        if (lane == 0) bad_flags[rank] = all_ok ? 0u : 1u;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (rank == 0 && lane < 4u) {
+            uint c = col + lane;
+            uint any_bad = 0u;
+            float acc = 0.0f;
+            for (uint r = 0; r <= s.k; ++r) {
+                any_bad |= bad_flags[r];
+                acc = resident_no_fma_madd(acc, scores[r], vals[r][lane]);
+            }
+            if (any_bad && lane == 0) resident_error(invalid, 1u);
+            if (!isfinite(acc)) {
+                resident_error(invalid, 1u);
+                return;
+            }
+            for (uint j = 0; j < 4; ++j) {
+                ulong idx = ulong(j) * s.width + c;
+                float out0 = resident_no_fma_madd(residual[idx], inject[j], acc);
+                if (!isfinite(out0)) {
+                    resident_error(invalid, 1u);
+                    return;
+                }
+                residual[idx] = out0;
+            }
+        }
+        return;
+    }
     if (s.hidden == 512 && (s.width & 1u) == 0u) {
         uint col = group * 2u;
         uint lg = lane >> 3;
@@ -478,23 +685,44 @@ kernel void resident_down_combine(constant ResidentMoE &s [[buffer(0)]],
         uint pA[2] = { words[lane], words[ws + lane] };
         uint pB[2] = { words[32u + lane], words[ws + 32u + lane] };
         device const float4 *xr4 = reinterpret_cast<device const float4 *>(hidden + ulong(rank) * 512u);
-        float4 x0a = xr4[lane * 2u], x0b = xr4[lane * 2u + 1u];
-        float4 x1a = xr4[64u + lane * 2u], x1b = xr4[64u + lane * 2u + 1u];
         bool all_ok = true;
-        #pragma clang loop unroll(full)
-        for (uint r = 0; r < 2; ++r) {
-            float sc0 = unpack_bf16_1(scales[r * ps + lg]), bi0 = unpack_bf16_1(biases[r * ps + lg]);
-            float sc1 = unpack_bf16_1(scales[r * ps + 4u + lg]), bi1 = unpack_bf16_1(biases[r * ps + 4u + lg]);
-            uint pa = pA[r], pb = pB[r];
-            float4 wa0 = fma(float4(pa & 15u, (pa >> 4) & 15u, (pa >> 8) & 15u, (pa >> 12) & 15u), sc0, bi0);
-            float4 wb0 = fma(float4((pa >> 16) & 15u, (pa >> 20) & 15u, (pa >> 24) & 15u, pa >> 28), sc0, bi0);
-            float4 wa1 = fma(float4(pb & 15u, (pb >> 4) & 15u, (pb >> 8) & 15u, (pb >> 12) & 15u), sc1, bi1);
-            float4 wb1 = fma(float4((pb >> 16) & 15u, (pb >> 20) & 15u, (pb >> 24) & 15u, pb >> 28), sc1, bi1);
-            float v = simd_sum((dot(wa0, x0a) + dot(wb0, x0b)) + (dot(wa1, x1a) + dot(wb1, x1b)));
-            if (lane == 0) {
-                bool ok = isfinite(v);
-                vals[rank][r] = ok ? v : 0.0f;
-                all_ok &= ok;
+        if (s.width >= 1024u) {
+            half4 x0a = half4(xr4[lane * 2u]), x0b = half4(xr4[lane * 2u + 1u]);
+            half4 x1a = half4(xr4[64u + lane * 2u]), x1b = half4(xr4[64u + lane * 2u + 1u]);
+            #pragma clang loop unroll(full)
+            for (uint r = 0; r < 2; ++r) {
+                half sc0 = half(unpack_bf16_1(scales[r * ps + lg])), bi0 = half(unpack_bf16_1(biases[r * ps + lg]));
+                half sc1 = half(unpack_bf16_1(scales[r * ps + 4u + lg])), bi1 = half(unpack_bf16_1(biases[r * ps + 4u + lg]));
+                uint pa = pA[r], pb = pB[r];
+                half4 wa0 = fma(half4(pa & 15u, (pa >> 4) & 15u, (pa >> 8) & 15u, (pa >> 12) & 15u), sc0, bi0);
+                half4 wb0 = fma(half4((pa >> 16) & 15u, (pa >> 20) & 15u, (pa >> 24) & 15u, pa >> 28), sc0, bi0);
+                half4 wa1 = fma(half4(pb & 15u, (pb >> 4) & 15u, (pb >> 8) & 15u, (pb >> 12) & 15u), sc1, bi1);
+                half4 wb1 = fma(half4((pb >> 16) & 15u, (pb >> 20) & 15u, (pb >> 24) & 15u, pb >> 28), sc1, bi1);
+                float v = simd_sum(float(dot(wa0, x0a) + dot(wb0, x0b)) + float(dot(wa1, x1a) + dot(wb1, x1b)));
+                if (lane == 0) {
+                    bool ok = isfinite(v);
+                    vals[rank][r] = ok ? v : 0.0f;
+                    all_ok &= ok;
+                }
+            }
+        } else {
+            float4 x0a = xr4[lane * 2u], x0b = xr4[lane * 2u + 1u];
+            float4 x1a = xr4[64u + lane * 2u], x1b = xr4[64u + lane * 2u + 1u];
+            #pragma clang loop unroll(full)
+            for (uint r = 0; r < 2; ++r) {
+                float sc0 = unpack_bf16_1(scales[r * ps + lg]), bi0 = unpack_bf16_1(biases[r * ps + lg]);
+                float sc1 = unpack_bf16_1(scales[r * ps + 4u + lg]), bi1 = unpack_bf16_1(biases[r * ps + 4u + lg]);
+                uint pa = pA[r], pb = pB[r];
+                float4 wa0 = fma(float4(pa & 15u, (pa >> 4) & 15u, (pa >> 8) & 15u, (pa >> 12) & 15u), sc0, bi0);
+                float4 wb0 = fma(float4((pa >> 16) & 15u, (pa >> 20) & 15u, (pa >> 24) & 15u, pa >> 28), sc0, bi0);
+                float4 wa1 = fma(float4(pb & 15u, (pb >> 4) & 15u, (pb >> 8) & 15u, (pb >> 12) & 15u), sc1, bi1);
+                float4 wb1 = fma(float4((pb >> 16) & 15u, (pb >> 20) & 15u, (pb >> 24) & 15u, pb >> 28), sc1, bi1);
+                float v = simd_sum((dot(wa0, x0a) + dot(wb0, x0b)) + (dot(wa1, x1a) + dot(wb1, x1b)));
+                if (lane == 0) {
+                    bool ok = isfinite(v);
+                    vals[rank][r] = ok ? v : 0.0f;
+                    all_ok &= ok;
+                }
             }
         }
         if (lane == 0) bad_flags[rank] = all_ok ? 0u : 1u;
@@ -561,13 +789,13 @@ kernel void resident_down_combine(constant ResidentMoE &s [[buffer(0)]],
     }
 }
 
-template <uint N>
-inline void resident_gate_up_n(constant ResidentMoE &s, ResidentPlane plane, device const float *x,
-                               device float *y, device atomic_uint *invalid,
+template <uint N, bool XHalf = false, bool WriteH = false>
+inline void resident_gate_up_n(constant ResidentMoE &s, ResidentPlane plane, device const uchar *x_raw,
+                               device float *y, device half *y_h, device atomic_uint *invalid,
                                thread const uint (&slots)[N], uint row, uint lane) {
     uint tokens[N];
     for (uint i = 0; i < N; ++i) tokens[i] = slots[i] / (s.k + 1);
-    if (s.width % 512 == 0) {
+    if (s.width >= 1024u && s.width % 512 == 0) {
         ulong elements = ulong(s.width) * s.hidden;
         ulong ws = s.width >> 3, ps = s.width >> 6;
         ulong woff = ulong(row) * ws, poff = ulong(row) * ps;
@@ -580,7 +808,8 @@ inline void resident_gate_up_n(constant ResidentMoE &s, ResidentPlane plane, dev
         device const ushort *g_scales = g_sc_base + poff;
         device const ushort *g_biases = g_sc_base + elements / 64 + poff;
         uint lg = lane >> 3, cols4 = s.width >> 2;
-        device const float4 *x4 = reinterpret_cast<device const float4 *>(x);
+        device const float4 *xf4 = reinterpret_cast<device const float4 *>(x_raw);
+        device const half4 *xh4 = reinterpret_cast<device const half4 *>(x_raw);
         float sum[N][2] = {};
         for (uint col = 0; col < s.width; col += 512) {
             uint wi0 = (col >> 3) + lane, wi1 = wi0 + 32u;
@@ -588,44 +817,33 @@ inline void resident_gate_up_n(constant ResidentMoE &s, ResidentPlane plane, dev
             uint pu0 = u_words[wi0], pg0 = g_words[wi0];
             uint pu1 = u_words[wi1], pg1 = g_words[wi1];
             uint xoff0 = (col >> 2) + lane * 2u;
-            float4 xa[N], xb[N];
+            half usc0 = half(unpack_bf16_1(u_scales[gi0])), ubi0 = half(unpack_bf16_1(u_biases[gi0]));
+            half gsc0 = half(unpack_bf16_1(g_scales[gi0])), gbi0 = half(unpack_bf16_1(g_biases[gi0]));
+            half4 wua0 = fma(half4(pu0 & 15u, (pu0 >> 4) & 15u, (pu0 >> 8) & 15u, (pu0 >> 12) & 15u), usc0, ubi0);
+            half4 wub0 = fma(half4((pu0 >> 16) & 15u, (pu0 >> 20) & 15u, (pu0 >> 24) & 15u, pu0 >> 28), usc0, ubi0);
+            half4 wga0 = fma(half4(pg0 & 15u, (pg0 >> 4) & 15u, (pg0 >> 8) & 15u, (pg0 >> 12) & 15u), gsc0, gbi0);
+            half4 wgb0 = fma(half4((pg0 >> 16) & 15u, (pg0 >> 20) & 15u, (pg0 >> 24) & 15u, pg0 >> 28), gsc0, gbi0);
             #pragma clang loop unroll(full)
             for (uint i = 0; i < N; ++i) {
-                xa[i] = x4[ulong(tokens[i]) * cols4 + xoff0];
-                xb[i] = x4[ulong(tokens[i]) * cols4 + xoff0 + 1u];
+                ulong xb_off = ulong(tokens[i]) * cols4 + xoff0;
+                half4 xa = XHalf ? xh4[xb_off] : half4(xf4[xb_off]);
+                half4 xb = XHalf ? xh4[xb_off + 1u] : half4(xf4[xb_off + 1u]);
+                sum[i][0] += float(dot(wua0, xa) + dot(wub0, xb));
+                sum[i][1] += float(dot(wga0, xa) + dot(wgb0, xb));
             }
-            {
-                float sc = unpack_bf16_1(u_scales[gi0]), bi = unpack_bf16_1(u_biases[gi0]);
-                float4 wa = fma(float4(pu0 & 15u, (pu0 >> 4) & 15u, (pu0 >> 8) & 15u, (pu0 >> 12) & 15u), sc, bi);
-                float4 wb = fma(float4((pu0 >> 16) & 15u, (pu0 >> 20) & 15u, (pu0 >> 24) & 15u, pu0 >> 28), sc, bi);
-                #pragma clang loop unroll(full)
-                for (uint i = 0; i < N; ++i) sum[i][0] += dot(wa, xa[i]) + dot(wb, xb[i]);
-            }
-            {
-                float sc = unpack_bf16_1(g_scales[gi0]), bi = unpack_bf16_1(g_biases[gi0]);
-                float4 wa = fma(float4(pg0 & 15u, (pg0 >> 4) & 15u, (pg0 >> 8) & 15u, (pg0 >> 12) & 15u), sc, bi);
-                float4 wb = fma(float4((pg0 >> 16) & 15u, (pg0 >> 20) & 15u, (pg0 >> 24) & 15u, pg0 >> 28), sc, bi);
-                #pragma clang loop unroll(full)
-                for (uint i = 0; i < N; ++i) sum[i][1] += dot(wa, xa[i]) + dot(wb, xb[i]);
-            }
+            half usc1 = half(unpack_bf16_1(u_scales[gi1])), ubi1 = half(unpack_bf16_1(u_biases[gi1]));
+            half gsc1 = half(unpack_bf16_1(g_scales[gi1])), gbi1 = half(unpack_bf16_1(g_biases[gi1]));
+            half4 wua1 = fma(half4(pu1 & 15u, (pu1 >> 4) & 15u, (pu1 >> 8) & 15u, (pu1 >> 12) & 15u), usc1, ubi1);
+            half4 wub1 = fma(half4((pu1 >> 16) & 15u, (pu1 >> 20) & 15u, (pu1 >> 24) & 15u, pu1 >> 28), usc1, ubi1);
+            half4 wga1 = fma(half4(pg1 & 15u, (pg1 >> 4) & 15u, (pg1 >> 8) & 15u, (pg1 >> 12) & 15u), gsc1, gbi1);
+            half4 wgb1 = fma(half4((pg1 >> 16) & 15u, (pg1 >> 20) & 15u, (pg1 >> 24) & 15u, pg1 >> 28), gsc1, gbi1);
             #pragma clang loop unroll(full)
             for (uint i = 0; i < N; ++i) {
-                xa[i] = x4[ulong(tokens[i]) * cols4 + xoff0 + 64u];
-                xb[i] = x4[ulong(tokens[i]) * cols4 + xoff0 + 65u];
-            }
-            {
-                float sc = unpack_bf16_1(u_scales[gi1]), bi = unpack_bf16_1(u_biases[gi1]);
-                float4 wa = fma(float4(pu1 & 15u, (pu1 >> 4) & 15u, (pu1 >> 8) & 15u, (pu1 >> 12) & 15u), sc, bi);
-                float4 wb = fma(float4((pu1 >> 16) & 15u, (pu1 >> 20) & 15u, (pu1 >> 24) & 15u, pu1 >> 28), sc, bi);
-                #pragma clang loop unroll(full)
-                for (uint i = 0; i < N; ++i) sum[i][0] += dot(wa, xa[i]) + dot(wb, xb[i]);
-            }
-            {
-                float sc = unpack_bf16_1(g_scales[gi1]), bi = unpack_bf16_1(g_biases[gi1]);
-                float4 wa = fma(float4(pg1 & 15u, (pg1 >> 4) & 15u, (pg1 >> 8) & 15u, (pg1 >> 12) & 15u), sc, bi);
-                float4 wb = fma(float4((pg1 >> 16) & 15u, (pg1 >> 20) & 15u, (pg1 >> 24) & 15u, pg1 >> 28), sc, bi);
-                #pragma clang loop unroll(full)
-                for (uint i = 0; i < N; ++i) sum[i][1] += dot(wa, xa[i]) + dot(wb, xb[i]);
+                ulong xb_off = ulong(tokens[i]) * cols4 + xoff0 + 64u;
+                half4 xa = XHalf ? xh4[xb_off] : half4(xf4[xb_off]);
+                half4 xb = XHalf ? xh4[xb_off + 1u] : half4(xf4[xb_off + 1u]);
+                sum[i][0] += float(dot(wua1, xa) + dot(wub1, xb));
+                sum[i][1] += float(dot(wga1, xa) + dot(wgb1, xb));
             }
         }
         #pragma clang loop unroll(full)
@@ -636,7 +854,10 @@ inline void resident_gate_up_n(constant ResidentMoE &s, ResidentPlane plane, dev
                 float v = finish_row(gate, 1.0f) * up;
                 bool bad = !isfinite(up) || !isfinite(gate) || !isfinite(v);
                 if (bad) resident_error(invalid, 1u << tokens[i]);
-                y[ulong(slots[i]) * s.hidden + row] = bad ? 0.0f : v;
+                float ov = bad ? 0.0f : v;
+                ulong oidx = ulong(slots[i]) * s.hidden + row;
+                y[oidx] = ov;
+                if constexpr (WriteH) y_h[oidx] = half(ov);
             }
         }
         return;
@@ -644,21 +865,31 @@ inline void resident_gate_up_n(constant ResidentMoE &s, ResidentPlane plane, dev
     Seq4Row tile[2] = {expert_row(plane.up, row, s.width, s.hidden),
                        expert_row(plane.gate, row, s.width, s.hidden)};
     float sum[N][2] = {};
-    seq4_dot_at<2, N>(x, tokens, tile, s.width, lane, sum);
+    seq4_dot_at<2, N>(reinterpret_cast<device const float *>(x_raw), tokens, tile, s.width, lane, sum);
     if (lane == 0) for (uint i = 0; i < N; ++i) {
         float up = sum[i][0], gate = sum[i][1];
         float v = finish_row(gate, 1.0f) * up;
         bool bad = !isfinite(up) || !isfinite(gate) || !isfinite(v);
         if (bad) resident_error(invalid, 1u << tokens[i]);
-        y[ulong(slots[i]) * s.hidden + row] = bad ? 0.0f : v;
+        float ov = bad ? 0.0f : v;
+        ulong oidx = ulong(slots[i]) * s.hidden + row;
+        y[oidx] = ov;
+        if constexpr (WriteH) y_h[oidx] = half(ov);
     }
 }
 
-// High-occupancy R=1 S=4 software-prefetched gate+up+SiLU for single-token decode (M=1).
-// Saturates DRAM MLP (~493 GB/s on M5 Max) with exact sequential left-to-right accumulation.
-inline void resident_gate_up_1_s4(constant ResidentMoE &s, ResidentPlane plane, device const float *x,
-                                  device float *y, device atomic_uint *invalid,
-                                  uint slot, uint row, uint lane) {
+template <uint N>
+inline void resident_gate_up_n(constant ResidentMoE &s, ResidentPlane plane, device const float *x,
+                               device float *y, device atomic_uint *invalid,
+                               thread const uint (&slots)[N], uint row, uint lane) {
+    resident_gate_up_n<N, false, false>(s, plane, reinterpret_cast<device const uchar *>(x), y, nullptr, invalid, slots, row, lane);
+}
+
+// High-occupancy R=1 S=4 software-prefetched gate+up+SiLU for single-token decode (M=1) and Lo cnt==1.
+template <bool XHalf = false>
+inline void resident_gate_up_1_s4_ex(constant ResidentMoE &s, ResidentPlane plane, device const uchar *x_raw,
+                                     device float *y, device atomic_uint *invalid,
+                                     uint slot, uint row, uint lane) {
     uint token = slot / (s.k + 1);
     ulong elements = ulong(s.width) * s.hidden;
     ulong ws = s.width >> 3, ps = s.width >> 6;
@@ -672,7 +903,8 @@ inline void resident_gate_up_1_s4(constant ResidentMoE &s, ResidentPlane plane, 
     device const ushort *g_scales = g_sc_base + poff;
     device const ushort *g_biases = g_sc_base + elements / 64 + poff;
     uint lg = lane >> 3, cols4 = s.width >> 2;
-    device const float4 *x0 = reinterpret_cast<device const float4 *>(x) + ulong(token) * cols4;
+    device const float4 *xf0 = reinterpret_cast<device const float4 *>(x_raw) + ulong(token) * cols4;
+    device const half4 *xh0 = reinterpret_cast<device const half4 *>(x_raw) + ulong(token) * cols4;
     float sum_u = 0.0f, sum_g = 0.0f;
     for (uint col = 0; col < s.width; col += 1024) {
         uint wi = (col >> 3) + lane, gi = (col >> 6) + lg, xo = (col >> 2) + lane * 2u;
@@ -680,15 +912,16 @@ inline void resident_gate_up_1_s4(constant ResidentMoE &s, ResidentPlane plane, 
         uint pg[4] = { g_words[wi], g_words[wi + 32u], g_words[wi + 64u], g_words[wi + 96u] };
         #pragma clang loop unroll(full)
         for (uint st = 0; st < 4; ++st) {
-            float us = unpack_bf16_1(u_scales[gi + st * 4u]), ub = unpack_bf16_1(u_biases[gi + st * 4u]);
-            float gs = unpack_bf16_1(g_scales[gi + st * 4u]), gb = unpack_bf16_1(g_biases[gi + st * 4u]);
-            float4 xa = x0[xo + st * 64u], xb = x0[xo + st * 64u + 1u];
+            half us = half(unpack_bf16_1(u_scales[gi + st * 4u])), ub = half(unpack_bf16_1(u_biases[gi + st * 4u]));
+            half gs = half(unpack_bf16_1(g_scales[gi + st * 4u])), gb = half(unpack_bf16_1(g_biases[gi + st * 4u]));
+            half4 xa = XHalf ? xh0[xo + st * 64u] : half4(xf0[xo + st * 64u]);
+            half4 xb = XHalf ? xh0[xo + st * 64u + 1u] : half4(xf0[xo + st * 64u + 1u]);
             uint p = pu[st];
-            sum_u += dot(fma(float4(p & 15u, (p >> 4) & 15u, (p >> 8) & 15u, (p >> 12) & 15u), us, ub), xa)
-                   + dot(fma(float4((p >> 16) & 15u, (p >> 20) & 15u, (p >> 24) & 15u, p >> 28), us, ub), xb);
+            sum_u += float(dot(fma(half4(p & 15u, (p >> 4) & 15u, (p >> 8) & 15u, (p >> 12) & 15u), us, ub), xa)
+                         + dot(fma(half4((p >> 16) & 15u, (p >> 20) & 15u, (p >> 24) & 15u, p >> 28), us, ub), xb));
             p = pg[st];
-            sum_g += dot(fma(float4(p & 15u, (p >> 4) & 15u, (p >> 8) & 15u, (p >> 12) & 15u), gs, gb), xa)
-                   + dot(fma(float4((p >> 16) & 15u, (p >> 20) & 15u, (p >> 24) & 15u, p >> 28), gs, gb), xb);
+            sum_g += float(dot(fma(half4(p & 15u, (p >> 4) & 15u, (p >> 8) & 15u, (p >> 12) & 15u), gs, gb), xa)
+                         + dot(fma(half4((p >> 16) & 15u, (p >> 20) & 15u, (p >> 24) & 15u, p >> 28), gs, gb), xb));
         }
     }
     float up = simd_sum(sum_u);
@@ -699,6 +932,12 @@ inline void resident_gate_up_1_s4(constant ResidentMoE &s, ResidentPlane plane, 
         if (bad) resident_error(invalid, 1u << token);
         y[ulong(slot) * s.hidden + row] = bad ? 0.0f : v;
     }
+}
+
+inline void resident_gate_up_1_s4(constant ResidentMoE &s, ResidentPlane plane, device const float *x,
+                                  device float *y, device atomic_uint *invalid,
+                                  uint slot, uint row, uint lane) {
+    resident_gate_up_1_s4_ex<false>(s, plane, reinterpret_cast<device const uchar *>(x), y, invalid, slot, row, lane);
 }
 
 template <uint N>
@@ -723,7 +962,7 @@ inline void resident_gate_up_4_n(constant ResidentMoE &s, ResidentPlane plane, d
     device const float4 *x4 = reinterpret_cast<device const float4 *>(x);
     float sum[N][4] = {};
     if constexpr (N == 1) {
-        if (s.width % 512 == 0) {
+        if (s.width >= 1024u && s.width % 512 == 0) {
             device const float4 *x0 = x4 + ulong(tokens[0]) * cols4;
             for (uint col = 0; col < s.width; col += 512) {
                 uint wi0 = (col >> 3) + lane, wi1 = wi0 + 32u;
@@ -779,7 +1018,7 @@ inline void resident_gate_up_4_n(constant ResidentMoE &s, ResidentPlane plane, d
             return;
         }
     }
-    if (s.width % 512 == 0) {
+    if (s.width >= 1024u && s.width % 512 == 0) {
         for (uint col = 0; col < s.width; col += 512) {
             uint wi0 = (col >> 3) + lane, wi1 = wi0 + 32u;
             uint gi0 = (col >> 6) + lg, gi1 = gi0 + 4u;
@@ -1008,19 +1247,24 @@ kernel void resident_paired_gate_up(constant ResidentMoE &s [[buffer(0)]],
                                     constant uint *matches [[buffer(2)]],
                                     device const float *x [[buffer(3)]], device float *y [[buffer(4)]],
                                     constant uint &stop [[buffer(5)]],
-                                    constant uint &skip_shared [[buffer(6)]],
+                                    constant uint &mode [[buffer(6)]],
                                     device atomic_uint *invalid [[buffer(7)]],
                                     uint3 pos [[thread_position_in_grid]],
                                     uint lane [[thread_index_in_simdgroup]]) {
     if (stop) return;
+    bool skip_shared = (mode & 1u) != 0u;
+    uint row = pos.x / 32;
     if (skip_shared && (pos.y % (s.k + 1u) == 0u)) return;
     uint match = matches[pos.y], count = match >> 8, cur = match & 255;
     if (!count) return;
-    uint row = pos.x / 32;
     ResidentPlane plane = selected[pos.y];
     if (count == 1) {
-        uint slots[1] = {pos.y};
-        resident_gate_up_n<1>(s, plane, x, y, invalid, slots, row, lane);
+        if (s.width % 1024 == 0) {
+            resident_gate_up_1_s4(s, plane, x, y, invalid, pos.y, row, lane);
+        } else {
+            uint slots[1] = {pos.y};
+            resident_gate_up_n<1>(s, plane, x, y, invalid, slots, row, lane);
+        }
     } else if (count == 2) {
         uint slots[2] = {pos.y, cur};
         resident_gate_up_n<2>(s, plane, x, y, invalid, slots, row, lane);
@@ -1034,6 +1278,471 @@ kernel void resident_paired_gate_up(constant ResidentMoE &s [[buffer(0)]],
         resident_gate_up_n<4>(s, plane, x, y, invalid, slots, row, lane);
     }
 }
+
+// 2-row-per-SIMD gate+up (R=2): loads x ONCE across 2 output rows for N=3..4.
+// Supports XHalf (L2-hot mixed_h) and WriteH (direct hidden_h output for 4KB NAX down_proj!).
+template <uint N, bool XHalf = false, bool WriteH = false>
+inline void resident_gate_up_r2_n(constant ResidentMoE &s, ResidentPlane plane, device const uchar *x_raw,
+                                  device float *y, device half *y_h, device atomic_uint *invalid,
+                                  thread const uint (&slots)[N], uint row2, uint lane) {
+    uint tokens[N];
+    for (uint i = 0; i < N; ++i) tokens[i] = slots[i] / (s.k + 1u);
+    uint r0 = row2 * 2u, r1 = r0 + 1u;
+    uint lg = lane >> 3, cols4 = s.width >> 2;
+    Seq4Row ru0 = expert_row(plane.up, r0, s.width, s.hidden);
+    Seq4Row rg0 = expert_row(plane.gate, r0, s.width, s.hidden);
+    Seq4Row ru1 = expert_row(plane.up, r1, s.width, s.hidden);
+    Seq4Row rg1 = expert_row(plane.gate, r1, s.width, s.hidden);
+    device const float4 *xf4 = reinterpret_cast<device const float4 *>(x_raw);
+    device const half4 *xh4 = reinterpret_cast<device const half4 *>(x_raw);
+    float su0[N] = {}, sg0[N] = {}, su1[N] = {}, sg1[N] = {};
+    for (uint col = 0; col < s.width; col += 256u) {
+        uint wi = (col >> 3) + lane, gi = (col >> 6) + lg, xoff = (col >> 2) + lane * 2u;
+        uint pu0 = ru0.words[wi], pg0 = rg0.words[wi];
+        uint pu1 = ru1.words[wi], pg1 = rg1.words[wi];
+        half u0s = half(unpack_bf16_1(ru0.scales[gi])), u0b = half(unpack_bf16_1(ru0.biases[gi]));
+        half g0s = half(unpack_bf16_1(rg0.scales[gi])), g0b = half(unpack_bf16_1(rg0.biases[gi]));
+        half u1s = half(unpack_bf16_1(ru1.scales[gi])), u1b = half(unpack_bf16_1(ru1.biases[gi]));
+        half g1s = half(unpack_bf16_1(rg1.scales[gi])), g1b = half(unpack_bf16_1(rg1.biases[gi]));
+        half4 wu0a = fma(half4(pu0 & 15u, (pu0 >> 4) & 15u, (pu0 >> 8) & 15u, (pu0 >> 12) & 15u), u0s, u0b);
+        half4 wu0b = fma(half4((pu0 >> 16) & 15u, (pu0 >> 20) & 15u, (pu0 >> 24) & 15u, pu0 >> 28), u0s, u0b);
+        half4 wg0a = fma(half4(pg0 & 15u, (pg0 >> 4) & 15u, (pg0 >> 8) & 15u, (pg0 >> 12) & 15u), g0s, g0b);
+        half4 wg0b = fma(half4((pg0 >> 16) & 15u, (pg0 >> 20) & 15u, (pg0 >> 24) & 15u, pg0 >> 28), g0s, g0b);
+        half4 wu1a = fma(half4(pu1 & 15u, (pu1 >> 4) & 15u, (pu1 >> 8) & 15u, (pu1 >> 12) & 15u), u1s, u1b);
+        half4 wu1b = fma(half4((pu1 >> 16) & 15u, (pu1 >> 20) & 15u, (pu1 >> 24) & 15u, pu1 >> 28), u1s, u1b);
+        half4 wg1a = fma(half4(pg1 & 15u, (pg1 >> 4) & 15u, (pg1 >> 8) & 15u, (pg1 >> 12) & 15u), g1s, g1b);
+        half4 wg1b = fma(half4((pg1 >> 16) & 15u, (pg1 >> 20) & 15u, (pg1 >> 24) & 15u, pg1 >> 28), g1s, g1b);
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < N; ++i) {
+            ulong xb_off = ulong(tokens[i]) * cols4 + xoff;
+            half4 xa = XHalf ? xh4[xb_off] : half4(xf4[xb_off]);
+            half4 xb = XHalf ? xh4[xb_off + 1u] : half4(xf4[xb_off + 1u]);
+            su0[i] += float(dot(wu0a, xa) + dot(wu0b, xb));
+            sg0[i] += float(dot(wg0a, xa) + dot(wg0b, xb));
+            su1[i] += float(dot(wu1a, xa) + dot(wu1b, xb));
+            sg1[i] += float(dot(wg1a, xa) + dot(wg1b, xb));
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < N; ++i) {
+        float vu0 = simd_sum(su0[i]), vg0 = simd_sum(sg0[i]);
+        float vu1 = simd_sum(su1[i]), vg1 = simd_sum(sg1[i]);
+        if (lane == 0) {
+            float v0 = finish_row(vg0, 1.0f) * vu0;
+            float v1 = finish_row(vg1, 1.0f) * vu1;
+            bool ok0 = isfinite(vu0) && isfinite(vg0) && isfinite(v0);
+            bool ok1 = isfinite(vu1) && isfinite(vg1) && isfinite(v1);
+            if (!ok0 || !ok1) resident_error(invalid, 1u << tokens[i]);
+            float o0 = ok0 ? v0 : 0.0f, o1 = ok1 ? v1 : 0.0f;
+            ulong b_idx = ulong(slots[i]) * s.hidden;
+            y[b_idx + r0] = o0;
+            y[b_idx + r1] = o1;
+            if constexpr (WriteH) {
+                y_h[b_idx + r0] = half(o0);
+                y_h[b_idx + r1] = half(o1);
+            }
+        }
+    }
+}
+
+// Bucket 0 (cnt 1..2): ultra-low-register SIMT gate+up via indirect dispatch (matches[32+u*3]).
+kernel void resident_paired_gate_up_lo(constant ResidentMoE &s [[buffer(0)]],
+                                       constant ResidentPlane *selected [[buffer(1)]],
+                                       constant uint *matches [[buffer(2)]],
+                                       device const uchar *x_raw [[buffer(3)]], device float *y [[buffer(4)]],
+                                       constant uint &stop [[buffer(5)]],
+                                       constant uint &mode [[buffer(6)]],
+                                       device atomic_uint *invalid [[buffer(7)]],
+                                       uint3 group [[threadgroup_position_in_grid]],
+                                       uint lane [[thread_index_in_simdgroup]],
+                                       uint sg [[simdgroup_index_in_threadgroup]]) {
+    if (stop) return;
+    uint row = group.x * 4u + sg;
+    if (row >= s.hidden) return;
+    uint base = 32u + group.y * 3u;
+    uint hdr = matches[base + 0u];
+    uint lead = hdr >> 8, count = hdr & 255u;
+    uint w0 = matches[base + 1u];
+    ResidentPlane plane = selected[lead];
+    bool xh = (mode & 1u) != 0u;
+    if (count == 1u) {
+        if (xh) resident_gate_up_1_s4_ex<true>(s, plane, x_raw, y, invalid, lead, row, lane);
+        else    resident_gate_up_1_s4_ex<false>(s, plane, x_raw, y, invalid, lead, row, lane);
+    } else {
+        uint slots[2] = {w0 & 255u, (w0 >> 8) & 255u};
+        if (xh) resident_gate_up_n<2, true, false>(s, plane, x_raw, y, nullptr, invalid, slots, row, lane);
+        else    resident_gate_up_n<2, false, false>(s, plane, x_raw, y, nullptr, invalid, slots, row, lane);
+    }
+}
+
+// Bucket 1 (cnt 3..4): R=2 SIMT gate+up via indirect dispatch (matches[448+u*3]).
+kernel void resident_paired_gate_up_mid(constant ResidentMoE &s [[buffer(0)]],
+                                        constant ResidentPlane *selected [[buffer(1)]],
+                                        constant uint *matches [[buffer(2)]],
+                                        device const uchar *x_raw [[buffer(3)]], device float *y [[buffer(4)]],
+                                        constant uint &stop [[buffer(5)]],
+                                        constant uint &mode [[buffer(6)]],
+                                        device atomic_uint *invalid [[buffer(7)]],
+                                        device half *y_h [[buffer(8)]],
+                                        uint3 group [[threadgroup_position_in_grid]],
+                                        uint lane [[thread_index_in_simdgroup]],
+                                        uint sg [[simdgroup_index_in_threadgroup]]) {
+    if (stop) return;
+    uint row2 = group.x * 4u + sg;
+    if (row2 * 2u >= s.hidden) return;
+    uint base = 448u + group.y * 3u;
+    uint hdr = matches[base + 0u];
+    uint lead = hdr >> 8, count = hdr & 255u;
+    uint w0 = matches[base + 1u];
+    ResidentPlane plane = selected[lead];
+    if (mode == 3u) {
+        if (count == 3u) {
+            uint slots[3] = {w0 & 255u, (w0 >> 8) & 255u, (w0 >> 16) & 255u};
+            resident_gate_up_r2_n<3, true, true>(s, plane, x_raw, y, y_h, invalid, slots, row2, lane);
+        } else {
+            uint slots[4] = {w0 & 255u, (w0 >> 8) & 255u, (w0 >> 16) & 255u, w0 >> 24};
+            resident_gate_up_r2_n<4, true, true>(s, plane, x_raw, y, y_h, invalid, slots, row2, lane);
+        }
+    } else if (mode == 1u) {
+        if (count == 3u) {
+            uint slots[3] = {w0 & 255u, (w0 >> 8) & 255u, (w0 >> 16) & 255u};
+            resident_gate_up_r2_n<3, true, false>(s, plane, x_raw, y, nullptr, invalid, slots, row2, lane);
+        } else {
+            uint slots[4] = {w0 & 255u, (w0 >> 8) & 255u, (w0 >> 16) & 255u, w0 >> 24};
+            resident_gate_up_r2_n<4, true, false>(s, plane, x_raw, y, nullptr, invalid, slots, row2, lane);
+        }
+    } else {
+        if (count == 3u) {
+            uint slots[3] = {w0 & 255u, (w0 >> 8) & 255u, (w0 >> 16) & 255u};
+            resident_gate_up_r2_n<3, false, false>(s, plane, x_raw, y, nullptr, invalid, slots, row2, lane);
+        } else {
+            uint slots[4] = {w0 & 255u, (w0 >> 8) & 255u, (w0 >> 16) & 255u, w0 >> 24};
+            resident_gate_up_r2_n<4, false, false>(s, plane, x_raw, y, nullptr, invalid, slots, row2, lane);
+        }
+    }
+}
+
+// Single-pass zero-spill SIMT gate+up for hot experts with cnt = 9..16:
+// loads Gate+Up weights ONCE from DRAM (2x less DRAM than split lo8+hi!), streaming L1/L2 half4 X
+// with compile-time-unrolled register accumulators (32 floats -> 0 stack spills!).
+template <bool XHalf, bool WriteH>
+inline void resident_gate_up_hi_split(constant ResidentMoE &s, ResidentPlane plane, device const uchar *x_raw,
+                                      device float *y, device half *y_h, device atomic_uint *invalid,
+                                      uint w0, uint w1, uint w2, uint w3, uint count, uint row, uint lane) {
+    uint slots[16] = {
+        w0 & 255u, (w0 >> 8) & 255u, (w0 >> 16) & 255u, w0 >> 24,
+        w1 & 255u, (w1 >> 8) & 255u, (w1 >> 16) & 255u, w1 >> 24,
+        w2 & 255u, (w2 >> 8) & 255u, (w2 >> 16) & 255u, w2 >> 24,
+        w3 & 255u, (w3 >> 8) & 255u, (w3 >> 16) & 255u, w3 >> 24
+    };
+    uint tokens[16];
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < 16u; ++i) tokens[i] = (i < count) ? (slots[i] / (s.k + 1u)) : 0u;
+    if (s.width >= 1024u && s.width % 512u == 0u) {
+        ulong elements = ulong(s.width) * s.hidden;
+        ulong ws = s.width >> 3, ps = s.width >> 6;
+        ulong woff = ulong(row) * ws, poff = ulong(row) * ps;
+        device const uint *u_words = plane.up + woff;
+        device const ushort *u_sc_base = reinterpret_cast<device const ushort *>(plane.up + elements / 8);
+        device const ushort *u_scales = u_sc_base + poff;
+        device const ushort *u_biases = u_sc_base + elements / 64 + poff;
+        device const uint *g_words = plane.gate + woff;
+        device const ushort *g_sc_base = reinterpret_cast<device const ushort *>(plane.gate + elements / 8);
+        device const ushort *g_scales = g_sc_base + poff;
+        device const ushort *g_biases = g_sc_base + elements / 64 + poff;
+        uint lg = lane >> 3, cols4 = s.width >> 2;
+        device const float4 *xf4 = reinterpret_cast<device const float4 *>(x_raw);
+        device const half4 *xh4 = reinterpret_cast<device const half4 *>(x_raw);
+        float sum_u[16] = {}, sum_g[16] = {};
+        for (uint col = 0; col < s.width; col += 512u) {
+            uint wi0 = (col >> 3) + lane, wi1 = wi0 + 32u;
+            uint gi0 = (col >> 6) + lg, gi1 = gi0 + 4u;
+            uint pu0 = u_words[wi0], pg0 = g_words[wi0];
+            uint pu1 = u_words[wi1], pg1 = g_words[wi1];
+            uint xoff0 = (col >> 2) + lane * 2u;
+            half usc0 = half(unpack_bf16_1(u_scales[gi0])), ubi0 = half(unpack_bf16_1(u_biases[gi0]));
+            half gsc0 = half(unpack_bf16_1(g_scales[gi0])), gbi0 = half(unpack_bf16_1(g_biases[gi0]));
+            half4 wua0 = fma(half4(pu0 & 15u, (pu0 >> 4) & 15u, (pu0 >> 8) & 15u, (pu0 >> 12) & 15u), usc0, ubi0);
+            half4 wub0 = fma(half4((pu0 >> 16) & 15u, (pu0 >> 20) & 15u, (pu0 >> 24) & 15u, pu0 >> 28), usc0, ubi0);
+            half4 wga0 = fma(half4(pg0 & 15u, (pg0 >> 4) & 15u, (pg0 >> 8) & 15u, (pg0 >> 12) & 15u), gsc0, gbi0);
+            half4 wgb0 = fma(half4((pg0 >> 16) & 15u, (pg0 >> 20) & 15u, (pg0 >> 24) & 15u, pg0 >> 28), gsc0, gbi0);
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < 16u; ++i) {
+                if (i < count) {
+                    ulong xb_off = ulong(tokens[i]) * cols4 + xoff0;
+                    half4 xa = XHalf ? xh4[xb_off] : half4(xf4[xb_off]);
+                    half4 xb = XHalf ? xh4[xb_off + 1u] : half4(xf4[xb_off + 1u]);
+                    sum_u[i] += float(dot(wua0, xa) + dot(wub0, xb));
+                    sum_g[i] += float(dot(wga0, xa) + dot(wgb0, xb));
+                }
+            }
+            half usc1 = half(unpack_bf16_1(u_scales[gi1])), ubi1 = half(unpack_bf16_1(u_biases[gi1]));
+            half gsc1 = half(unpack_bf16_1(g_scales[gi1])), gbi1 = half(unpack_bf16_1(g_biases[gi1]));
+            half4 wua1 = fma(half4(pu1 & 15u, (pu1 >> 4) & 15u, (pu1 >> 8) & 15u, (pu1 >> 12) & 15u), usc1, ubi1);
+            half4 wub1 = fma(half4((pu1 >> 16) & 15u, (pu1 >> 20) & 15u, (pu1 >> 24) & 15u, pu1 >> 28), usc1, ubi1);
+            half4 wga1 = fma(half4(pg1 & 15u, (pg1 >> 4) & 15u, (pg1 >> 8) & 15u, (pg1 >> 12) & 15u), gsc1, gbi1);
+            half4 wgb1 = fma(half4((pg1 >> 16) & 15u, (pg1 >> 20) & 15u, (pg1 >> 24) & 15u, pg1 >> 28), gsc1, gbi1);
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < 16u; ++i) {
+                if (i < count) {
+                    ulong xb_off = ulong(tokens[i]) * cols4 + xoff0 + 64u;
+                    half4 xa = XHalf ? xh4[xb_off] : half4(xf4[xb_off]);
+                    half4 xb = XHalf ? xh4[xb_off + 1u] : half4(xf4[xb_off + 1u]);
+                    sum_u[i] += float(dot(wua1, xa) + dot(wub1, xb));
+                    sum_g[i] += float(dot(wga1, xa) + dot(wgb1, xb));
+                }
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 16u; ++i) {
+            if (i < count) {
+                float up = simd_sum(sum_u[i]);
+                float gate = simd_sum(sum_g[i]);
+                if (lane == 0u) {
+                    float v = finish_row(gate, 1.0f) * up;
+                    bool bad = !isfinite(up) || !isfinite(gate) || !isfinite(v);
+                    if (bad) resident_error(invalid, 1u << tokens[i]);
+                    float ov = bad ? 0.0f : v;
+                    ulong oidx = ulong(slots[i]) * s.hidden + row;
+                    y[oidx] = ov;
+                    if constexpr (WriteH) y_h[oidx] = half(ov);
+                }
+            }
+        }
+        return;
+    }
+    uint lo8[8] = {
+        w0 & 255u, (w0 >> 8) & 255u, (w0 >> 16) & 255u, w0 >> 24,
+        w1 & 255u, (w1 >> 8) & 255u, (w1 >> 16) & 255u, w1 >> 24
+    };
+    resident_gate_up_n<8, XHalf, WriteH>(s, plane, x_raw, y, y_h, invalid, lo8, row, lane);
+    uint rem = count - 8u;
+    if (rem == 1u) {
+        uint hi[1] = { w2 & 255u };
+        resident_gate_up_n<1, XHalf, WriteH>(s, plane, x_raw, y, y_h, invalid, hi, row, lane);
+    } else if (rem == 2u) {
+        uint hi[2] = { w2 & 255u, (w2 >> 8) & 255u };
+        resident_gate_up_n<2, XHalf, WriteH>(s, plane, x_raw, y, y_h, invalid, hi, row, lane);
+    } else if (rem == 3u) {
+        uint hi[3] = { w2 & 255u, (w2 >> 8) & 255u, (w2 >> 16) & 255u };
+        resident_gate_up_n<3, XHalf, WriteH>(s, plane, x_raw, y, y_h, invalid, hi, row, lane);
+    } else if (rem == 4u) {
+        uint hi[4] = { w2 & 255u, (w2 >> 8) & 255u, (w2 >> 16) & 255u, w2 >> 24 };
+        resident_gate_up_n<4, XHalf, WriteH>(s, plane, x_raw, y, y_h, invalid, hi, row, lane);
+    } else if (rem == 5u) {
+        uint hi[5] = { w2 & 255u, (w2 >> 8) & 255u, (w2 >> 16) & 255u, w2 >> 24, w3 & 255u };
+        resident_gate_up_n<5, XHalf, WriteH>(s, plane, x_raw, y, y_h, invalid, hi, row, lane);
+    } else if (rem == 6u) {
+        uint hi[6] = { w2 & 255u, (w2 >> 8) & 255u, (w2 >> 16) & 255u, w2 >> 24, w3 & 255u, (w3 >> 8) & 255u };
+        resident_gate_up_n<6, XHalf, WriteH>(s, plane, x_raw, y, y_h, invalid, hi, row, lane);
+    } else if (rem == 7u) {
+        uint hi[7] = { w2 & 255u, (w2 >> 8) & 255u, (w2 >> 16) & 255u, w2 >> 24, w3 & 255u, (w3 >> 8) & 255u, (w3 >> 16) & 255u };
+        resident_gate_up_n<7, XHalf, WriteH>(s, plane, x_raw, y, y_h, invalid, hi, row, lane);
+    } else {
+        uint hi[8] = { w2 & 255u, (w2 >> 8) & 255u, (w2 >> 16) & 255u, w2 >> 24, w3 & 255u, (w3 >> 8) & 255u, (w3 >> 16) & 255u, w3 >> 24 };
+        resident_gate_up_n<8, XHalf, WriteH>(s, plane, x_raw, y, y_h, invalid, hi, row, lane);
+    }
+}
+
+template <bool XHalf, bool WriteH>
+inline void resident_gate_up_hi_run(constant ResidentMoE &s, ResidentPlane plane, device const uchar *x_raw,
+                                    device float *y, device half *y_h, device atomic_uint *invalid,
+                                    uint w0, uint w1, uint w2, uint w3, uint count, uint row, uint lane) {
+    if (count == 5u) {
+        uint slots[5] = {w0 & 255u, (w0 >> 8) & 255u, (w0 >> 16) & 255u, w0 >> 24, w1 & 255u};
+        resident_gate_up_n<5, XHalf, WriteH>(s, plane, x_raw, y, y_h, invalid, slots, row, lane);
+    } else if (count == 6u) {
+        uint slots[6] = {w0 & 255u, (w0 >> 8) & 255u, (w0 >> 16) & 255u, w0 >> 24, w1 & 255u, (w1 >> 8) & 255u};
+        resident_gate_up_n<6, XHalf, WriteH>(s, plane, x_raw, y, y_h, invalid, slots, row, lane);
+    } else if (count == 7u) {
+        uint slots[7] = {w0 & 255u, (w0 >> 8) & 255u, (w0 >> 16) & 255u, w0 >> 24, w1 & 255u, (w1 >> 8) & 255u, (w1 >> 16) & 255u};
+        resident_gate_up_n<7, XHalf, WriteH>(s, plane, x_raw, y, y_h, invalid, slots, row, lane);
+    } else if (count == 8u) {
+        uint slots[8] = {w0 & 255u, (w0 >> 8) & 255u, (w0 >> 16) & 255u, w0 >> 24, w1 & 255u, (w1 >> 8) & 255u, (w1 >> 16) & 255u, w1 >> 24};
+        resident_gate_up_n<8, XHalf, WriteH>(s, plane, x_raw, y, y_h, invalid, slots, row, lane);
+    } else {
+        resident_gate_up_hi_split<XHalf, WriteH>(s, plane, x_raw, y, y_h, invalid, w0, w1, w2, w3, min(count, 16u), row, lane);
+    }
+}
+
+// Bucket 2 (cnt 5..16): R=1 stream-X SIMT gate+up via indirect dispatch (matches[608+u*5]).
+kernel void resident_paired_gate_up_hi(constant ResidentMoE &s [[buffer(0)]],
+                                       constant ResidentPlane *selected [[buffer(1)]],
+                                       constant uint *matches [[buffer(2)]],
+                                       device const uchar *x_raw [[buffer(3)]], device float *y [[buffer(4)]],
+                                       constant uint &stop [[buffer(5)]],
+                                       constant uint &mode [[buffer(6)]],
+                                       device atomic_uint *invalid [[buffer(7)]],
+                                       device half *y_h [[buffer(8)]],
+                                       uint3 group [[threadgroup_position_in_grid]],
+                                       uint lane [[thread_index_in_simdgroup]],
+                                       uint sg [[simdgroup_index_in_threadgroup]]) {
+    if (stop) return;
+    uint row = group.x * 4u + sg;
+    if (row >= s.hidden) return;
+    uint base = 608u + group.y * 5u;
+    uint hdr = matches[base + 0u];
+    uint lead = hdr >> 8, count = hdr & 255u;
+    uint w0 = matches[base + 1u], w1 = matches[base + 2u];
+    uint w2 = matches[base + 3u], w3 = matches[base + 4u];
+    ResidentPlane plane = selected[lead];
+    if (mode == 3u)      resident_gate_up_hi_run<true, true>(s, plane, x_raw, y, y_h, invalid, w0, w1, w2, w3, count, row, lane);
+    else if (mode == 1u) resident_gate_up_hi_run<true, false>(s, plane, x_raw, y, nullptr, invalid, w0, w1, w2, w3, count, row, lane);
+    else                 resident_gate_up_hi_run<false, false>(s, plane, x_raw, y, nullptr, invalid, w0, w1, w2, w3, count, row, lane);
+}
+
+#if __METAL_VERSION__ >= 410 && defined(__HAVE_TENSOR__) && defined(__HAVE_PACKED_NUMERIC__)
+// 4 KB SRAM Zero-Prep Metal 4.1 BM=16 BN=64 NSG=2 NAX Down-projection reading pre-converted
+// hidden_h written directly by SIMT resident_paired_gate_up_{mid,hi}, computing group x_sum
+// in registers while loading tg_x (3.25 KB live inside 4 KB smem, ZERO x_sum DRAM traffic!).
+template <int M_MAX>
+inline void resident_down_nax_body(constant ResidentMoE &s, ResidentPlane plane,
+                                   device const half *x_h,
+                                   device float *y, device atomic_uint *invalid,
+                                   threadgroup const uint *tg_slots, threadgroup const uint *tg_tokens,
+                                   int m_len, int n0, int n_rem, uint tid, threadgroup uint *smem) {
+    constexpr int BM = 16, BN = 64, BK = 64, NSG = 2;
+    threadgroup half *tg_x = reinterpret_cast<threadgroup half *>(smem);
+    threadgroup float *tg_sc = reinterpret_cast<threadgroup float *>(smem + 512);
+    threadgroup float *tg_xs = reinterpret_cast<threadgroup float *>(smem + 768);
+
+    int K = int(s.hidden), G = K >> 6, G4 = G >> 2, K4 = K >> 2;
+    ulong elements = ulong(s.hidden) * s.width;
+    device uchar *wd_u4 = const_cast<device uchar *>(reinterpret_cast<device const uchar *>(plane.down));
+    device const ushort *sc_base = reinterpret_cast<device const ushort *>(plane.down + elements / 8u);
+    device const ushort4 *sc4 = reinterpret_cast<device const ushort4 *>(sc_base);
+    device const ushort4 *bi4 = reinterpret_cast<device const ushort4 *>(sc_base + elements / 64u);
+
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        BM, BN, BK, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<NSG>> op;
+    using WPtr = typename tensor<device metal::uint4b_format, dextents<int, 2>, tensor_inline>::data_handle_type;
+    auto tA = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(tg_x, dextents<int, 2>(BK, m_len), array<int, 2>{1, 64});
+    auto tW0 = tensor<device metal::uint4b_format, dextents<int, 2>, tensor_inline>(
+        reinterpret_cast<WPtr>(wd_u4 + ulong(n0) * (K >> 1)), dextents<int, 2>(BK, n_rem), array<int, 2>{1, K});
+    auto acc = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tW0), float>();
+    auto tmp = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tW0), float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) if (acc.is_valid_element(i)) acc[i] = 0.0f;
+
+    float bacc[M_MAX] = {};
+    device const half4 *xh4 = reinterpret_cast<device const half4 *>(x_h);
+    threadgroup half4 *tg_x4 = reinterpret_cast<threadgroup half4 *>(tg_x);
+    int c = int(tid);
+    uint xr0 = tid >> 4;
+    uint xv  = tid & 15u;
+
+    for (int g = 0; g < G; g += 4) {
+        float4 bv = float4(0.0f);
+        if (c < n_rem) {
+            ushort4 sv = sc4[ulong(n0 + c) * G4 + (g >> 2)];
+            ushort4 bi = bi4[ulong(n0 + c) * G4 + (g >> 2)];
+            tg_sc[0 * BN + c] = unpack_bf16_1(sv.x); tg_sc[1 * BN + c] = unpack_bf16_1(sv.y);
+            tg_sc[2 * BN + c] = unpack_bf16_1(sv.z); tg_sc[3 * BN + c] = unpack_bf16_1(sv.w);
+            bv = float4(unpack_bf16_1(bi.x), unpack_bf16_1(bi.y), unpack_bf16_1(bi.z), unpack_bf16_1(bi.w));
+        } else {
+            tg_sc[0 * BN + c] = 0.0f; tg_sc[1 * BN + c] = 0.0f; tg_sc[2 * BN + c] = 0.0f; tg_sc[3 * BN + c] = 0.0f;
+        }
+        #pragma clang loop unroll(full)
+        for (int sub = 0; sub < 4; ++sub) {
+            int k = (g + sub) << 6;
+            uint k4 = uint(k >> 2) + xv;
+            for (int r = int(xr0); r < m_len; r += 4) {
+                half4 hv = xh4[ulong(tg_slots[r]) * K4 + k4];
+                tg_x4[r * 16 + int(xv)] = hv;
+                float4 fv = float4(hv);
+                float ps = (fv.x + fv.y) + (fv.z + fv.w);
+                ps += simd_shuffle_xor(ps, 8);
+                ps += simd_shuffle_xor(ps, 4);
+                ps += simd_shuffle_xor(ps, 2);
+                ps += simd_shuffle_xor(ps, 1);
+                if (xv == 0u) tg_xs[r * 4 + sub] = ps;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            auto tW = tensor<device metal::uint4b_format, dextents<int, 2>, tensor_inline>(
+                reinterpret_cast<WPtr>(wd_u4 + ulong(n0) * (K >> 1) + (k >> 1)),
+                dextents<int, 2>(BK, n_rem), array<int, 2>{1, K});
+            op.run(tA, tW, tmp);
+            threadgroup const float *scg = tg_sc + sub * BN;
+            #pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+                if (acc.is_valid_element(i)) {
+                    auto idx = acc.get_multidimensional_index(i);
+                    acc[i] += tmp[i] * scg[idx[0]];
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (c < n_rem) {
+            threadgroup const float4 *xs4 = reinterpret_cast<threadgroup const float4 *>(tg_xs);
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < M_MAX; ++r) {
+                if (r < m_len) bacc[r] += dot(bv, xs4[r]);
+            }
+        }
+    }
+
+    threadgroup float *tg_c = reinterpret_cast<threadgroup float *>(smem);
+    auto tTmp = tensor<threadgroup float, extents<int, BN, BM>, tensor_inline>(tg_c, extents<int, BN, BM>());
+    acc.store(tTmp);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint bad_mask = 0u;
+    if (c < n_rem) {
+        #pragma clang loop unroll(full)
+        for (int r = 0; r < M_MAX; ++r) {
+            if (r < m_len) {
+                float v = tg_c[r * BN + c] + bacc[r];
+                bool ok = isfinite(v);
+                if (!ok) bad_mask |= (1u << tg_tokens[r]);
+                y[ulong(tg_slots[r]) * s.width + n0 + c] = ok ? v : 0.0f;
+            }
+        }
+    }
+    if (bad_mask) resident_error(invalid, bad_mask);
+}
+
+kernel void resident_paired_down_nax(constant ResidentMoE &s [[buffer(0)]],
+                                     constant ResidentPlane *selected [[buffer(1)]],
+                                     constant uint *matches [[buffer(2)]],
+                                     device const half *x_h [[buffer(3)]], device float *y [[buffer(4)]],
+                                     constant uint &stop [[buffer(5)]],
+                                     constant uint &bkt_stride [[buffer(6)]],
+                                     device atomic_uint *invalid [[buffer(7)]],
+                                     uint3 group [[threadgroup_position_in_grid]],
+                                     uint tid [[thread_index_in_threadgroup]]) {
+    if (stop) return;
+    constexpr int BN = 64;
+    uint base = (bkt_stride == 3u) ? (448u + group.y * 3u) : (608u + group.y * 5u);
+    uint hdr = matches[base + 0u];
+    uint lead = hdr >> 8;
+    int m_len = int(min(hdr & 255u, 16u));
+    int n0 = int(group.x) * BN;
+    int n_rem = min(BN, int(s.width) - n0);
+    if (n_rem <= 0 || m_len <= 0) return;
+
+    uint w0 = matches[base + 1u], w1 = matches[base + 2u];
+    uint w2 = (bkt_stride == 5u) ? matches[base + 3u] : 0u;
+    uint w3 = (bkt_stride == 5u) ? matches[base + 4u] : 0u;
+    threadgroup uint smem[1024];
+    threadgroup uint tg_slots[16];
+    threadgroup uint tg_tokens[16];
+    if (tid < 16u) {
+        uint sl = (tid < 4u) ? ((w0 >> (tid * 8u)) & 255u)
+                : (tid < 8u) ? ((w1 >> ((tid - 4u) * 8u)) & 255u)
+                : (tid < 12u) ? ((w2 >> ((tid - 8u) * 8u)) & 255u)
+                              : ((w3 >> ((tid - 12u) * 8u)) & 255u);
+        tg_slots[tid] = sl;
+        tg_tokens[tid] = sl / (s.k + 1u);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    ResidentPlane plane = selected[lead];
+    if (m_len <= 8) {
+        resident_down_nax_body<8>(s, plane, x_h, y, invalid, tg_slots, tg_tokens, m_len, n0, n_rem, tid, smem);
+    } else {
+        resident_down_nax_body<16>(s, plane, x_h, y, invalid, tg_slots, tg_tokens, m_len, n0, n_rem, tid, smem);
+    }
+}
+#endif
 
 // Parallel K-reduction shared-expert gate+up+SiLU executed concurrently with
 // top-k router selection: K4 (4 SIMDs/row) for count==1 and K2 (2 SIMDs/row,
@@ -1056,32 +1765,32 @@ inline void resident_shared_gu_k_impl(constant ResidentMoE &s, ResidentPlane pla
             uint gi0 = (col >> 6) + lg, gi1 = gi0 + 4u;
             uint pu0 = ru.words[wi0], pg0 = rg.words[wi0];
             uint pu1 = ru.words[wi1], pg1 = rg.words[wi1];
-            float usc = unpack_bf16_1(ru.scales[gi0]), ubi = unpack_bf16_1(ru.biases[gi0]);
-            float gsc = unpack_bf16_1(rg.scales[gi0]), gbi = unpack_bf16_1(rg.biases[gi0]);
-            float4 wua = fma(float4(pu0 & 15u, (pu0 >> 4) & 15u, (pu0 >> 8) & 15u, (pu0 >> 12) & 15u), usc, ubi);
-            float4 wub = fma(float4((pu0 >> 16) & 15u, (pu0 >> 20) & 15u, (pu0 >> 24) & 15u, pu0 >> 28), usc, ubi);
-            float4 wga = fma(float4(pg0 & 15u, (pg0 >> 4) & 15u, (pg0 >> 8) & 15u, (pg0 >> 12) & 15u), gsc, gbi);
-            float4 wgb = fma(float4((pg0 >> 16) & 15u, (pg0 >> 20) & 15u, (pg0 >> 24) & 15u, pg0 >> 28), gsc, gbi);
+            half usc = half(unpack_bf16_1(ru.scales[gi0])), ubi = half(unpack_bf16_1(ru.biases[gi0]));
+            half gsc = half(unpack_bf16_1(rg.scales[gi0])), gbi = half(unpack_bf16_1(rg.biases[gi0]));
+            half4 wua = fma(half4(pu0 & 15u, (pu0 >> 4) & 15u, (pu0 >> 8) & 15u, (pu0 >> 12) & 15u), usc, ubi);
+            half4 wub = fma(half4((pu0 >> 16) & 15u, (pu0 >> 20) & 15u, (pu0 >> 24) & 15u, pu0 >> 28), usc, ubi);
+            half4 wga = fma(half4(pg0 & 15u, (pg0 >> 4) & 15u, (pg0 >> 8) & 15u, (pg0 >> 12) & 15u), gsc, gbi);
+            half4 wgb = fma(half4((pg0 >> 16) & 15u, (pg0 >> 20) & 15u, (pg0 >> 24) & 15u, pg0 >> 28), gsc, gbi);
             uint xoff = (col >> 2) + lane * 2;
             #pragma clang loop unroll(full)
             for (uint i = 0; i < N; ++i) {
-                float4 xa = x4[ulong(i) * cols4 + xoff];
-                float4 xb = x4[ulong(i) * cols4 + xoff + 1];
-                sum[i][0] += dot(wua, xa) + dot(wub, xb);
-                sum[i][1] += dot(wga, xa) + dot(wgb, xb);
+                half4 xa = half4(x4[ulong(i) * cols4 + xoff]);
+                half4 xb = half4(x4[ulong(i) * cols4 + xoff + 1]);
+                sum[i][0] += float(dot(wua, xa) + dot(wub, xb));
+                sum[i][1] += float(dot(wga, xa) + dot(wgb, xb));
             }
-            usc = unpack_bf16_1(ru.scales[gi1]); ubi = unpack_bf16_1(ru.biases[gi1]);
-            gsc = unpack_bf16_1(rg.scales[gi1]); gbi = unpack_bf16_1(rg.biases[gi1]);
-            wua = fma(float4(pu1 & 15u, (pu1 >> 4) & 15u, (pu1 >> 8) & 15u, (pu1 >> 12) & 15u), usc, ubi);
-            wub = fma(float4((pu1 >> 16) & 15u, (pu1 >> 20) & 15u, (pu1 >> 24) & 15u, pu1 >> 28), usc, ubi);
-            wga = fma(float4(pg1 & 15u, (pg1 >> 4) & 15u, (pg1 >> 8) & 15u, (pg1 >> 12) & 15u), gsc, gbi);
-            wgb = fma(float4((pg1 >> 16) & 15u, (pg1 >> 20) & 15u, (pg1 >> 24) & 15u, pg1 >> 28), gsc, gbi);
+            usc = half(unpack_bf16_1(ru.scales[gi1])); ubi = half(unpack_bf16_1(ru.biases[gi1]));
+            gsc = half(unpack_bf16_1(rg.scales[gi1])); gbi = half(unpack_bf16_1(rg.biases[gi1]));
+            wua = fma(half4(pu1 & 15u, (pu1 >> 4) & 15u, (pu1 >> 8) & 15u, (pu1 >> 12) & 15u), usc, ubi);
+            wub = fma(half4((pu1 >> 16) & 15u, (pu1 >> 20) & 15u, (pu1 >> 24) & 15u, pu1 >> 28), usc, ubi);
+            wga = fma(half4(pg1 & 15u, (pg1 >> 4) & 15u, (pg1 >> 8) & 15u, (pg1 >> 12) & 15u), gsc, gbi);
+            wgb = fma(half4((pg1 >> 16) & 15u, (pg1 >> 20) & 15u, (pg1 >> 24) & 15u, pg1 >> 28), gsc, gbi);
             #pragma clang loop unroll(full)
             for (uint i = 0; i < N; ++i) {
-                float4 xa = x4[ulong(i) * cols4 + xoff + 64u];
-                float4 xb = x4[ulong(i) * cols4 + xoff + 65u];
-                sum[i][0] += dot(wua, xa) + dot(wub, xb);
-                sum[i][1] += dot(wga, xa) + dot(wgb, xb);
+                half4 xa = half4(x4[ulong(i) * cols4 + xoff + 64u]);
+                half4 xb = half4(x4[ulong(i) * cols4 + xoff + 65u]);
+                sum[i][0] += float(dot(wua, xa) + dot(wub, xb));
+                sum[i][1] += float(dot(wga, xa) + dot(wgb, xb));
             }
         }
     } else {
@@ -1236,20 +1945,45 @@ inline void resident_down_2_n(constant ResidentMoE &s, ResidentPlane plane, devi
     uint pA[2] = { words[lane], words[ws + lane] };
     uint pB[2] = { words[32u + lane], words[ws + 32u + lane] };
     float sum[N][2] = {};
-    #pragma clang loop unroll(full)
-    for (uint r = 0; r < 2; ++r) {
-        float sc0 = unpack_bf16_1(scales[r * ps + lg]), bi0 = unpack_bf16_1(biases[r * ps + lg]);
-        float sc1 = unpack_bf16_1(scales[r * ps + 4u + lg]), bi1 = unpack_bf16_1(biases[r * ps + 4u + lg]);
-        uint pa = pA[r], pb = pB[r];
-        float4 wa0 = fma(float4(pa & 15u, (pa >> 4) & 15u, (pa >> 8) & 15u, (pa >> 12) & 15u), sc0, bi0);
-        float4 wb0 = fma(float4((pa >> 16) & 15u, (pa >> 20) & 15u, (pa >> 24) & 15u, pa >> 28), sc0, bi0);
-        float4 wa1 = fma(float4(pb & 15u, (pb >> 4) & 15u, (pb >> 8) & 15u, (pb >> 12) & 15u), sc1, bi1);
-        float4 wb1 = fma(float4((pb >> 16) & 15u, (pb >> 20) & 15u, (pb >> 24) & 15u, pb >> 28), sc1, bi1);
+    if (s.width >= 1024u) {
+        half4 x0a[N], x0b[N], x1a[N], x1b[N];
         #pragma clang loop unroll(full)
         for (uint i = 0; i < N; ++i) {
             device const float4 *xr = x4 + ulong(slots[i]) * 128u;
-            sum[i][r] = (dot(wa0, xr[lane * 2u]) + dot(wb0, xr[lane * 2u + 1u]))
-                      + (dot(wa1, xr[64u + lane * 2u]) + dot(wb1, xr[64u + lane * 2u + 1u]));
+            x0a[i] = half4(xr[lane * 2u]);       x0b[i] = half4(xr[lane * 2u + 1u]);
+            x1a[i] = half4(xr[64u + lane * 2u]); x1b[i] = half4(xr[64u + lane * 2u + 1u]);
+        }
+        #pragma clang loop unroll(full)
+        for (uint r = 0; r < 2; ++r) {
+            half sc0 = half(unpack_bf16_1(scales[r * ps + lg])), bi0 = half(unpack_bf16_1(biases[r * ps + lg]));
+            half sc1 = half(unpack_bf16_1(scales[r * ps + 4u + lg])), bi1 = half(unpack_bf16_1(biases[r * ps + 4u + lg]));
+            uint pa = pA[r], pb = pB[r];
+            half4 wa0 = fma(half4(pa & 15u, (pa >> 4) & 15u, (pa >> 8) & 15u, (pa >> 12) & 15u), sc0, bi0);
+            half4 wb0 = fma(half4((pa >> 16) & 15u, (pa >> 20) & 15u, (pa >> 24) & 15u, pa >> 28), sc0, bi0);
+            half4 wa1 = fma(half4(pb & 15u, (pb >> 4) & 15u, (pb >> 8) & 15u, (pb >> 12) & 15u), sc1, bi1);
+            half4 wb1 = fma(half4((pb >> 16) & 15u, (pb >> 20) & 15u, (pb >> 24) & 15u, pb >> 28), sc1, bi1);
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < N; ++i) {
+                sum[i][r] = float(dot(wa0, x0a[i]) + dot(wb0, x0b[i]))
+                          + float(dot(wa1, x1a[i]) + dot(wb1, x1b[i]));
+            }
+        }
+    } else {
+        #pragma clang loop unroll(full)
+        for (uint r = 0; r < 2; ++r) {
+            float sc0 = unpack_bf16_1(scales[r * ps + lg]), bi0 = unpack_bf16_1(biases[r * ps + lg]);
+            float sc1 = unpack_bf16_1(scales[r * ps + 4u + lg]), bi1 = unpack_bf16_1(biases[r * ps + 4u + lg]);
+            uint pa = pA[r], pb = pB[r];
+            float4 wa0 = fma(float4(pa & 15u, (pa >> 4) & 15u, (pa >> 8) & 15u, (pa >> 12) & 15u), sc0, bi0);
+            float4 wb0 = fma(float4((pa >> 16) & 15u, (pa >> 20) & 15u, (pa >> 24) & 15u, pa >> 28), sc0, bi0);
+            float4 wa1 = fma(float4(pb & 15u, (pb >> 4) & 15u, (pb >> 8) & 15u, (pb >> 12) & 15u), sc1, bi1);
+            float4 wb1 = fma(float4((pb >> 16) & 15u, (pb >> 20) & 15u, (pb >> 24) & 15u, pb >> 28), sc1, bi1);
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < N; ++i) {
+                device const float4 *xr = x4 + ulong(slots[i]) * 128u;
+                sum[i][r] = (dot(wa0, xr[lane * 2u]) + dot(wb0, xr[lane * 2u + 1u]))
+                          + (dot(wa1, xr[64u + lane * 2u]) + dot(wb1, xr[64u + lane * 2u + 1u]));
+            }
         }
     }
     #pragma clang loop unroll(full)
@@ -1264,15 +1998,209 @@ inline void resident_down_2_n(constant ResidentMoE &s, ResidentPlane plane, devi
     }
 }
 
-// Non-unrolled 4-rows-per-SIMD down-projection for M >= 4 (s.hidden == 512):
-// halves TG dispatches vs R=2 with identical register count and bit-exact results.
+// True 4-rows-per-SIMD half4 down-projection (s.hidden == 512, s.width >= 1024):
+// loads x ONCE across all 4 rows for N <= 4 (21% faster than 2x resident_down_2_n!),
+// and streams x4 cleanly for N = 5..8 (1 single weight read for hot/shared experts!).
 template <uint N>
-inline void resident_down_4_loop(constant ResidentMoE &s, ResidentPlane plane, device const float *x,
+inline void resident_down_4_once(constant ResidentMoE &s, ResidentPlane plane, device const float *x,
                                  device float *y, device atomic_uint *invalid,
-                                 thread const uint (&slots)[N], uint base_pair, uint lane) {
-    #pragma clang loop unroll(disable)
-    for (uint sub = 0; sub < 2; ++sub) {
-        resident_down_2_n<N>(s, plane, x, y, invalid, slots, base_pair + sub, lane);
+                                 thread const uint (&slots)[N], uint row4, uint lane) {
+    uint tokens[N];
+    for (uint i = 0; i < N; ++i) tokens[i] = slots[i] / (s.k + 1u);
+    uint row = row4 * 4u;
+    uint lg = lane >> 3;
+    ulong elements = ulong(512u) * s.width;
+    ulong ws = 64u, ps = 8u;
+    device const uint *words = plane.down + ulong(row) * ws;
+    device const ushort *sc_base = reinterpret_cast<device const ushort *>(plane.down + elements / 8);
+    device const ushort *scales = sc_base + ulong(row) * ps;
+    device const ushort *biases = sc_base + elements / 64 + ulong(row) * ps;
+    device const float4 *x4 = reinterpret_cast<device const float4 *>(x);
+    if constexpr (N <= 4) {
+        half4 x0a[N], x0b[N], x1a[N], x1b[N];
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < N; ++i) {
+            device const float4 *xr = x4 + ulong(slots[i]) * 128u;
+            x0a[i] = half4(xr[lane * 2u]);       x0b[i] = half4(xr[lane * 2u + 1u]);
+            x1a[i] = half4(xr[64u + lane * 2u]); x1b[i] = half4(xr[64u + lane * 2u + 1u]);
+        }
+        // Issue all 8 32-bit weight fetches back-to-back across all 4 rows for full DRAM MLP!
+        uint pA[4] = { words[lane], words[ws + lane], words[2u * ws + lane], words[3u * ws + lane] };
+        uint pB[4] = { words[32u + lane], words[ws + 32u + lane], words[2u * ws + 32u + lane], words[3u * ws + 32u + lane] };
+        #pragma clang loop unroll(full)
+        for (uint r = 0; r < 4; ++r) {
+            uint pa = pA[r], pb = pB[r];
+            half sc0 = half(unpack_bf16_1(scales[r * ps + lg])), bi0 = half(unpack_bf16_1(biases[r * ps + lg]));
+            half sc1 = half(unpack_bf16_1(scales[r * ps + 4u + lg])), bi1 = half(unpack_bf16_1(biases[r * ps + 4u + lg]));
+            half4 wa0 = fma(half4(pa & 15u, (pa >> 4) & 15u, (pa >> 8) & 15u, (pa >> 12) & 15u), sc0, bi0);
+            half4 wb0 = fma(half4((pa >> 16) & 15u, (pa >> 20) & 15u, (pa >> 24) & 15u, pa >> 28), sc0, bi0);
+            half4 wa1 = fma(half4(pb & 15u, (pb >> 4) & 15u, (pb >> 8) & 15u, (pb >> 12) & 15u), sc1, bi1);
+            half4 wb1 = fma(half4((pb >> 16) & 15u, (pb >> 20) & 15u, (pb >> 24) & 15u, pb >> 28), sc1, bi1);
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < N; ++i) {
+                float v = simd_sum(float(dot(wa0, x0a[i]) + dot(wb0, x0b[i]))
+                                 + float(dot(wa1, x1a[i]) + dot(wb1, x1b[i])));
+                if (lane == 0) {
+                    if (!isfinite(v)) resident_error(invalid, 1u << tokens[i]);
+                    y[ulong(slots[i]) * s.width + row + r] = isfinite(v) ? v : 0.0f;
+                }
+            }
+        }
+    } else {
+        #pragma clang loop unroll(full)
+        for (uint r = 0; r < 4; ++r) {
+            uint pa = words[r * ws + lane], pb = words[r * ws + 32u + lane];
+            half sc0 = half(unpack_bf16_1(scales[r * ps + lg])), bi0 = half(unpack_bf16_1(biases[r * ps + lg]));
+            half sc1 = half(unpack_bf16_1(scales[r * ps + 4u + lg])), bi1 = half(unpack_bf16_1(biases[r * ps + 4u + lg]));
+            half4 wa0 = fma(half4(pa & 15u, (pa >> 4) & 15u, (pa >> 8) & 15u, (pa >> 12) & 15u), sc0, bi0);
+            half4 wb0 = fma(half4((pa >> 16) & 15u, (pa >> 20) & 15u, (pa >> 24) & 15u, pa >> 28), sc0, bi0);
+            half4 wa1 = fma(half4(pb & 15u, (pb >> 4) & 15u, (pb >> 8) & 15u, (pb >> 12) & 15u), sc1, bi1);
+            half4 wb1 = fma(half4((pb >> 16) & 15u, (pb >> 20) & 15u, (pb >> 24) & 15u, pb >> 28), sc1, bi1);
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < N; ++i) {
+                device const float4 *xr = x4 + ulong(slots[i]) * 128u;
+                float v = simd_sum(float(dot(wa0, half4(xr[lane * 2u])) + dot(wb0, half4(xr[lane * 2u + 1u])))
+                                 + float(dot(wa1, half4(xr[64u + lane * 2u])) + dot(wb1, half4(xr[64u + lane * 2u + 1u]))));
+                if (lane == 0) {
+                    if (!isfinite(v)) resident_error(invalid, 1u << tokens[i]);
+                    y[ulong(slots[i]) * s.width + row + r] = isfinite(v) ? v : 0.0f;
+                }
+            }
+        }
+    }
+}
+
+// Bucket 0 (cnt 1..2): ultra-low-register R=4 down via indirect dispatch (matches[32+u*3]).
+kernel void resident_paired_down_lo(constant ResidentMoE &s [[buffer(0)]],
+                                    constant ResidentPlane *selected [[buffer(1)]],
+                                    constant uint *matches [[buffer(2)]],
+                                    device const float *x [[buffer(3)]], device float *y [[buffer(4)]],
+                                    constant uint &stop [[buffer(5)]],
+                                    device atomic_uint *invalid [[buffer(7)]],
+                                    uint3 group [[threadgroup_position_in_grid]],
+                                    uint lane [[thread_index_in_simdgroup]],
+                                    uint sg [[simdgroup_index_in_threadgroup]]) {
+    if (stop) return;
+    uint row4 = group.x * 4u + sg;
+    if (row4 * 4u >= s.width) return;
+    uint base = 32u + group.y * 3u;
+    uint hdr = matches[base + 0u];
+    uint lead = hdr >> 8, count = hdr & 255u;
+    uint w0 = matches[base + 1u];
+    ResidentPlane plane = selected[lead];
+    if (count == 1u) {
+        uint slots[1] = {w0 & 255u};
+        resident_down_4_once<1>(s, plane, x, y, invalid, slots, row4, lane);
+    } else {
+        uint slots[2] = {w0 & 255u, (w0 >> 8) & 255u};
+        resident_down_4_once<2>(s, plane, x, y, invalid, slots, row4, lane);
+    }
+}
+
+// Bucket 1 (cnt 3..4): R=4 down via indirect dispatch (matches[448+u*3]).
+kernel void resident_paired_down_mid(constant ResidentMoE &s [[buffer(0)]],
+                                     constant ResidentPlane *selected [[buffer(1)]],
+                                     constant uint *matches [[buffer(2)]],
+                                     device const float *x [[buffer(3)]], device float *y [[buffer(4)]],
+                                     constant uint &stop [[buffer(5)]],
+                                     device atomic_uint *invalid [[buffer(7)]],
+                                     uint3 group [[threadgroup_position_in_grid]],
+                                     uint lane [[thread_index_in_simdgroup]],
+                                     uint sg [[simdgroup_index_in_threadgroup]]) {
+    if (stop) return;
+    uint row4 = group.x * 4u + sg;
+    if (row4 * 4u >= s.width) return;
+    uint base = 448u + group.y * 3u;
+    uint hdr = matches[base + 0u];
+    uint lead = hdr >> 8, count = hdr & 255u;
+    uint w0 = matches[base + 1u];
+    ResidentPlane plane = selected[lead];
+    if (count == 3u) {
+        uint slots[3] = {w0 & 255u, (w0 >> 8) & 255u, (w0 >> 16) & 255u};
+        resident_down_4_once<3>(s, plane, x, y, invalid, slots, row4, lane);
+    } else {
+        uint slots[4] = {w0 & 255u, (w0 >> 8) & 255u, (w0 >> 16) & 255u, w0 >> 24};
+        resident_down_4_once<4>(s, plane, x, y, invalid, slots, row4, lane);
+    }
+}
+
+// Zero-extra-register streaming R=4 down-projection for hot/shared experts with cnt = 9..16.
+inline void resident_down_4_hi_dyn(constant ResidentMoE &s, ResidentPlane plane, device const float *x,
+                                   device float *y, device atomic_uint *invalid,
+                                   thread const uint (&slots)[16], uint count, uint row4, uint lane) {
+    uint tokens[16];
+    for (uint i = 0; i < count; ++i) tokens[i] = slots[i] / (s.k + 1u);
+    uint row = row4 * 4u;
+    uint lg = lane >> 3;
+    ulong elements = ulong(512u) * s.width;
+    ulong ws = 64u, ps = 8u;
+    device const uint *words = plane.down + ulong(row) * ws;
+    device const ushort *sc_base = reinterpret_cast<device const ushort *>(plane.down + elements / 8);
+    device const ushort *scales = sc_base + ulong(row) * ps;
+    device const ushort *biases = sc_base + elements / 64 + ulong(row) * ps;
+    device const float4 *x4 = reinterpret_cast<device const float4 *>(x);
+    #pragma clang loop unroll(full)
+    for (uint r = 0; r < 4; ++r) {
+        uint pa = words[r * ws + lane], pb = words[r * ws + 32u + lane];
+        half sc0 = half(unpack_bf16_1(scales[r * ps + lg])), bi0 = half(unpack_bf16_1(biases[r * ps + lg]));
+        half sc1 = half(unpack_bf16_1(scales[r * ps + 4u + lg])), bi1 = half(unpack_bf16_1(biases[r * ps + 4u + lg]));
+        half4 wa0 = fma(half4(pa & 15u, (pa >> 4) & 15u, (pa >> 8) & 15u, (pa >> 12) & 15u), sc0, bi0);
+        half4 wb0 = fma(half4((pa >> 16) & 15u, (pa >> 20) & 15u, (pa >> 24) & 15u, pa >> 28), sc0, bi0);
+        half4 wa1 = fma(half4(pb & 15u, (pb >> 4) & 15u, (pb >> 8) & 15u, (pb >> 12) & 15u), sc1, bi1);
+        half4 wb1 = fma(half4((pb >> 16) & 15u, (pb >> 20) & 15u, (pb >> 24) & 15u, pb >> 28), sc1, bi1);
+        for (uint i = 0; i < count; ++i) {
+            device const float4 *xr = x4 + ulong(slots[i]) * 128u;
+            float v = simd_sum(float(dot(wa0, half4(xr[lane * 2u])) + dot(wb0, half4(xr[lane * 2u + 1u])))
+                             + float(dot(wa1, half4(xr[64u + lane * 2u])) + dot(wb1, half4(xr[64u + lane * 2u + 1u]))));
+            if (lane == 0) {
+                if (!isfinite(v)) resident_error(invalid, 1u << tokens[i]);
+                y[ulong(slots[i]) * s.width + row + r] = isfinite(v) ? v : 0.0f;
+            }
+        }
+    }
+}
+
+// Bucket 2 (cnt 5..16): zero-spill streaming R=4 down via indirect dispatch (matches[608+u*5]).
+kernel void resident_paired_down_hi(constant ResidentMoE &s [[buffer(0)]],
+                                    constant ResidentPlane *selected [[buffer(1)]],
+                                    constant uint *matches [[buffer(2)]],
+                                    device const float *x [[buffer(3)]], device float *y [[buffer(4)]],
+                                    constant uint &stop [[buffer(5)]],
+                                    device atomic_uint *invalid [[buffer(7)]],
+                                    uint3 group [[threadgroup_position_in_grid]],
+                                    uint lane [[thread_index_in_simdgroup]],
+                                    uint sg [[simdgroup_index_in_threadgroup]]) {
+    if (stop) return;
+    uint row4 = group.x * 4u + sg;
+    if (row4 * 4u >= s.width) return;
+    uint base = 608u + group.y * 5u;
+    uint hdr = matches[base + 0u];
+    uint lead = hdr >> 8, count = hdr & 255u;
+    uint w0 = matches[base + 1u];
+    uint w1 = matches[base + 2u];
+    ResidentPlane plane = selected[lead];
+    if (count == 5u) {
+        uint slots[5] = {w0 & 255u, (w0 >> 8) & 255u, (w0 >> 16) & 255u, w0 >> 24, w1 & 255u};
+        resident_down_4_once<5>(s, plane, x, y, invalid, slots, row4, lane);
+    } else if (count == 6u) {
+        uint slots[6] = {w0 & 255u, (w0 >> 8) & 255u, (w0 >> 16) & 255u, w0 >> 24, w1 & 255u, (w1 >> 8) & 255u};
+        resident_down_4_once<6>(s, plane, x, y, invalid, slots, row4, lane);
+    } else if (count == 7u) {
+        uint slots[7] = {w0 & 255u, (w0 >> 8) & 255u, (w0 >> 16) & 255u, w0 >> 24, w1 & 255u, (w1 >> 8) & 255u, (w1 >> 16) & 255u};
+        resident_down_4_once<7>(s, plane, x, y, invalid, slots, row4, lane);
+    } else if (count == 8u) {
+        uint slots[8] = {w0 & 255u, (w0 >> 8) & 255u, (w0 >> 16) & 255u, w0 >> 24, w1 & 255u, (w1 >> 8) & 255u, (w1 >> 16) & 255u, w1 >> 24};
+        resident_down_4_once<8>(s, plane, x, y, invalid, slots, row4, lane);
+    } else {
+        uint w2 = matches[base + 3u];
+        uint w3 = matches[base + 4u];
+        uint slots[16] = {
+            w0 & 255u, (w0 >> 8) & 255u, (w0 >> 16) & 255u, w0 >> 24,
+            w1 & 255u, (w1 >> 8) & 255u, (w1 >> 16) & 255u, w1 >> 24,
+            w2 & 255u, (w2 >> 8) & 255u, (w2 >> 16) & 255u, w2 >> 24,
+            w3 & 255u, (w3 >> 8) & 255u, (w3 >> 16) & 255u, w3 >> 24
+        };
+        resident_down_4_hi_dyn(s, plane, x, y, invalid, slots, min(count, 16u), row4, lane);
     }
 }
 
@@ -1281,28 +2209,30 @@ kernel void resident_paired_down_r4(constant ResidentMoE &s [[buffer(0)]],
                                     constant uint *matches [[buffer(2)]],
                                     device const float *x [[buffer(3)]], device float *y [[buffer(4)]],
                                     constant uint &stop [[buffer(5)]],
+                                    constant uint &compact [[buffer(6)]],
                                     device atomic_uint *invalid [[buffer(7)]],
                                     uint3 pos [[thread_position_in_grid]],
                                     uint lane [[thread_index_in_simdgroup]]) {
+    (void)compact;
     if (stop) return;
+    uint row4 = pos.x / 32;
     uint match = matches[pos.y], count = match >> 8, cur = match & 255;
     if (!count) return;
-    uint base_pair = (pos.x / 32) * 2u;
     ResidentPlane plane = selected[pos.y];
     if (count == 1) {
         uint slots[1] = {pos.y};
-        resident_down_4_loop<1>(s, plane, x, y, invalid, slots, base_pair, lane);
+        resident_down_4_once<1>(s, plane, x, y, invalid, slots, row4, lane);
     } else if (count == 2) {
         uint slots[2] = {pos.y, cur};
-        resident_down_4_loop<2>(s, plane, x, y, invalid, slots, base_pair, lane);
+        resident_down_4_once<2>(s, plane, x, y, invalid, slots, row4, lane);
     } else if (count == 3) {
         uint s2 = matches[cur] & 255;
         uint slots[3] = {pos.y, cur, s2};
-        resident_down_4_loop<3>(s, plane, x, y, invalid, slots, base_pair, lane);
+        resident_down_4_once<3>(s, plane, x, y, invalid, slots, row4, lane);
     } else {
         uint s2 = matches[cur] & 255, s3 = matches[s2] & 255;
         uint slots[4] = {pos.y, cur, s2, s3};
-        resident_down_4_loop<4>(s, plane, x, y, invalid, slots, base_pair, lane);
+        resident_down_4_once<4>(s, plane, x, y, invalid, slots, row4, lane);
     }
 }
 
@@ -1311,13 +2241,43 @@ kernel void resident_paired_down(constant ResidentMoE &s [[buffer(0)]],
                                  constant uint *matches [[buffer(2)]],
                                  device const float *x [[buffer(3)]], device float *y [[buffer(4)]],
                                  constant uint &stop [[buffer(5)]],
+                                 constant uint &compact [[buffer(6)]],
                                  device atomic_uint *invalid [[buffer(7)]],
                                  uint3 pos [[thread_position_in_grid]],
                                  uint lane [[thread_index_in_simdgroup]]) {
     if (stop) return;
+    uint row = pos.x / 32;
+    if (compact) {
+        uint u_lim = matches[0];
+        if (pos.y >= u_lim) return;
+        uint hdr = matches[4u + pos.y * 3u + 0u];
+        uint lead = hdr >> 8, count = hdr & 255u;
+        uint w0 = matches[4u + pos.y * 3u + 1u];
+        uint w1 = matches[4u + pos.y * 3u + 2u];
+        ResidentPlane plane = selected[lead];
+        if (s.hidden == 512 && (s.width & 1u) == 0u) {
+            if (count == 1) { uint slots[1] = {w0 & 255u}; resident_down_2_n<1>(s, plane, x, y, invalid, slots, row, lane); }
+            else if (count == 2) { uint slots[2] = {w0 & 255u, (w0 >> 8) & 255u}; resident_down_2_n<2>(s, plane, x, y, invalid, slots, row, lane); }
+            else if (count == 3) { uint slots[3] = {w0 & 255u, (w0 >> 8) & 255u, (w0 >> 16) & 255u}; resident_down_2_n<3>(s, plane, x, y, invalid, slots, row, lane); }
+            else if (count == 4) { uint slots[4] = {w0 & 255u, (w0 >> 8) & 255u, (w0 >> 16) & 255u, w0 >> 24}; resident_down_2_n<4>(s, plane, x, y, invalid, slots, row, lane); }
+            else if (count == 5) { uint slots[5] = {w0 & 255u, (w0 >> 8) & 255u, (w0 >> 16) & 255u, w0 >> 24, w1 & 255u}; resident_down_2_n<5>(s, plane, x, y, invalid, slots, row, lane); }
+            else if (count == 6) { uint slots[6] = {w0 & 255u, (w0 >> 8) & 255u, (w0 >> 16) & 255u, w0 >> 24, w1 & 255u, (w1 >> 8) & 255u}; resident_down_2_n<6>(s, plane, x, y, invalid, slots, row, lane); }
+            else if (count == 7) { uint slots[7] = {w0 & 255u, (w0 >> 8) & 255u, (w0 >> 16) & 255u, w0 >> 24, w1 & 255u, (w1 >> 8) & 255u, (w1 >> 16) & 255u}; resident_down_2_n<7>(s, plane, x, y, invalid, slots, row, lane); }
+            else { uint slots[8] = {w0 & 255u, (w0 >> 8) & 255u, (w0 >> 16) & 255u, w0 >> 24, w1 & 255u, (w1 >> 8) & 255u, (w1 >> 16) & 255u, w1 >> 24}; resident_down_2_n<8>(s, plane, x, y, invalid, slots, row, lane); }
+            return;
+        }
+        if (count == 1) { uint slots[1] = {w0 & 255u}; resident_down_n<1>(s, plane, x, y, invalid, slots, row, lane); }
+        else if (count == 2) { uint slots[2] = {w0 & 255u, (w0 >> 8) & 255u}; resident_down_n<2>(s, plane, x, y, invalid, slots, row, lane); }
+        else if (count == 3) { uint slots[3] = {w0 & 255u, (w0 >> 8) & 255u, (w0 >> 16) & 255u}; resident_down_n<3>(s, plane, x, y, invalid, slots, row, lane); }
+        else if (count == 4) { uint slots[4] = {w0 & 255u, (w0 >> 8) & 255u, (w0 >> 16) & 255u, w0 >> 24}; resident_down_n<4>(s, plane, x, y, invalid, slots, row, lane); }
+        else if (count == 5) { uint slots[5] = {w0 & 255u, (w0 >> 8) & 255u, (w0 >> 16) & 255u, w0 >> 24, w1 & 255u}; resident_down_n<5>(s, plane, x, y, invalid, slots, row, lane); }
+        else if (count == 6) { uint slots[6] = {w0 & 255u, (w0 >> 8) & 255u, (w0 >> 16) & 255u, w0 >> 24, w1 & 255u, (w1 >> 8) & 255u}; resident_down_n<6>(s, plane, x, y, invalid, slots, row, lane); }
+        else if (count == 7) { uint slots[7] = {w0 & 255u, (w0 >> 8) & 255u, (w0 >> 16) & 255u, w0 >> 24, w1 & 255u, (w1 >> 8) & 255u, (w1 >> 16) & 255u}; resident_down_n<7>(s, plane, x, y, invalid, slots, row, lane); }
+        else { uint slots[8] = {w0 & 255u, (w0 >> 8) & 255u, (w0 >> 16) & 255u, w0 >> 24, w1 & 255u, (w1 >> 8) & 255u, (w1 >> 16) & 255u, w1 >> 24}; resident_down_n<8>(s, plane, x, y, invalid, slots, row, lane); }
+        return;
+    }
     uint match = matches[pos.y], count = match >> 8, cur = match & 255;
     if (!count) return;
-    uint row = pos.x / 32;
     ResidentPlane plane = selected[pos.y];
     if (s.hidden == 512 && (s.width & 1u) == 0u) {
         if (count == 1) {

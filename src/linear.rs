@@ -372,6 +372,12 @@ unsafe extern "C" {
     fn emlx_linear_destroy(handle: *mut c_void);
     fn emlx_linear_set_act_quant(handle: *mut c_void, mode: u32);
     fn emlx_clone_buffers(handle: *mut c_void, bufs: *const *mut c_void, count: usize) -> *mut c_void;
+    fn emlx_clone_buffers_raw(
+        handle: *mut c_void,
+        src_bufs: *const *mut c_void,
+        dst_bufs: *mut *mut c_void,
+        count: usize,
+    ) -> bool;
     fn emlx_restore_buffers(
         handle: *mut c_void,
         snapshot: *mut c_void,
@@ -501,6 +507,18 @@ impl Linear {
             return None;
         }
         Some(Arc::new(Slab { handle, contents, bytes, gpu_addr }))
+    }
+
+    pub(crate) fn clone_buffers_raw(&self, src: &[*mut c_void]) -> Option<Vec<*mut c_void>> {
+        if src.is_empty() {
+            return Some(Vec::new());
+        }
+        let mut dst = vec![ptr::null_mut(); src.len()];
+        // SAFETY: `src` pointers are live Metal buffers and `dst` has matching length.
+        let ok = unsafe {
+            emlx_clone_buffers_raw(self.handle.as_ptr(), src.as_ptr(), dst.as_mut_ptr(), src.len())
+        };
+        ok.then_some(dst)
     }
 
     pub(crate) fn expert_storage(&self, weights: usize, params: usize) -> Option<ExpertBuffer> {

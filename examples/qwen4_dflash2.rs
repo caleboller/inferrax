@@ -74,8 +74,9 @@ fn main() -> Result<(), String> {
 
     // SAFETY: local immutable checkpoints.
     let mut model = unsafe { Checkpoint::open(target_dir) }?;
-    model.set_shared_cache_bytes(2048 << 20);
-    model.set_expert_cache_bytes(12288 << 20)?;
+    let (rec_shared, rec_expert) = inferrax::server::recommended_cache_budgets(&model);
+    model.set_shared_cache_bytes(rec_shared);
+    model.set_expert_cache_bytes(rec_expert.max(12288 << 20))?;
     let mut draft = unsafe { DFlash2::open_with_format(draft_dir, &model, draft_format) }?;
 
     // Warmup ordinary greedy to establish exact authoritative reference IDs.

@@ -100,30 +100,46 @@ fn metal_error(buffer: &[u8]) -> String {
 fn check_q2_g128_packed(c: &Checkpoint, base: &str) -> Result<Option<(usize, String)>, String> {
     let Some(id) = c.entry_id(&format!("{base}.weight")) else { return Ok(None) };
     let m = c.projection_matrix_by_id(id, base)?;
-    if m.packed.is_none() || !m.rows.is_multiple_of(4) {
+    if m.packed.is_none() || m.rows == 0 {
         return Ok(None);
     }
-    if m.quant.is_some() && m.width.is_multiple_of(256) {
+    if m.quant.is_some() && m.width.is_multiple_of(256) && m.rows.is_multiple_of(4) {
         return Ok(Some((id, base.to_owned())));
     }
-    let Some(q) = m.affine else { return Ok(None) };
-    if q.bits != 2 || q.group != 128 || !matches!(q.dtype, Dtype::F16 | Dtype::BF16)
-        || !m.width.is_multiple_of(1024)
-    {
+    if let Some(q) = m.affine {
+        if q.bits == 2 && q.group == 128 {
+            if !matches!(q.dtype, Dtype::F16 | Dtype::BF16)
+                || !m.width.is_multiple_of(1024)
+                || !m.rows.is_multiple_of(4)
+            {
+                return Ok(None);
+            }
+            return Ok(Some((id, base.to_owned())));
+        }
+        if matches!(q.bits, 3 | 4 | 5 | 6 | 8)
+            && matches!(q.dtype, Dtype::F32 | Dtype::F16 | Dtype::BF16)
+            && m.width.is_multiple_of(64)
+        {
+            return Ok(Some((id, base.to_owned())));
+        }
         return Ok(None);
     }
-    Ok(Some((id, base.to_owned())))
+    if matches!(m.dtype, Dtype::F32 | Dtype::F16 | Dtype::BF16) && m.width.is_multiple_of(64) {
+        return Ok(Some((id, base.to_owned())));
+    }
+    Ok(None)
 }
 
 fn check_dense_k4_packed(c: &Checkpoint, base: &str) -> Result<Option<(usize, String)>, String> {
     let Some(id) = c.entry_id(&format!("{base}.weight")) else { return Ok(None) };
     let m = c.projection_matrix_by_id(id, base)?;
-    if m.affine.is_some() || !matches!(m.dtype, Dtype::F32 | Dtype::F16 | Dtype::BF16)
-        || !m.width.is_multiple_of(512) || m.packed.is_none()
-    {
+    if m.packed.is_none() || m.rows == 0 || !m.width.is_multiple_of(64) {
         return Ok(None);
     }
-    Ok(Some((id, base.to_owned())))
+    if m.quant.is_some() || m.affine.is_some() || matches!(m.dtype, Dtype::F32 | Dtype::F16 | Dtype::BF16) {
+        return Ok(Some((id, base.to_owned())));
+    }
+    Ok(None)
 }
 
 fn push_aux(aux: &mut Vec<f32>, c: &Checkpoint, name: &str, expected: usize) -> Result<u32, String> {
@@ -236,10 +252,11 @@ impl GpuQwen35 {
         let Ok(linear_dv) = dim(cfg, "linear_value_head_dim") else { return Ok(None) };
         let Ok(conv_kernel) = dim(cfg, "linear_conv_kernel_dim") else { return Ok(None) };
         let attn_width = nq * head_dim;
+        let dim_align = if c.prism().is_some() { 1024 } else { 64 };
         if attn_width != linear_nv * linear_dv
-            || !hidden.is_multiple_of(1024)
-            || !inter.is_multiple_of(1024)
-            || !attn_width.is_multiple_of(1024)
+            || !hidden.is_multiple_of(dim_align)
+            || !inter.is_multiple_of(dim_align)
+            || !attn_width.is_multiple_of(dim_align)
             || conv_kernel != 4
             || linear_dk != 128
             || linear_dv != 128

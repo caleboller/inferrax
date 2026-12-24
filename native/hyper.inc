@@ -58,7 +58,7 @@ static bool encode_final_tail(EmlxLinear *linear, id<MTLCommandBuffer> command,
     size_t scratch_cursor = cursor;
     if (!plan_direct(tail->down, count, scratch_cursor, limit, &down_s)) return false;
     scratch_cursor = down_s.end;
-    bool fused_up = count <= 8 && tail->up->layout.quant_fmt == 0u && tail->up->layout.cols == 256 &&
+    bool fused_up = count <= 16 && tail->up->layout.quant_fmt == 0u && tail->up->layout.cols == 256 &&
         tail->up->layout.bits == 4 && tail->up->layout.group == 64 && tail->up->layout.format == 2;
     if (!plan_direct(tail->up, count, scratch_cursor, limit, &up_s)) return false;
 
@@ -88,7 +88,7 @@ static bool encode_final_tail(EmlxLinear *linear, id<MTLCommandBuffer> command,
     if (prof && prof->detailed) { prof_stage(prof, command, encoder_ref, ProfFinalMixer); encoder = *encoder_ref; }
     else staging_barrier(linear, encoder);
     if (prev_moe && width == 2048 && linear->pipelines[HcNorm2048Moe].maxTotalThreadsPerThreadgroup >= 512) {
-        struct { uint32_t width, k; float eps; } mshape = {width, prev_moe->k, tail->eps};
+        struct { uint32_t width, k; float eps; uint32_t write_h; } mshape = {width, prev_moe->k, tail->eps, 0u};
         [encoder setComputePipelineState:linear->pipelines[HcNorm2048Moe]];
         [encoder setBytes:&mshape length:sizeof(mshape) atIndex:0];
         [encoder setBuffer:staging offset:streams atIndex:1];
@@ -100,9 +100,11 @@ static bool encode_final_tail(EmlxLinear *linear, id<MTLCommandBuffer> command,
         [encoder setBuffer:staging offset:inv_off atIndex:7];
         [encoder setBuffer:staging offset:prev_moe->status atIndex:8];
         [encoder setBuffer:staging offset:prev_moe->status + sizeof(uint32_t) atIndex:9];
+        [encoder setBuffer:staging offset:0 atIndex:10];
+        [encoder setBuffer:staging offset:0 atIndex:11];
         [encoder dispatchThreadgroups:MTLSizeMake(4 * count, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
     } else {
-        struct { uint32_t width, inject; float eps; } shape = {width, 0u, tail->eps};
+        struct { uint32_t width, inject; float eps; uint32_t write_h; } shape = {width, 0u, tail->eps, 0u};
         bool fast_norm = width == 2048 && linear->pipelines[HcNorm2048].maxTotalThreadsPerThreadgroup >= 512;
         [encoder setComputePipelineState:linear->pipelines[fast_norm ? HcNorm2048 : HcNorm]];
         [encoder setBytes:&shape length:sizeof(shape) atIndex:0];
@@ -113,6 +115,10 @@ static bool encode_final_tail(EmlxLinear *linear, id<MTLCommandBuffer> command,
         [encoder setBuffer:staging offset:normed_off atIndex:5];
         [encoder setBuffer:staging offset:inv_off atIndex:6];
         [encoder setBuffer:staging offset:stop atIndex:7];
+        if (fast_norm) {
+            [encoder setBuffer:staging offset:0 atIndex:8];
+            [encoder setBuffer:staging offset:0 atIndex:9];
+        }
         size_t threads = fast_norm ? 512 : SimdWidth;
         if (!fast_norm && width <= 2048) {
             size_t tlim = MIN(512, linear->pipelines[HcNorm].maxTotalThreadsPerThreadgroup);
@@ -131,20 +137,26 @@ static bool encode_final_tail(EmlxLinear *linear, id<MTLCommandBuffer> command,
     up_s.input = down_s.result;
     if (fused_up) {
         id<MTLBuffer> weights = (__bridge id<MTLBuffer>)tail->up->packed;
-        id<MTLComputePipelineState> pipeline = linear->pipelines[HcUpMix + (count - 1)];
-        size_t group = pipeline.maxTotalThreadsPerThreadgroup >= 128 ? 128 : SimdWidth;
-        [encoder setComputePipelineState:pipeline];
-        [encoder setBuffer:weights offset:up_s.weights atIndex:1];
-        [encoder setBuffer:weights offset:up_s.scales atIndex:4];
-        [encoder setBuffer:weights offset:up_s.biases atIndex:5];
-        [encoder setBuffer:staging offset:inv_off atIndex:8];
-        uint32_t params[2] = {(uint32_t)count, 0u};
-        [encoder setBuffer:staging offset:up_s.input atIndex:0];
-        [encoder setBuffer:staging offset:mixed_off atIndex:2];
-        [encoder setBytes:params length:sizeof(params) atIndex:3];
-        [encoder setBuffer:staging offset:normed_off atIndex:6];
-        [encoder setBuffer:staging offset:zeros_off atIndex:7];
-        [encoder dispatchThreads:MTLSizeMake((size_t)width * SimdWidth, 1, 1) threadsPerThreadgroup:MTLSizeMake(group, 1, 1)];
+        for (size_t done = 0; done < count;) {
+            size_t tile = MIN(count - done, (size_t)8);
+            id<MTLComputePipelineState> pipeline = linear->pipelines[HcUpMix + (tile - 1)];
+            size_t group = pipeline.maxTotalThreadsPerThreadgroup >= 128 ? 128 : SimdWidth;
+            uint32_t params[4] = {(uint32_t)tile, (uint32_t)done, 0u, 0u};
+            [encoder setComputePipelineState:pipeline];
+            [encoder setBuffer:staging offset:up_s.input + done * 256u * sizeof(float) atIndex:0];
+            [encoder setBuffer:weights offset:up_s.weights atIndex:1];
+            [encoder setBuffer:staging offset:mixed_off + done * (size_t)width * sizeof(float) atIndex:2];
+            [encoder setBytes:params length:sizeof(params) atIndex:3];
+            [encoder setBuffer:weights offset:up_s.scales atIndex:4];
+            [encoder setBuffer:weights offset:up_s.biases atIndex:5];
+            [encoder setBuffer:staging offset:normed_off + done * 4u * (size_t)width * sizeof(float) atIndex:6];
+            [encoder setBuffer:staging offset:zeros_off + done * 4u * sizeof(float) atIndex:7];
+            [encoder setBuffer:staging offset:inv_off atIndex:8];
+            [encoder setBuffer:staging offset:mixed_off atIndex:9];
+            [encoder setBuffer:staging offset:mixed_off atIndex:10];
+            [encoder dispatchThreads:MTLSizeMake((size_t)width * SimdWidth, 1, 1) threadsPerThreadgroup:MTLSizeMake(group, 1, 1)];
+            done += tile;
+        }
     } else {
         project(linear, encoder, tail->up, up_s, 0, tail->up->rows, count);
         staging_barrier(linear, encoder);
@@ -319,7 +331,8 @@ static bool plan_ple(const PleLayer *ple, size_t count, size_t *cursor, size_t l
 
 static void encode_ple(EmlxLinear *linear, id<MTLComputeCommandEncoder> encoder,
                        const PleLayer *ple, PlePlan *plan, id<MTLBuffer> __strong *rings,
-                       size_t streams, size_t count, size_t sequences, size_t invalid, size_t stop) {
+                       size_t streams, size_t count, size_t sequences, size_t invalid, size_t stop,
+                       const TreeMeta *tree) {
     id<MTLBuffer> staging = linear->staging;
     uint8_t *storage = staging.contents;
     size_t span = count / sequences;
@@ -355,7 +368,8 @@ static void encode_ple(EmlxLinear *linear, id<MTLComputeCommandEncoder> encoder,
     }
     if (encoder.dispatchType != MTLDispatchTypeSerial) [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-    id<MTLComputePipelineState> convPipe = linear->pipelines[PleConvAdd];
+    bool is_tree = (tree && tree->enabled != 0u);
+    id<MTLComputePipelineState> convPipe = linear->pipelines[is_tree ? PleConvAddTree : PleConvAdd];
     size_t convThreads = MIN(256, convPipe.maxTotalThreadsPerThreadgroup);
     [encoder setComputePipelineState:convPipe];
     [encoder setBuffer:staging offset:streams atIndex:1];
@@ -363,6 +377,7 @@ static void encode_ple(EmlxLinear *linear, id<MTLComputeCommandEncoder> encoder,
     [encoder setBuffer:(__bridge id<MTLBuffer>)ple->conv_w_buf offset:0 atIndex:4];
     [encoder setBuffer:staging offset:invalid atIndex:5];
     [encoder setBuffer:staging offset:stop atIndex:6];
+    if (is_tree) [encoder setBytes:tree length:sizeof(*tree) atIndex:7];
     for (size_t r = 0; r < sequences; ++r) {
         shape.base_pos = ple->pos[r];
         shape.first = (uint32_t)(r * span);
@@ -417,7 +432,7 @@ static bool plan_routes(const RouteChain *chain, size_t count, size_t cursor, si
     return true;
 }
 
-static void encode_mixer(EmlxLinear *linear, id<MTLCommandBuffer> command,
+static bool encode_mixer(EmlxLinear *linear, id<MTLCommandBuffer> command,
                          id<MTLComputeCommandEncoder> *encoder_ref, ProfCtx *prof,
                          const RouteChain *chain, RoutePlan *plan, const PrevMoe *prev_moe,
                          size_t count, size_t mixer,
@@ -430,8 +445,14 @@ static void encode_mixer(EmlxLinear *linear, id<MTLCommandBuffer> command,
     id<MTLBuffer> staging = linear->staging;
     id<MTLBuffer> normBuf = chain->norm_buf[mixer] ? (__bridge id<MTLBuffer>)chain->norm_buf[mixer] : staging;
     size_t normOff = chain->norm_buf[mixer] ? 0 : plan->norm[mixer];
+    bool write_h = (width == 2048 && count >= 2 && count <= 16 && linear->nax_scratch != nil);
+    if (write_h && encoder.dispatchType != MTLDispatchTypeSerial) {
+        id<MTLResource> nres = linear->nax_scratch;
+        [encoder memoryBarrierWithResources:&nres count:1];
+    }
+    const size_t x_sum_off = 262144u;
     if (prev_moe && !mixer && width == 2048 && linear->pipelines[HcNorm2048Moe].maxTotalThreadsPerThreadgroup >= 512) {
-        struct { uint32_t width, k; float eps; } mshape = {width, prev_moe->k, chain->eps};
+        struct { uint32_t width, k; float eps; uint32_t write_h; } mshape = {width, prev_moe->k, chain->eps, (uint32_t)write_h};
         [encoder setComputePipelineState:linear->pipelines[HcNorm2048Moe]];
         [encoder setBytes:&mshape length:sizeof(mshape) atIndex:0];
         [encoder setBuffer:staging offset:plan->streams atIndex:1];
@@ -443,10 +464,13 @@ static void encode_mixer(EmlxLinear *linear, id<MTLCommandBuffer> command,
         [encoder setBuffer:staging offset:invalid atIndex:7];
         [encoder setBuffer:staging offset:prev_moe->status atIndex:8];
         [encoder setBuffer:staging offset:prev_moe->status + sizeof(uint32_t) atIndex:9];
+        [encoder setBuffer:write_h ? linear->nax_scratch : staging offset:0 atIndex:10];
+        [encoder setBuffer:write_h ? linear->nax_scratch : staging offset:write_h ? x_sum_off : 0 atIndex:11];
         [encoder dispatchThreadgroups:MTLSizeMake(4 * count, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
     } else {
-        struct { uint32_t width, inject; float eps; } shape = {width, (uint32_t)mixer, chain->eps};
         bool fast_norm = width == 2048 && linear->pipelines[HcNorm2048].maxTotalThreadsPerThreadgroup >= 512;
+        if (!fast_norm) write_h = false;
+        struct { uint32_t width, inject; float eps; uint32_t write_h; } shape = {width, (uint32_t)mixer, chain->eps, (uint32_t)write_h};
         [encoder setComputePipelineState:linear->pipelines[fast_norm ? HcNorm2048 : HcNorm]];
         [encoder setBytes:&shape length:sizeof(shape) atIndex:0];
         [encoder setBuffer:staging offset:plan->streams atIndex:1];
@@ -456,6 +480,10 @@ static void encode_mixer(EmlxLinear *linear, id<MTLCommandBuffer> command,
         [encoder setBuffer:staging offset:slices[0].input atIndex:5];
         [encoder setBuffer:staging offset:invalid atIndex:6];
         [encoder setBuffer:staging offset:stop atIndex:7];
+        if (fast_norm) {
+            [encoder setBuffer:write_h ? linear->nax_scratch : staging offset:0 atIndex:8];
+            [encoder setBuffer:write_h ? linear->nax_scratch : staging offset:write_h ? x_sum_off : 0 atIndex:9];
+        }
         size_t threads = fast_norm ? 512 : SimdWidth;
         if (!fast_norm && width <= 2048) {
             size_t limit = MIN(512, linear->pipelines[HcNorm].maxTotalThreadsPerThreadgroup);
@@ -464,38 +492,65 @@ static void encode_mixer(EmlxLinear *linear, id<MTLCommandBuffer> command,
         [encoder dispatchThreadgroups:MTLSizeMake(4 * count, 1, 1) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
     }
     if (prof && prof->detailed) { prof_stage(prof, command, encoder_ref, mixer ? ProfHcDownMlp : ProfHcDownAttn); encoder = *encoder_ref; }
-    else staging_barrier(linear, encoder);
+    else if (write_h && encoder.dispatchType != MTLDispatchTypeSerial) {
+        id<MTLResource> res2[2] = { staging, linear->nax_scratch };
+        [encoder memoryBarrierWithResources:res2 count:2];
+    } else {
+        staging_barrier(linear, encoder);
+    }
     slices[1].input = slices[0].input;
     slices[2].input = slices[1].result;
-    // Fuse down + inject into one K4 dispatch when count <= 8, else concurrent pair.
-    if (!project_multi_k4(linear, encoder, jobs, slices, 2, count)) {
+    // Fuse down + inject: half4 K8R1 at M=2..8 (0.43-0.62ms cold DRAM!) and zero-prep NAX sp=16 at M=9..16 (0.91ms!).
+    if (!project_multi_k4_ex(linear, encoder, jobs, slices, 2, count, write_h)) {
         for (size_t i = 0; i < 2; ++i) {
             project(linear, encoder, &jobs[i], slices[i], 0, jobs[i].rows, count);
         }
     }
     if (prof && prof->detailed) { prof_stage(prof, command, encoder_ref, mixer ? ProfHcUpMlp : ProfHcUpAttn); encoder = *encoder_ref; }
     else staging_barrier(linear, encoder);
-    // Project all four streams for a column and mix immediately for count <= 8
-    // (0 extra barriers, 0 intermediate DRAM; saves 0.45-0.57ms at M=6..8 vs NAX+HcMix).
+    // Project all four streams for a column and mix immediately for count <= 16 (in <= 2 tiles of <= 8):
+    // 0 extra barriers, 0 intermediate DRAM; 1.08ms at M=16 vs 1.92ms NAX+HcMix!
     Layout up = jobs[2].layout;
-    if (count <= 8 && up.quant_fmt == 0u && up.cols == 256 && up.bits == 4 && up.group == 64 && up.format == 2) {
+    if (count <= 16 && up.quant_fmt == 0u && up.cols == 256 && up.bits == 4 && up.group == 64 && up.format == 2) {
         id<MTLBuffer> weights = (__bridge id<MTLBuffer>)jobs[2].packed;
-        id<MTLComputePipelineState> pipeline = linear->pipelines[HcUpMix + (count - 1)];
-        size_t group = pipeline.maxTotalThreadsPerThreadgroup >= 128 ? 128 : SimdWidth;
-        uint32_t params[2] = {(uint32_t)count, 0u};
-        [encoder setComputePipelineState:pipeline];
-        [encoder setBuffer:staging offset:slices[2].input atIndex:0];
-        [encoder setBuffer:weights offset:slices[2].weights atIndex:1];
-        [encoder setBuffer:staging offset:mixed atIndex:2];
-        [encoder setBytes:params length:sizeof(params) atIndex:3];
-        [encoder setBuffer:weights offset:slices[2].scales atIndex:4];
-        [encoder setBuffer:weights offset:slices[2].biases atIndex:5];
-        [encoder setBuffer:staging offset:slices[0].input atIndex:6];
-        [encoder setBuffer:staging offset:slices[0].result atIndex:7];
-        [encoder setBuffer:staging offset:invalid atIndex:8];
-        [encoder dispatchThreads:MTLSizeMake((size_t)width * SimdWidth, 1, 1) threadsPerThreadgroup:MTLSizeMake(group, 1, 1)];
-        staging_barrier(linear, encoder);
-        return;
+        uint32_t use_h = (write_h && linear->nax_scratch != nil) ? 1u : 0u;
+        const size_t mixed_h_off = 327680u, mixed_xsum_off = 393216u;
+        for (size_t done = 0; done < count;) {
+            size_t tile = MIN(count - done, (size_t)8);
+            id<MTLComputePipelineState> pipeline = linear->pipelines[HcUpMix + (tile - 1)];
+            size_t group = pipeline.maxTotalThreadsPerThreadgroup >= 128 ? 128 : SimdWidth;
+            uint32_t params[4] = {(uint32_t)tile, (uint32_t)done, use_h, 0u};
+            [encoder setComputePipelineState:pipeline];
+            [encoder setBuffer:staging offset:slices[2].input + done * 256u * sizeof(float) atIndex:0];
+            [encoder setBuffer:weights offset:slices[2].weights atIndex:1];
+            [encoder setBuffer:staging offset:mixed + done * (size_t)width * sizeof(float) atIndex:2];
+            [encoder setBytes:params length:sizeof(params) atIndex:3];
+            [encoder setBuffer:weights offset:slices[2].scales atIndex:4];
+            [encoder setBuffer:weights offset:slices[2].biases atIndex:5];
+            if (use_h) {
+                [encoder setBuffer:linear->nax_scratch offset:done * 4u * (size_t)width * sizeof(uint16_t) atIndex:6];
+            } else {
+                [encoder setBuffer:staging offset:slices[0].input + done * 4u * (size_t)width * sizeof(float) atIndex:6];
+            }
+            [encoder setBuffer:staging offset:slices[0].result + done * 4u * sizeof(float) atIndex:7];
+            [encoder setBuffer:staging offset:invalid atIndex:8];
+            if (use_h) {
+                [encoder setBuffer:linear->nax_scratch offset:mixed_h_off + done * (size_t)width * sizeof(uint16_t) atIndex:9];
+                [encoder setBuffer:linear->nax_scratch offset:mixed_xsum_off atIndex:10];
+            } else {
+                [encoder setBuffer:staging offset:mixed atIndex:9];
+                [encoder setBuffer:staging offset:mixed atIndex:10];
+            }
+            [encoder dispatchThreads:MTLSizeMake((size_t)width * SimdWidth, 1, 1) threadsPerThreadgroup:MTLSizeMake(group, 1, 1)];
+            done += tile;
+        }
+        if (use_h && encoder.dispatchType != MTLDispatchTypeSerial) {
+            id<MTLResource> res2[2] = { staging, linear->nax_scratch };
+            [encoder memoryBarrierWithResources:res2 count:2];
+        } else {
+            staging_barrier(linear, encoder);
+        }
+        return use_h != 0u;
     }
     project(linear, encoder, &jobs[2], slices[2], 0, jobs[2].rows, count);
     staging_barrier(linear, encoder);
@@ -510,4 +565,5 @@ static void encode_mixer(EmlxLinear *linear, id<MTLCommandBuffer> command,
     [encoder setBuffer:staging offset:invalid atIndex:5];
     [encoder dispatchThreads:MTLSizeMake(width * count, 1, 1) threadsPerThreadgroup:MTLSizeMake(mixThreads, 1, 1)];
     staging_barrier(linear, encoder);
+    return false;
 }

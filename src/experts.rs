@@ -131,7 +131,7 @@ pub(crate) struct ExpertCache {
     slab_handles: Vec<*mut c_void>,
     slab_cursors: Vec<usize>,
     slab_live: Vec<usize>,
-    free_slices: HashMap<usize, Vec<(usize, usize)>>,
+    free_slices: std::collections::BTreeMap<usize, Vec<(usize, usize)>>,
     free_return: FreeSlabSlices,
     has_unslabbed: bool,
 }
@@ -189,7 +189,7 @@ impl ExpertCache {
             counters: ExpertStats::default(), resume_at_hit: 0,
             slab_bytes, slabs: Vec::new(), slab_handles: Vec::new(),
             slab_cursors: Vec::new(), slab_live: Vec::new(),
-            free_slices: HashMap::new(), free_return: Arc::new(Mutex::new(Vec::new())),
+            free_slices: std::collections::BTreeMap::new(), free_return: Arc::new(Mutex::new(Vec::new())),
             has_unslabbed: false,
         })
     }
@@ -252,7 +252,28 @@ impl ExpertCache {
                 );
             }
         }
-        if self.slabs.len().saturating_mul(self.slab_bytes) >= self.budget.saturating_add(2 * self.slab_bytes) {
+        // Split the smallest larger free slice so mixed plane sizes (e.g. 2/3-bit
+        // routed experts alongside MXFP4 MTP experts) reuse existing slabs instead
+        // of exhausting the pool on exact-size fragmentation.
+        let split_key = self.free_slices
+            .range((bytes + 1)..)
+            .find_map(|(&len, list)| (!list.is_empty()).then_some(len));
+        if let Some(len) = split_key {
+            if let Some((slab_id, offset)) = self.free_slices.get_mut(&len).and_then(Vec::pop) {
+                let rem = len - bytes;
+                if rem >= 256 {
+                    self.free_slices.entry(rem).or_default().push((slab_id, offset + bytes));
+                }
+                self.slab_live[slab_id] += 1;
+                return (
+                    Some(ExpertBuffer::from_slab(
+                        self.slabs[slab_id].clone(), slab_id, offset, bytes, self.free_return.clone(),
+                    )),
+                    false,
+                );
+            }
+        }
+        if self.slabs.len().saturating_mul(self.slab_bytes) >= self.budget.saturating_add(3 * self.slab_bytes) {
             return (None, false);
         }
         let Some(slab) = gpu.alloc_slab(self.slab_bytes) else {
@@ -397,6 +418,18 @@ impl ExpertCache {
         self.budget
     }
 
+    /// Discard a cached host-memory fallback entry (slab_id == None) so slab-requiring
+    /// callers (e.g. Mistral 5 MTP MXFP4 experts) re-attempt Metal slab allocation on retry.
+    pub(crate) fn evict_unslabbed(&mut self, key: &str, expert: usize) -> Result<(), String> {
+        let Some(slot) = self.lookup(key, expert) else { return Ok(()) };
+        if self.entries[slot].as_ref().is_some_and(|e| e.slab_id.is_none()) {
+            let res = self.resolve(slot);
+            let _old = self.remove(slot);
+            res?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn slab_handles(&self) -> &[*mut c_void] {
         if self.uses_slabs() { &self.slab_handles } else { &[] }
     }
@@ -532,6 +565,11 @@ impl ExpertCache {
             if !buf.is_slabbed() { self.has_unslabbed = true; }
             Some(buf)
         }));
+        // Never cache a host-memory fallback for MXFP4 GPU-only planes (has_bias == false)
+        // when slabbed GPU execution is active; leaving it absent lets callers reclaim and retry.
+        if storage.is_none() && self.slab_bytes > 0 && direct.is_some_and(|(_, _, _, _, has_bias)| !has_bias) {
+            return Ok(());
+        }
         let slab_id = storage.as_ref().and_then(ExpertBuffer::slab_id);
         let lane_bytes = direct.map_or(0, |(_, w, _, lanes, _)| if lanes { w } else { 0 });
         let (result, receiver) = mpsc::channel();
@@ -1400,6 +1438,54 @@ mod tests {
                 "reclaiming slab for layer 27 w2 must not evict layer 27 w1[{e}]"
             );
         }
+        assert!(cache.slab_enabled());
+    }
+
+    #[test]
+    fn free_slice_splitting_and_mxfp4_never_caches_host_fallback() {
+        let gpu = Linear::new().unwrap();
+        let file = input(&vec![3u8; 4 << 20]);
+        let mut cache = ExpertCache::new(vec![file], 64 << 20).unwrap();
+        cache.preflight_slab(&gpu).unwrap();
+        assert!(cache.slab_enabled());
+        // Fill 3 MiB affine planes, then evict them via a second size to leave >= 3 MiB free slices.
+        let w_a = 0..(2 << 20);
+        let s_a = (2 << 20)..((2 << 20) + (512 << 10));
+        let b_a = ((2 << 20) + (512 << 10))..(3 << 20);
+        for e in 0..24 {
+            cache
+                .schedule(
+                    "routed.w1",
+                    e,
+                    vec![(0, w_a.clone()), (0, s_a.clone()), (0, b_a.clone())],
+                    Some((&gpu, false)),
+                )
+                .unwrap();
+            assert!(cache.get("routed.w1", e).unwrap().unwrap().packed().is_some());
+        }
+        // Now schedule smaller 1.75 MiB MXFP4 planes (2 ranges: no bias -> !has_bias).
+        // Free-slice splitting reuses freed 3 MiB slices without poisoning slab_enabled().
+        let w_m = 0..(1536 << 10);
+        let s_m = (1536 << 10)..(1792 << 10);
+        for e in 0..20 {
+            cache
+                .schedule(
+                    "routed.mxfp4",
+                    e,
+                    vec![(0, w_m.clone()), (0, s_m.clone())],
+                    Some((&gpu, false)),
+                )
+                .unwrap();
+            let p = cache.get("routed.mxfp4", e).unwrap().unwrap();
+            assert!(p.packed().is_some(), "MXFP4 expert {e} must stay on Metal slab");
+            let slot = cache.lookup("routed.mxfp4", e).unwrap();
+            assert!(
+                cache.entries[slot].as_ref().unwrap().slab_id.is_some(),
+                "MXFP4 expert {e} must never cache unslabbed host memory"
+            );
+        }
+        cache.evict_unslabbed("routed.mxfp4", 19).unwrap();
+        assert!(cache.contains("routed.mxfp4", 19), "evict_unslabbed must keep slab-backed entries");
         assert!(cache.slab_enabled());
     }
 }

@@ -5,6 +5,10 @@
 #endif
 using namespace metal;
 
+kernel void mtl4_wake_noop(device uint *u [[buffer(0)]], uint tid [[thread_position_in_grid]]) {
+    if (tid == 0xffffffffu) u[0] = 0u;
+}
+
 struct Layout {
     uint cols, bits, group, format;
     ulong weight_stride, param_stride;
@@ -674,6 +678,86 @@ kernel void affine_pairs(device const float *x [[buffer(0)]],
     }
 }
 
+// Barrier-free R=2 S=2 half4 stream-X Pairs reading L2-hot pre-converted half x_h directly
+// (0 float4->half4 casts, 2x less X traffic, 0 TG barriers, 0 Split-K reduce!).
+template <uint N>
+inline void lane_tile_h4_2_half(device const half *x_h, device const uint *words, device float *y,
+                                constant Layout &s, device const ushort *scales, device const ushort *biases,
+                                uint rows, uint lane) {
+    ulong ws = s.cols >> 3, ps = s.cols >> 6;
+    uint lg = lane >> 3, cols4 = s.cols >> 2;
+    device const uint *w0 = words, *w1 = words + ws;
+    device const ushort *s0 = scales, *s1 = scales + ps;
+    device const ushort *b0 = biases, *b1 = biases + ps;
+    device const half4 *x4 = reinterpret_cast<device const half4 *>(x_h);
+    float sum[N][2] = {};
+    for (uint col = 0; col < s.cols; col += 512) {
+        uint wi0 = (col >> 3) + lane, wi1 = wi0 + 32u;
+        uint gi0 = (col >> 6) + lg, gi1 = gi0 + 4u;
+        uint p00 = w0[wi0], p10 = w1[wi0], p01 = w0[wi1], p11 = w1[wi1];
+        half sc00 = half(unpack_bf16_1(s0[gi0])), bi00 = half(unpack_bf16_1(b0[gi0]));
+        half sc10 = half(unpack_bf16_1(s1[gi0])), bi10 = half(unpack_bf16_1(b1[gi0]));
+        half4 w0a = fma(half4(p00 & 15u, (p00 >> 4) & 15u, (p00 >> 8) & 15u, (p00 >> 12) & 15u), sc00, bi00);
+        half4 w0b = fma(half4((p00 >> 16) & 15u, (p00 >> 20) & 15u, (p00 >> 24) & 15u, p00 >> 28), sc00, bi00);
+        half4 w1a = fma(half4(p10 & 15u, (p10 >> 4) & 15u, (p10 >> 8) & 15u, (p10 >> 12) & 15u), sc10, bi10);
+        half4 w1b = fma(half4((p10 >> 16) & 15u, (p10 >> 20) & 15u, (p10 >> 24) & 15u, p10 >> 28), sc10, bi10);
+        uint xo = (col >> 2) + lane * 2u;
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < N; ++i) {
+            half4 xa = x4[ulong(i) * cols4 + xo];
+            half4 xb = x4[ulong(i) * cols4 + xo + 1u];
+            sum[i][0] += float(dot(w0a, xa) + dot(w0b, xb));
+            sum[i][1] += float(dot(w1a, xa) + dot(w1b, xb));
+        }
+        half sc01 = half(unpack_bf16_1(s0[gi1])), bi01 = half(unpack_bf16_1(b0[gi1]));
+        half sc11 = half(unpack_bf16_1(s1[gi1])), bi11 = half(unpack_bf16_1(b1[gi1]));
+        w0a = fma(half4(p01 & 15u, (p01 >> 4) & 15u, (p01 >> 8) & 15u, (p01 >> 12) & 15u), sc01, bi01);
+        w0b = fma(half4((p01 >> 16) & 15u, (p01 >> 20) & 15u, (p01 >> 24) & 15u, p01 >> 28), sc01, bi01);
+        w1a = fma(half4(p11 & 15u, (p11 >> 4) & 15u, (p11 >> 8) & 15u, (p11 >> 12) & 15u), sc11, bi11);
+        w1b = fma(half4((p11 >> 16) & 15u, (p11 >> 20) & 15u, (p11 >> 24) & 15u, p11 >> 28), sc11, bi11);
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < N; ++i) {
+            half4 xa = x4[ulong(i) * cols4 + xo + 64u];
+            half4 xb = x4[ulong(i) * cols4 + xo + 65u];
+            sum[i][0] += float(dot(w0a, xa) + dot(w0b, xb));
+            sum[i][1] += float(dot(w1a, xa) + dot(w1b, xb));
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < N; ++i) {
+        float v0 = simd_sum(sum[i][0]);
+        float v1 = simd_sum(sum[i][1]);
+        if (lane == 0) {
+            y[ulong(i) * rows + 0] = finish_row(v0, s.silu_scale);
+            y[ulong(i) * rows + 1] = finish_row(v1, s.silu_scale);
+        }
+    }
+}
+
+kernel void affine_pairs_half(device const half *x_h [[buffer(0)]],
+                              device const uint *words [[buffer(1)]],
+                              device float *y [[buffer(2)]],
+                              constant Layout &s [[buffer(3)]],
+                              device const ushort *scales [[buffer(4)]],
+                              device const ushort *biases [[buffer(5)]],
+                              uint3 pos [[thread_position_in_grid]], uint3 grid [[threads_per_grid]],
+                              uint lane [[thread_index_in_simdgroup]]) {
+    uint row = pos.x / 32 * 2, rows = grid.x / 32 * 2, first = pos.y * PairTile;
+    x_h += first * s.cols;
+    y += first * rows + row;
+    words += ulong(row) * (s.cols / 8);
+    scales += ulong(row) * (s.cols / 64);
+    biases += ulong(row) * (s.cols / 64);
+    if (PairTile == 8) lane_tile_h4_2_half<8>(x_h, words, y, s, scales, biases, rows, lane);
+    else if (PairTile == 7) lane_tile_h4_2_half<7>(x_h, words, y, s, scales, biases, rows, lane);
+    else if (PairTile == 6) lane_tile_h4_2_half<6>(x_h, words, y, s, scales, biases, rows, lane);
+    else if (PairTile == 5) lane_tile_h4_2_half<5>(x_h, words, y, s, scales, biases, rows, lane);
+    else if (PairTile == 4) lane_tile_h4_2_half<4>(x_h, words, y, s, scales, biases, rows, lane);
+    else if (PairTile == 3) lane_tile_h4_2_half<3>(x_h, words, y, s, scales, biases, rows, lane);
+    else if (PairTile == 2) lane_tile_h4_2_half<2>(x_h, words, y, s, scales, biases, rows, lane);
+    else lane_tile_h4_2_half<1>(x_h, words, y, s, scales, biases, rows, lane);
+}
+
 // Low-register 4-row sequential uint4 dequant-once row-outer dot product:
 // unpacks wa/wb ONCE per row (only 8 live weight floats, zero inner unpacks, 460 GB/s at M=4).
 template <uint N>
@@ -691,27 +775,26 @@ inline void lane_dot_4_lowreg(device const float *x, device const uint *words,
         uint p[4] = { words[wi], words[ws + wi], words[2 * ws + wi], words[3 * ws + wi] };
         uint xoff4 = (col >> 2) + lane * 2;
         if constexpr (N >= 2) {
-            float s0 = unpack_bf16_1(scales[gi]), b0 = unpack_bf16_1(biases[gi]);
-            float s1 = unpack_bf16_1(scales[ps + gi]), b1 = unpack_bf16_1(biases[ps + gi]);
-            float s2 = unpack_bf16_1(scales[2 * ps + gi]), b2 = unpack_bf16_1(biases[2 * ps + gi]);
-            float s3 = unpack_bf16_1(scales[3 * ps + gi]), b3 = unpack_bf16_1(biases[3 * ps + gi]);
-            half4 q0a = half4(p[0] & 15u, (p[0] >> 4) & 15u, (p[0] >> 8) & 15u, (p[0] >> 12) & 15u);
-            half4 q0b = half4((p[0] >> 16) & 15u, (p[0] >> 20) & 15u, (p[0] >> 24) & 15u, p[0] >> 28);
-            half4 q1a = half4(p[1] & 15u, (p[1] >> 4) & 15u, (p[1] >> 8) & 15u, (p[1] >> 12) & 15u);
-            half4 q1b = half4((p[1] >> 16) & 15u, (p[1] >> 20) & 15u, (p[1] >> 24) & 15u, p[1] >> 28);
-            half4 q2a = half4(p[2] & 15u, (p[2] >> 4) & 15u, (p[2] >> 8) & 15u, (p[2] >> 12) & 15u);
-            half4 q2b = half4((p[2] >> 16) & 15u, (p[2] >> 20) & 15u, (p[2] >> 24) & 15u, p[2] >> 28);
-            half4 q3a = half4(p[3] & 15u, (p[3] >> 4) & 15u, (p[3] >> 8) & 15u, (p[3] >> 12) & 15u);
-            half4 q3b = half4((p[3] >> 16) & 15u, (p[3] >> 20) & 15u, (p[3] >> 24) & 15u, p[3] >> 28);
+            half s0 = half(unpack_bf16_1(scales[gi])), b0 = half(unpack_bf16_1(biases[gi]));
+            half s1 = half(unpack_bf16_1(scales[ps + gi])), b1 = half(unpack_bf16_1(biases[ps + gi]));
+            half s2 = half(unpack_bf16_1(scales[2 * ps + gi])), b2 = half(unpack_bf16_1(biases[2 * ps + gi]));
+            half s3 = half(unpack_bf16_1(scales[3 * ps + gi])), b3 = half(unpack_bf16_1(biases[3 * ps + gi]));
+            half4 w0a = fma(half4(p[0] & 15u, (p[0] >> 4) & 15u, (p[0] >> 8) & 15u, (p[0] >> 12) & 15u), s0, b0);
+            half4 w0b = fma(half4((p[0] >> 16) & 15u, (p[0] >> 20) & 15u, (p[0] >> 24) & 15u, p[0] >> 28), s0, b0);
+            half4 w1a = fma(half4(p[1] & 15u, (p[1] >> 4) & 15u, (p[1] >> 8) & 15u, (p[1] >> 12) & 15u), s1, b1);
+            half4 w1b = fma(half4((p[1] >> 16) & 15u, (p[1] >> 20) & 15u, (p[1] >> 24) & 15u, p[1] >> 28), s1, b1);
+            half4 w2a = fma(half4(p[2] & 15u, (p[2] >> 4) & 15u, (p[2] >> 8) & 15u, (p[2] >> 12) & 15u), s2, b2);
+            half4 w2b = fma(half4((p[2] >> 16) & 15u, (p[2] >> 20) & 15u, (p[2] >> 24) & 15u, p[2] >> 28), s2, b2);
+            half4 w3a = fma(half4(p[3] & 15u, (p[3] >> 4) & 15u, (p[3] >> 8) & 15u, (p[3] >> 12) & 15u), s3, b3);
+            half4 w3b = fma(half4((p[3] >> 16) & 15u, (p[3] >> 20) & 15u, (p[3] >> 24) & 15u, p[3] >> 28), s3, b3);
             #pragma clang loop unroll(full)
             for (uint i = 0; i < N; ++i) {
-                float4 xa = x4[ulong(i) * cols4 + xoff4];
-                float4 xb = x4[ulong(i) * cols4 + xoff4 + 1];
-                float sx = (xa.x + xa.y) + (xa.z + xa.w) + (xb.x + xb.y) + (xb.z + xb.w);
-                sum[i][0] = fma(dot(float4(q0a), xa) + dot(float4(q0b), xb), s0, fma(sx, b0, sum[i][0]));
-                sum[i][1] = fma(dot(float4(q1a), xa) + dot(float4(q1b), xb), s1, fma(sx, b1, sum[i][1]));
-                sum[i][2] = fma(dot(float4(q2a), xa) + dot(float4(q2b), xb), s2, fma(sx, b2, sum[i][2]));
-                sum[i][3] = fma(dot(float4(q3a), xa) + dot(float4(q3b), xb), s3, fma(sx, b3, sum[i][3]));
+                half4 xa = half4(x4[ulong(i) * cols4 + xoff4]);
+                half4 xb = half4(x4[ulong(i) * cols4 + xoff4 + 1]);
+                sum[i][0] += float(dot(w0a, xa) + dot(w0b, xb));
+                sum[i][1] += float(dot(w1a, xa) + dot(w1b, xb));
+                sum[i][2] += float(dot(w2a, xa) + dot(w2b, xb));
+                sum[i][3] += float(dot(w3a, xa) + dot(w3b, xb));
             }
         } else {
             #pragma clang loop unroll(full)
@@ -800,6 +883,61 @@ inline void multi_pairs_run(device const float *x, device float *staging_f,
     if (s.count > 3 && row >= s.targets[3].row_prefix) t = 3;
     MultiTarget tgt = s.targets[t];
     uint local_row = row - tgt.row_prefix;
+    if (N >= 2 && s.cols >= 2048u && s.cols % 512 == 0) {
+        ulong ws = s.cols >> 3, ps = s.cols >> 6;
+        uint lg = lane >> 3, cols4 = s.cols >> 2;
+        device const uint *w0 = tgt.words + ulong(local_row) * ws;
+        device const uint *w1 = w0 + ws;
+        device const ushort *s0 = tgt.scales + ulong(local_row) * ps;
+        device const ushort *s1 = s0 + ps;
+        device const ushort *b0 = tgt.biases + ulong(local_row) * ps;
+        device const ushort *b1 = b0 + ps;
+        device const float4 *x4 = reinterpret_cast<device const float4 *>(x);
+        float sum[N][2] = {};
+        for (uint col = 0; col < s.cols; col += 512) {
+            uint wi0 = (col >> 3) + lane, wi1 = wi0 + 32u;
+            uint gi0 = (col >> 6) + lg, gi1 = gi0 + 4u;
+            uint p00 = w0[wi0], p10 = w1[wi0], p01 = w0[wi1], p11 = w1[wi1];
+            half sc00 = half(unpack_bf16_1(s0[gi0])), bi00 = half(unpack_bf16_1(b0[gi0]));
+            half sc10 = half(unpack_bf16_1(s1[gi0])), bi10 = half(unpack_bf16_1(b1[gi0]));
+            half4 w0a = fma(half4(p00 & 15u, (p00 >> 4) & 15u, (p00 >> 8) & 15u, (p00 >> 12) & 15u), sc00, bi00);
+            half4 w0b = fma(half4((p00 >> 16) & 15u, (p00 >> 20) & 15u, (p00 >> 24) & 15u, p00 >> 28), sc00, bi00);
+            half4 w1a = fma(half4(p10 & 15u, (p10 >> 4) & 15u, (p10 >> 8) & 15u, (p10 >> 12) & 15u), sc10, bi10);
+            half4 w1b = fma(half4((p10 >> 16) & 15u, (p10 >> 20) & 15u, (p10 >> 24) & 15u, p10 >> 28), sc10, bi10);
+            uint xo = (col >> 2) + lane * 2u;
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < N; ++i) {
+                half4 xa = half4(x4[ulong(i) * cols4 + xo]);
+                half4 xb = half4(x4[ulong(i) * cols4 + xo + 1u]);
+                sum[i][0] += float(dot(w0a, xa) + dot(w0b, xb));
+                sum[i][1] += float(dot(w1a, xa) + dot(w1b, xb));
+            }
+            half sc01 = half(unpack_bf16_1(s0[gi1])), bi01 = half(unpack_bf16_1(b0[gi1]));
+            half sc11 = half(unpack_bf16_1(s1[gi1])), bi11 = half(unpack_bf16_1(b1[gi1]));
+            w0a = fma(half4(p01 & 15u, (p01 >> 4) & 15u, (p01 >> 8) & 15u, (p01 >> 12) & 15u), sc01, bi01);
+            w0b = fma(half4((p01 >> 16) & 15u, (p01 >> 20) & 15u, (p01 >> 24) & 15u, p01 >> 28), sc01, bi01);
+            w1a = fma(half4(p11 & 15u, (p11 >> 4) & 15u, (p11 >> 8) & 15u, (p11 >> 12) & 15u), sc11, bi11);
+            w1b = fma(half4((p11 >> 16) & 15u, (p11 >> 20) & 15u, (p11 >> 24) & 15u, p11 >> 28), sc11, bi11);
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < N; ++i) {
+                half4 xa = half4(x4[ulong(i) * cols4 + xo + 64u]);
+                half4 xb = half4(x4[ulong(i) * cols4 + xo + 65u]);
+                sum[i][0] += float(dot(w0a, xa) + dot(w0b, xb));
+                sum[i][1] += float(dot(w1a, xa) + dot(w1b, xb));
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < N; ++i) {
+            float v0 = simd_sum(sum[i][0]);
+            float v1 = simd_sum(sum[i][1]);
+            if (lane == 0) {
+                device float *y = staging_f + tgt.out_off + local_row;
+                y[ulong(i) * tgt.rows + 0] = finish_row(v0, tgt.silu_scale);
+                y[ulong(i) * tgt.rows + 1] = finish_row(v1, tgt.silu_scale);
+            }
+        }
+        return;
+    }
     Seq4Row tile[2] = {
         seq4_row(tgt.words, tgt.scales, tgt.biases, s.cols, local_row),
         seq4_row(tgt.words, tgt.scales, tgt.biases, s.cols, local_row + 1),
@@ -833,6 +971,88 @@ kernel void affine_multi_pairs(device const float *x [[buffer(0)]],
     else multi_pairs_run<1>(x, staging_f, s, row, lane);
 }
 
+// Barrier-free R=2 S=2 half4 stream-X multi-projection reading L2-hot mixed_h directly
+// for M = 2..=4 (0 float4->half4 casts, 2x less X traffic, 0 barriers!).
+template <uint N>
+inline void multi_pairs_half_run(device const half *x_h, device float *staging_f,
+                                 constant MultiShape &s, uint row, uint lane) {
+    uint t = 0;
+    if (s.count > 1 && row >= s.targets[1].row_prefix) t = 1;
+    if (s.count > 2 && row >= s.targets[2].row_prefix) t = 2;
+    if (s.count > 3 && row >= s.targets[3].row_prefix) t = 3;
+    MultiTarget tgt = s.targets[t];
+    uint local_row = row - tgt.row_prefix;
+    ulong ws = s.cols >> 3, ps = s.cols >> 6;
+    uint lg = lane >> 3, cols4 = s.cols >> 2;
+    device const uint *w0 = tgt.words + ulong(local_row) * ws;
+    device const uint *w1 = w0 + ws;
+    device const ushort *s0 = tgt.scales + ulong(local_row) * ps;
+    device const ushort *s1 = s0 + ps;
+    device const ushort *b0 = tgt.biases + ulong(local_row) * ps;
+    device const ushort *b1 = b0 + ps;
+    device const half4 *x4 = reinterpret_cast<device const half4 *>(x_h);
+    float sum[N][2] = {};
+    for (uint col = 0; col < s.cols; col += 512) {
+        uint wi0 = (col >> 3) + lane, wi1 = wi0 + 32u;
+        uint gi0 = (col >> 6) + lg, gi1 = gi0 + 4u;
+        uint p00 = w0[wi0], p10 = w1[wi0], p01 = w0[wi1], p11 = w1[wi1];
+        half sc00 = half(unpack_bf16_1(s0[gi0])), bi00 = half(unpack_bf16_1(b0[gi0]));
+        half sc10 = half(unpack_bf16_1(s1[gi0])), bi10 = half(unpack_bf16_1(b1[gi0]));
+        half4 w0a = fma(half4(p00 & 15u, (p00 >> 4) & 15u, (p00 >> 8) & 15u, (p00 >> 12) & 15u), sc00, bi00);
+        half4 w0b = fma(half4((p00 >> 16) & 15u, (p00 >> 20) & 15u, (p00 >> 24) & 15u, p00 >> 28), sc00, bi00);
+        half4 w1a = fma(half4(p10 & 15u, (p10 >> 4) & 15u, (p10 >> 8) & 15u, (p10 >> 12) & 15u), sc10, bi10);
+        half4 w1b = fma(half4((p10 >> 16) & 15u, (p10 >> 20) & 15u, (p10 >> 24) & 15u, p10 >> 28), sc10, bi10);
+        uint xo = (col >> 2) + lane * 2u;
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < N; ++i) {
+            half4 xa = x4[ulong(i) * cols4 + xo];
+            half4 xb = x4[ulong(i) * cols4 + xo + 1u];
+            sum[i][0] += float(dot(w0a, xa) + dot(w0b, xb));
+            sum[i][1] += float(dot(w1a, xa) + dot(w1b, xb));
+        }
+        half sc01 = half(unpack_bf16_1(s0[gi1])), bi01 = half(unpack_bf16_1(b0[gi1]));
+        half sc11 = half(unpack_bf16_1(s1[gi1])), bi11 = half(unpack_bf16_1(b1[gi1]));
+        w0a = fma(half4(p01 & 15u, (p01 >> 4) & 15u, (p01 >> 8) & 15u, (p01 >> 12) & 15u), sc01, bi01);
+        w0b = fma(half4((p01 >> 16) & 15u, (p01 >> 20) & 15u, (p01 >> 24) & 15u, p01 >> 28), sc01, bi01);
+        w1a = fma(half4(p11 & 15u, (p11 >> 4) & 15u, (p11 >> 8) & 15u, (p11 >> 12) & 15u), sc11, bi11);
+        w1b = fma(half4((p11 >> 16) & 15u, (p11 >> 20) & 15u, (p11 >> 24) & 15u, p11 >> 28), sc11, bi11);
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < N; ++i) {
+            half4 xa = x4[ulong(i) * cols4 + xo + 64u];
+            half4 xb = x4[ulong(i) * cols4 + xo + 65u];
+            sum[i][0] += float(dot(w0a, xa) + dot(w0b, xb));
+            sum[i][1] += float(dot(w1a, xa) + dot(w1b, xb));
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < N; ++i) {
+        float v0 = simd_sum(sum[i][0]);
+        float v1 = simd_sum(sum[i][1]);
+        if (lane == 0) {
+            device float *y = staging_f + tgt.out_off + ulong(i) * tgt.rows + local_row;
+            y[0] = finish_row(v0, tgt.silu_scale);
+            y[1] = finish_row(v1, tgt.silu_scale);
+        }
+    }
+}
+
+kernel void affine_multi_pairs_half(device const half *x_h [[buffer(0)]],
+                                    device float *staging_f [[buffer(1)]],
+                                    constant MultiShape &s [[buffer(2)]],
+                                    uint3 pos [[thread_position_in_grid]],
+                                    uint lane [[thread_index_in_simdgroup]]) {
+    uint row = (pos.x / 32) * 2;
+    if (row >= s.total_rows) return;
+    if (PairTile == 8) multi_pairs_half_run<8>(x_h, staging_f, s, row, lane);
+    else if (PairTile == 7) multi_pairs_half_run<7>(x_h, staging_f, s, row, lane);
+    else if (PairTile == 6) multi_pairs_half_run<6>(x_h, staging_f, s, row, lane);
+    else if (PairTile == 5) multi_pairs_half_run<5>(x_h, staging_f, s, row, lane);
+    else if (PairTile == 4) multi_pairs_half_run<4>(x_h, staging_f, s, row, lane);
+    else if (PairTile == 3) multi_pairs_half_run<3>(x_h, staging_f, s, row, lane);
+    else if (PairTile == 2) multi_pairs_half_run<2>(x_h, staging_f, s, row, lane);
+    else multi_pairs_half_run<1>(x_h, staging_f, s, row, lane);
+}
+
 // Four output rows per SIMD (low-register float4 weight-once, S=2 unrolled when
 // cols % 512 == 0) for fused multi-projections at M = 2..=4: halves L1/L2
 // activation reads and overlaps two 256-col weight bursts under MTLMathModeSafe.
@@ -852,41 +1072,44 @@ inline void multi_quads_run(device const float *x, device float *staging_f,
     device const ushort *bi = tgt.biases + ulong(local_row) * ps;
     device const float4 *x4 = reinterpret_cast<device const float4 *>(x);
     float sum[N][4] = {};
-    if (s.cols % 512 == 0) {
+    if (s.cols >= 2048u && s.cols % 512 == 0) {
         for (uint col = 0; col < s.cols; col += 512) {
             uint wi0 = (col >> 3) + lane, wi1 = wi0 + 32u;
             uint gi0 = (col >> 6) + lg, gi1 = gi0 + 4u;
             uint pkA[4] = { w[wi0], w[ws + wi0], w[2 * ws + wi0], w[3 * ws + wi0] };
             uint pkB[4] = { w[wi1], w[ws + wi1], w[2 * ws + wi1], w[3 * ws + wi1] };
             uint xoff0 = (col >> 2) + lane * 2u;
+            half4 xa[N], xb[N];
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < N; ++i) {
+                xa[i] = half4(x4[ulong(i) * cols4 + xoff0]);
+                xb[i] = half4(x4[ulong(i) * cols4 + xoff0 + 1u]);
+            }
             #pragma clang loop unroll(full)
             for (uint r = 0; r < 4; ++r) {
                 uint p = pkA[r];
-                float sv = unpack_bf16_1(sc[r * ps + gi0]);
-                float bv = unpack_bf16_1(bi[r * ps + gi0]);
-                float4 wa = fma(float4(p & 15u, (p >> 4) & 15u, (p >> 8) & 15u, (p >> 12) & 15u), sv, bv);
-                float4 wb = fma(float4((p >> 16) & 15u, (p >> 20) & 15u, (p >> 24) & 15u, p >> 28), sv, bv);
+                half sv = half(unpack_bf16_1(sc[r * ps + gi0]));
+                half bv = half(unpack_bf16_1(bi[r * ps + gi0]));
+                half4 wa = fma(half4(p & 15u, (p >> 4) & 15u, (p >> 8) & 15u, (p >> 12) & 15u), sv, bv);
+                half4 wb = fma(half4((p >> 16) & 15u, (p >> 20) & 15u, (p >> 24) & 15u, p >> 28), sv, bv);
                 #pragma clang loop unroll(full)
-                for (uint i = 0; i < N; ++i) {
-                    float4 xa = x4[ulong(i) * cols4 + xoff0];
-                    float4 xb = x4[ulong(i) * cols4 + xoff0 + 1u];
-                    sum[i][r] += dot(wa, xa) + dot(wb, xb);
-                }
+                for (uint i = 0; i < N; ++i) sum[i][r] += float(dot(wa, xa[i]) + dot(wb, xb[i]));
             }
             uint xoff1 = xoff0 + 64u;
             #pragma clang loop unroll(full)
+            for (uint i = 0; i < N; ++i) {
+                xa[i] = half4(x4[ulong(i) * cols4 + xoff1]);
+                xb[i] = half4(x4[ulong(i) * cols4 + xoff1 + 1u]);
+            }
+            #pragma clang loop unroll(full)
             for (uint r = 0; r < 4; ++r) {
                 uint p = pkB[r];
-                float sv = unpack_bf16_1(sc[r * ps + gi1]);
-                float bv = unpack_bf16_1(bi[r * ps + gi1]);
-                float4 wa = fma(float4(p & 15u, (p >> 4) & 15u, (p >> 8) & 15u, (p >> 12) & 15u), sv, bv);
-                float4 wb = fma(float4((p >> 16) & 15u, (p >> 20) & 15u, (p >> 24) & 15u, p >> 28), sv, bv);
+                half sv = half(unpack_bf16_1(sc[r * ps + gi1]));
+                half bv = half(unpack_bf16_1(bi[r * ps + gi1]));
+                half4 wa = fma(half4(p & 15u, (p >> 4) & 15u, (p >> 8) & 15u, (p >> 12) & 15u), sv, bv);
+                half4 wb = fma(half4((p >> 16) & 15u, (p >> 20) & 15u, (p >> 24) & 15u, p >> 28), sv, bv);
                 #pragma clang loop unroll(full)
-                for (uint i = 0; i < N; ++i) {
-                    float4 xa = x4[ulong(i) * cols4 + xoff1];
-                    float4 xb = x4[ulong(i) * cols4 + xoff1 + 1u];
-                    sum[i][r] += dot(wa, xa) + dot(wb, xb);
-                }
+                for (uint i = 0; i < N; ++i) sum[i][r] += float(dot(wa, xa[i]) + dot(wb, xb[i]));
             }
         }
     } else {
@@ -1036,19 +1259,19 @@ inline void multi_k4_r2_run(device const float *x, device float *staging_f,
         uint pk0 = r0.words[(col >> 3) + lane];
         uint pk1 = r1.words[(col >> 3) + lane];
         uint gi = (col >> 6) + lg;
-        float sc0 = unpack_bf16_1(r0.scales[gi]), bi0 = unpack_bf16_1(r0.biases[gi]);
-        float sc1 = unpack_bf16_1(r1.scales[gi]), bi1 = unpack_bf16_1(r1.biases[gi]);
-        float4 w0a = fma(float4(pk0 & 15u, (pk0 >> 4) & 15u, (pk0 >> 8) & 15u, (pk0 >> 12) & 15u), sc0, bi0);
-        float4 w0b = fma(float4((pk0 >> 16) & 15u, (pk0 >> 20) & 15u, (pk0 >> 24) & 15u, pk0 >> 28), sc0, bi0);
-        float4 w1a = fma(float4(pk1 & 15u, (pk1 >> 4) & 15u, (pk1 >> 8) & 15u, (pk1 >> 12) & 15u), sc1, bi1);
-        float4 w1b = fma(float4((pk1 >> 16) & 15u, (pk1 >> 20) & 15u, (pk1 >> 24) & 15u, pk1 >> 28), sc1, bi1);
+        half sc0 = half(unpack_bf16_1(r0.scales[gi])), bi0 = half(unpack_bf16_1(r0.biases[gi]));
+        half sc1 = half(unpack_bf16_1(r1.scales[gi])), bi1 = half(unpack_bf16_1(r1.biases[gi]));
+        half4 w0a = fma(half4(pk0 & 15u, (pk0 >> 4) & 15u, (pk0 >> 8) & 15u, (pk0 >> 12) & 15u), sc0, bi0);
+        half4 w0b = fma(half4((pk0 >> 16) & 15u, (pk0 >> 20) & 15u, (pk0 >> 24) & 15u, pk0 >> 28), sc0, bi0);
+        half4 w1a = fma(half4(pk1 & 15u, (pk1 >> 4) & 15u, (pk1 >> 8) & 15u, (pk1 >> 12) & 15u), sc1, bi1);
+        half4 w1b = fma(half4((pk1 >> 16) & 15u, (pk1 >> 20) & 15u, (pk1 >> 24) & 15u, pk1 >> 28), sc1, bi1);
         uint xoff4 = (col >> 2) + lane * 2;
         #pragma clang loop unroll(full)
         for (uint m = 0; m < N; ++m) {
-            float4 xa = x4[ulong(m) * cols4 + xoff4];
-            float4 xb = x4[ulong(m) * cols4 + xoff4 + 1];
-            sum[m][0] += dot(w0a, xa) + dot(w0b, xb);
-            sum[m][1] += dot(w1a, xa) + dot(w1b, xb);
+            half4 xa = half4(x4[ulong(m) * cols4 + xoff4]);
+            half4 xb = half4(x4[ulong(m) * cols4 + xoff4 + 1]);
+            sum[m][0] += float(dot(w0a, xa) + dot(w0b, xb));
+            sum[m][1] += float(dot(w1a, xa) + dot(w1b, xb));
         }
     }
     #pragma clang loop unroll(full)
@@ -1112,19 +1335,19 @@ inline void multi_k8_r2_run(device const float *x, device float *staging_f,
         uint pk0 = r0.words[(col >> 3) + lane];
         uint pk1 = r1.words[(col >> 3) + lane];
         uint gi = (col >> 6) + lg;
-        float sc0 = unpack_bf16_1(r0.scales[gi]), bi0 = unpack_bf16_1(r0.biases[gi]);
-        float sc1 = unpack_bf16_1(r1.scales[gi]), bi1 = unpack_bf16_1(r1.biases[gi]);
-        float4 w0a = fma(float4(pk0 & 15u, (pk0 >> 4) & 15u, (pk0 >> 8) & 15u, (pk0 >> 12) & 15u), sc0, bi0);
-        float4 w0b = fma(float4((pk0 >> 16) & 15u, (pk0 >> 20) & 15u, (pk0 >> 24) & 15u, pk0 >> 28), sc0, bi0);
-        float4 w1a = fma(float4(pk1 & 15u, (pk1 >> 4) & 15u, (pk1 >> 8) & 15u, (pk1 >> 12) & 15u), sc1, bi1);
-        float4 w1b = fma(float4((pk1 >> 16) & 15u, (pk1 >> 20) & 15u, (pk1 >> 24) & 15u, pk1 >> 28), sc1, bi1);
+        half sc0 = half(unpack_bf16_1(r0.scales[gi])), bi0 = half(unpack_bf16_1(r0.biases[gi]));
+        half sc1 = half(unpack_bf16_1(r1.scales[gi])), bi1 = half(unpack_bf16_1(r1.biases[gi]));
+        half4 w0a = fma(half4(pk0 & 15u, (pk0 >> 4) & 15u, (pk0 >> 8) & 15u, (pk0 >> 12) & 15u), sc0, bi0);
+        half4 w0b = fma(half4((pk0 >> 16) & 15u, (pk0 >> 20) & 15u, (pk0 >> 24) & 15u, pk0 >> 28), sc0, bi0);
+        half4 w1a = fma(half4(pk1 & 15u, (pk1 >> 4) & 15u, (pk1 >> 8) & 15u, (pk1 >> 12) & 15u), sc1, bi1);
+        half4 w1b = fma(half4((pk1 >> 16) & 15u, (pk1 >> 20) & 15u, (pk1 >> 24) & 15u, pk1 >> 28), sc1, bi1);
         uint xoff4 = (col >> 2) + lane * 2;
         #pragma clang loop unroll(full)
         for (uint m = 0; m < N; ++m) {
-            float4 xa = x4[ulong(m) * cols4 + xoff4];
-            float4 xb = x4[ulong(m) * cols4 + xoff4 + 1];
-            sum[m][0] += dot(w0a, xa) + dot(w0b, xb);
-            sum[m][1] += dot(w1a, xa) + dot(w1b, xb);
+            half4 xa = half4(x4[ulong(m) * cols4 + xoff4]);
+            half4 xb = half4(x4[ulong(m) * cols4 + xoff4 + 1]);
+            sum[m][0] += float(dot(w0a, xa) + dot(w0b, xb));
+            sum[m][1] += float(dot(w1a, xa) + dot(w1b, xb));
         }
     }
     #pragma clang loop unroll(full)
@@ -1167,12 +1390,13 @@ kernel void affine_multi_k8_r2(device const float *x [[buffer(0)]],
     else multi_k8_r2_run<1>(x, staging_f, s, row, lane, sg, partials);
 }
 
-// 8-SIMD-per-TG (256 threads), 4 rows per TG (half4 x-once) for wide-K multi-projections
-// (cols % 8192 == 0, all targets rows % 4 == 0) at M = 4..=8: halves activation reads vs K8R2.
+// 8-SIMD-per-TG (256 threads), 1 row per TG, reading pre-converted half4 x_h
+// (written inline by hc_norm_2048 into nax_scratch) for wide-K narrow multi-projections
+// (hc_down 256x8192 + hc_inject 4x8192) at M = 2..=8: 0.43ms @ M=4, 0.62ms @ M=8 cold DRAM!
 template <uint N>
-inline void multi_k8_r4_run(device const float *x, device float *staging_f,
-                            constant MultiShape &s, uint row, uint lane, uint sg,
-                            threadgroup float (*partials)[8][4]) {
+inline void multi_k8_half_run(device const half *x_h, device float *staging_f,
+                              constant MultiShape &s, uint row, uint lane, uint sg,
+                              threadgroup float (*partials)[8]) {
     uint t = 0;
     if (s.count > 1 && row >= s.targets[1].row_prefix) t = 1;
     if (s.count > 2 && row >= s.targets[2].row_prefix) t = 2;
@@ -1186,72 +1410,53 @@ inline void multi_k8_r4_run(device const float *x, device float *staging_f,
     device const uint *w = tgt.words + ulong(local_row) * ws;
     device const ushort *sc = tgt.scales + ulong(local_row) * ps;
     device const ushort *bi = tgt.biases + ulong(local_row) * ps;
-    device const float4 *x4 = reinterpret_cast<device const float4 *>(x);
-    float sum[N][4] = {};
+    device const half4 *x4 = reinterpret_cast<device const half4 *>(x_h);
+    float sum[N] = {};
     for (uint col = start; col < start + chunk; col += 256) {
         uint wi = (col >> 3) + lane, gi = (col >> 6) + lg;
-        uint p0 = w[wi], p1 = w[ws + wi], p2 = w[2 * ws + wi], p3 = w[3 * ws + wi];
-        float s0 = unpack_bf16_1(sc[gi]), b0 = unpack_bf16_1(bi[gi]);
-        float s1 = unpack_bf16_1(sc[ps + gi]), b1 = unpack_bf16_1(bi[ps + gi]);
-        float s2 = unpack_bf16_1(sc[2 * ps + gi]), b2 = unpack_bf16_1(bi[2 * ps + gi]);
-        float s3 = unpack_bf16_1(sc[3 * ps + gi]), b3 = unpack_bf16_1(bi[3 * ps + gi]);
-        half4 q0a = half4(p0 & 15u, (p0 >> 4) & 15u, (p0 >> 8) & 15u, (p0 >> 12) & 15u);
-        half4 q0b = half4((p0 >> 16) & 15u, (p0 >> 20) & 15u, (p0 >> 24) & 15u, p0 >> 28);
-        half4 q1a = half4(p1 & 15u, (p1 >> 4) & 15u, (p1 >> 8) & 15u, (p1 >> 12) & 15u);
-        half4 q1b = half4((p1 >> 16) & 15u, (p1 >> 20) & 15u, (p1 >> 24) & 15u, p1 >> 28);
-        half4 q2a = half4(p2 & 15u, (p2 >> 4) & 15u, (p2 >> 8) & 15u, (p2 >> 12) & 15u);
-        half4 q2b = half4((p2 >> 16) & 15u, (p2 >> 20) & 15u, (p2 >> 24) & 15u, p2 >> 28);
-        half4 q3a = half4(p3 & 15u, (p3 >> 4) & 15u, (p3 >> 8) & 15u, (p3 >> 12) & 15u);
-        half4 q3b = half4((p3 >> 16) & 15u, (p3 >> 20) & 15u, (p3 >> 24) & 15u, p3 >> 28);
+        uint p0 = w[wi];
+        half s0 = half(unpack_bf16_1(sc[gi])), b0 = half(unpack_bf16_1(bi[gi]));
+        half4 w0a = fma(half4(p0 & 15u, (p0 >> 4) & 15u, (p0 >> 8) & 15u, (p0 >> 12) & 15u), s0, b0);
+        half4 w0b = fma(half4((p0 >> 16) & 15u, (p0 >> 20) & 15u, (p0 >> 24) & 15u, p0 >> 28), s0, b0);
         uint xoff = (col >> 2) + lane * 2;
         #pragma clang loop unroll(full)
         for (uint m = 0; m < N; ++m) {
-            float4 xa = x4[ulong(m) * cols4 + xoff];
-            float4 xb = x4[ulong(m) * cols4 + xoff + 1];
-            float sx = (xa.x + xa.y) + (xa.z + xa.w) + (xb.x + xb.y) + (xb.z + xb.w);
-            sum[m][0] = fma(dot(float4(q0a), xa) + dot(float4(q0b), xb), s0, fma(sx, b0, sum[m][0]));
-            sum[m][1] = fma(dot(float4(q1a), xa) + dot(float4(q1b), xb), s1, fma(sx, b1, sum[m][1]));
-            sum[m][2] = fma(dot(float4(q2a), xa) + dot(float4(q2b), xb), s2, fma(sx, b2, sum[m][2]));
-            sum[m][3] = fma(dot(float4(q3a), xa) + dot(float4(q3b), xb), s3, fma(sx, b3, sum[m][3]));
+            half4 xa = x4[ulong(m) * cols4 + xoff];
+            half4 xb = x4[ulong(m) * cols4 + xoff + 1];
+            sum[m] += float(dot(w0a, xa) + dot(w0b, xb));
         }
     }
     #pragma clang loop unroll(full)
     for (uint m = 0; m < N; ++m) {
-        #pragma clang loop unroll(full)
-        for (uint r = 0; r < 4; ++r) {
-            float v = simd_sum(sum[m][r]);
-            if (lane == 0) partials[sg][m][r] = v;
-        }
+        float v = simd_sum(sum[m]);
+        if (lane == 0) partials[sg][m] = v;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0 && lane < N) {
         device float *y = staging_f + tgt.out_off + ulong(lane) * tgt.rows + local_row;
-        #pragma clang loop unroll(full)
-        for (uint r = 0; r < 4; ++r) {
-            float tot = ((partials[0][lane][r] + partials[1][lane][r]) + (partials[2][lane][r] + partials[3][lane][r]))
-                      + ((partials[4][lane][r] + partials[5][lane][r]) + (partials[6][lane][r] + partials[7][lane][r]));
-            y[r] = finish_row(tot, tgt.silu_scale);
-        }
+        float tot = ((partials[0][lane] + partials[1][lane]) + (partials[2][lane] + partials[3][lane]))
+                  + ((partials[4][lane] + partials[5][lane]) + (partials[6][lane] + partials[7][lane]));
+        y[0] = finish_row(tot, tgt.silu_scale);
     }
 }
 
-kernel void affine_multi_k8_r4(device const float *x [[buffer(0)]],
-                               device float *staging_f [[buffer(1)]],
-                               constant MultiShape &s [[buffer(2)]],
-                               uint group [[threadgroup_position_in_grid]],
-                               uint lane [[thread_index_in_simdgroup]],
-                               uint sg [[simdgroup_index_in_threadgroup]]) {
-    threadgroup float partials[8][8][4];
-    uint row = group * 4;
+kernel void affine_multi_k8_half(device const half *x_h [[buffer(0)]],
+                                 device float *staging_f [[buffer(1)]],
+                                 constant MultiShape &s [[buffer(2)]],
+                                 uint group [[threadgroup_position_in_grid]],
+                                 uint lane [[thread_index_in_simdgroup]],
+                                 uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float partials[8][8];
+    uint row = group;
     if (row >= s.total_rows) return;
-    if (PairTile == 8) multi_k8_r4_run<8>(x, staging_f, s, row, lane, sg, partials);
-    else if (PairTile == 7) multi_k8_r4_run<7>(x, staging_f, s, row, lane, sg, partials);
-    else if (PairTile == 6) multi_k8_r4_run<6>(x, staging_f, s, row, lane, sg, partials);
-    else if (PairTile == 5) multi_k8_r4_run<5>(x, staging_f, s, row, lane, sg, partials);
-    else if (PairTile == 4) multi_k8_r4_run<4>(x, staging_f, s, row, lane, sg, partials);
-    else if (PairTile == 3) multi_k8_r4_run<3>(x, staging_f, s, row, lane, sg, partials);
-    else if (PairTile == 2) multi_k8_r4_run<2>(x, staging_f, s, row, lane, sg, partials);
-    else multi_k8_r4_run<1>(x, staging_f, s, row, lane, sg, partials);
+    if (PairTile == 8) multi_k8_half_run<8>(x_h, staging_f, s, row, lane, sg, partials);
+    else if (PairTile == 7) multi_k8_half_run<7>(x_h, staging_f, s, row, lane, sg, partials);
+    else if (PairTile == 6) multi_k8_half_run<6>(x_h, staging_f, s, row, lane, sg, partials);
+    else if (PairTile == 5) multi_k8_half_run<5>(x_h, staging_f, s, row, lane, sg, partials);
+    else if (PairTile == 4) multi_k8_half_run<4>(x_h, staging_f, s, row, lane, sg, partials);
+    else if (PairTile == 3) multi_k8_half_run<3>(x_h, staging_f, s, row, lane, sg, partials);
+    else if (PairTile == 2) multi_k8_half_run<2>(x_h, staging_f, s, row, lane, sg, partials);
+    else multi_k8_half_run<1>(x_h, staging_f, s, row, lane, sg, partials);
 }
 
 // Model-agnostic 4-SIMD-per-TG (128 threads), 4-rows-per-TG parallel K-reduction
@@ -1274,22 +1479,22 @@ inline void lane_quads_k4_run(device const float *x, device const uint *words, d
     for (uint col = start; col < start + chunk; col += 256) {
         uint wi = (col >> 3) + lane, gi = (col >> 6) + lg;
         uint pk[4] = { w[wi], w[ws + wi], w[2 * ws + wi], w[3 * ws + wi] };
-        float sv[4] = { unpack_bf16_1(sc[gi]), unpack_bf16_1(sc[ps + gi]),
-                        unpack_bf16_1(sc[2 * ps + gi]), unpack_bf16_1(sc[3 * ps + gi]) };
-        float bv[4] = { unpack_bf16_1(bi[gi]), unpack_bf16_1(bi[ps + gi]),
-                        unpack_bf16_1(bi[2 * ps + gi]), unpack_bf16_1(bi[3 * ps + gi]) };
         uint xoff = (col >> 2) + lane * 2;
+        half4 xa[N], xb[N];
+        #pragma clang loop unroll(full)
+        for (uint m = 0; m < N; ++m) {
+            xa[m] = half4(x4[ulong(m) * cols4 + xoff]);
+            xb[m] = half4(x4[ulong(m) * cols4 + xoff + 1]);
+        }
         #pragma clang loop unroll(full)
         for (uint r = 0; r < 4; ++r) {
             uint p = pk[r];
-            float4 wa = fma(float4(p & 15u, (p >> 4) & 15u, (p >> 8) & 15u, (p >> 12) & 15u), sv[r], bv[r]);
-            float4 wb = fma(float4((p >> 16) & 15u, (p >> 20) & 15u, (p >> 24) & 15u, p >> 28), sv[r], bv[r]);
+            half sv = half(unpack_bf16_1(sc[r * ps + gi]));
+            half bv = half(unpack_bf16_1(bi[r * ps + gi]));
+            half4 wa = fma(half4(p & 15u, (p >> 4) & 15u, (p >> 8) & 15u, (p >> 12) & 15u), sv, bv);
+            half4 wb = fma(half4((p >> 16) & 15u, (p >> 20) & 15u, (p >> 24) & 15u, p >> 28), sv, bv);
             #pragma clang loop unroll(full)
-            for (uint m = 0; m < N; ++m) {
-                float4 xa = x4[ulong(m) * cols4 + xoff];
-                float4 xb = x4[ulong(m) * cols4 + xoff + 1];
-                sum[m][r] += dot(wa, xa) + dot(wb, xb);
-            }
+            for (uint m = 0; m < N; ++m) sum[m][r] += float(dot(wa, xa[m]) + dot(wb, xb[m]));
         }
     }
     #pragma clang loop unroll(full)
@@ -1366,17 +1571,18 @@ inline void lane_pairs_k4_run(device const float *x, device const uint *words, d
         #pragma clang loop unroll(full)
         for (uint k = 0; k < S; ++k) {
             uint p0 = pk0[k], p1 = pk1[k];
-            float4 w0a = fma(float4(p0 & 15u, (p0 >> 4) & 15u, (p0 >> 8) & 15u, (p0 >> 12) & 15u), sc0[k], bi0[k]);
-            float4 w0b = fma(float4((p0 >> 16) & 15u, (p0 >> 20) & 15u, (p0 >> 24) & 15u, p0 >> 28), sc0[k], bi0[k]);
-            float4 w1a = fma(float4(p1 & 15u, (p1 >> 4) & 15u, (p1 >> 8) & 15u, (p1 >> 12) & 15u), sc1[k], bi1[k]);
-            float4 w1b = fma(float4((p1 >> 16) & 15u, (p1 >> 20) & 15u, (p1 >> 24) & 15u, p1 >> 28), sc1[k], bi1[k]);
+            half s0 = half(sc0[k]), b0 = half(bi0[k]), s1 = half(sc1[k]), b1 = half(bi1[k]);
+            half4 w0a = fma(half4(p0 & 15u, (p0 >> 4) & 15u, (p0 >> 8) & 15u, (p0 >> 12) & 15u), s0, b0);
+            half4 w0b = fma(half4((p0 >> 16) & 15u, (p0 >> 20) & 15u, (p0 >> 24) & 15u, p0 >> 28), s0, b0);
+            half4 w1a = fma(half4(p1 & 15u, (p1 >> 4) & 15u, (p1 >> 8) & 15u, (p1 >> 12) & 15u), s1, b1);
+            half4 w1b = fma(half4((p1 >> 16) & 15u, (p1 >> 20) & 15u, (p1 >> 24) & 15u, p1 >> 28), s1, b1);
             uint xoff4 = ((col >> 2) + k * 64) + lane * 2;
             #pragma clang loop unroll(full)
             for (uint m = 0; m < N; ++m) {
-                float4 xa = x4[ulong(m) * cols4 + xoff4];
-                float4 xb = x4[ulong(m) * cols4 + xoff4 + 1];
-                sum[m][0] += dot(w0a, xa) + dot(w0b, xb);
-                sum[m][1] += dot(w1a, xa) + dot(w1b, xb);
+                half4 xa = half4(x4[ulong(m) * cols4 + xoff4]);
+                half4 xb = half4(x4[ulong(m) * cols4 + xoff4 + 1]);
+                sum[m][0] += float(dot(w0a, xa) + dot(w0b, xb));
+                sum[m][1] += float(dot(w1a, xa) + dot(w1b, xb));
             }
         }
     }
@@ -1615,15 +1821,28 @@ kernel void affine_byte_k8(device const float *x [[buffer(0)]],
     auto x4 = reinterpret_cast<device const float4 *>(x);
     uint lg = lane >> 3;
     float sum = 0.0f;
-    for (uint col = start; col < start + chunk; col += 256) {
-        uint2 p = w8[(col >> 3) + lane];
-        uint gi = (col >> 6) + lg;
-        float sc = unpack_bf16_1(a[gi]);
-        float bi = unpack_bf16_1(b[gi]);
-        float4 wa = fma(float4(as_type<uchar4>(p.x)), sc, bi);
-        float4 wb = fma(float4(as_type<uchar4>(p.y)), sc, bi);
-        uint xoff4 = (col >> 2) + lane * 2u;
-        sum += dot(wa, x4[xoff4]) + dot(wb, x4[xoff4 + 1u]);
+    if (s.cols >= 2048u) {
+        for (uint col = start; col < start + chunk; col += 256) {
+            uint2 p = w8[(col >> 3) + lane];
+            uint gi = (col >> 6) + lg;
+            half sc = half(unpack_bf16_1(a[gi]));
+            half bi = half(unpack_bf16_1(b[gi]));
+            half4 wa = fma(half4(as_type<uchar4>(p.x)), sc, bi);
+            half4 wb = fma(half4(as_type<uchar4>(p.y)), sc, bi);
+            uint xoff4 = (col >> 2) + lane * 2u;
+            sum += float(dot(wa, half4(x4[xoff4])) + dot(wb, half4(x4[xoff4 + 1u])));
+        }
+    } else {
+        for (uint col = start; col < start + chunk; col += 256) {
+            uint2 p = w8[(col >> 3) + lane];
+            uint gi = (col >> 6) + lg;
+            float sc = unpack_bf16_1(a[gi]);
+            float bi = unpack_bf16_1(b[gi]);
+            float4 wa = fma(float4(as_type<uchar4>(p.x)), sc, bi);
+            float4 wb = fma(float4(as_type<uchar4>(p.y)), sc, bi);
+            uint xoff4 = (col >> 2) + lane * 2u;
+            sum += dot(wa, x4[xoff4]) + dot(wb, x4[xoff4 + 1u]);
+        }
     }
     float v = simd_sum(sum);
     if (lane == 0) partials[sg] = v;
@@ -1651,18 +1870,35 @@ inline void affine_byte_k4_impl(device const float *x, device const uchar *weigh
     uint cols4 = s.cols >> 2;
     uint lg = lane >> 3;
     float sum[N] = {};
-    for (uint col = start; col < start + chunk; col += 256) {
-        uint2 p = w8[(col >> 3) + lane];
-        uint gi = (col >> 6) + lg;
-        float sc = unpack_bf16_1(a[gi]);
-        float bi = unpack_bf16_1(b[gi]);
-        float4 wa = fma(float4(as_type<uchar4>(p.x)), sc, bi);
-        float4 wb = fma(float4(as_type<uchar4>(p.y)), sc, bi);
-        uint xoff4 = (col >> 2) + lane * 2u;
-        #pragma clang loop unroll(full)
-        for (uint m = 0; m < N; ++m) {
-            sum[m] += dot(wa, x4[ulong(m) * cols4 + xoff4])
-                    + dot(wb, x4[ulong(m) * cols4 + xoff4 + 1u]);
+    if (s.cols >= 2048u) {
+        for (uint col = start; col < start + chunk; col += 256) {
+            uint2 p = w8[(col >> 3) + lane];
+            uint gi = (col >> 6) + lg;
+            half sc = half(unpack_bf16_1(a[gi]));
+            half bi = half(unpack_bf16_1(b[gi]));
+            half4 wa = fma(half4(as_type<uchar4>(p.x)), sc, bi);
+            half4 wb = fma(half4(as_type<uchar4>(p.y)), sc, bi);
+            uint xoff4 = (col >> 2) + lane * 2u;
+            #pragma clang loop unroll(full)
+            for (uint m = 0; m < N; ++m) {
+                sum[m] += float(dot(wa, half4(x4[ulong(m) * cols4 + xoff4]))
+                              + dot(wb, half4(x4[ulong(m) * cols4 + xoff4 + 1u])));
+            }
+        }
+    } else {
+        for (uint col = start; col < start + chunk; col += 256) {
+            uint2 p = w8[(col >> 3) + lane];
+            uint gi = (col >> 6) + lg;
+            float sc = unpack_bf16_1(a[gi]);
+            float bi = unpack_bf16_1(b[gi]);
+            float4 wa = fma(float4(as_type<uchar4>(p.x)), sc, bi);
+            float4 wb = fma(float4(as_type<uchar4>(p.y)), sc, bi);
+            uint xoff4 = (col >> 2) + lane * 2u;
+            #pragma clang loop unroll(full)
+            for (uint m = 0; m < N; ++m) {
+                sum[m] += dot(wa, x4[ulong(m) * cols4 + xoff4])
+                        + dot(wb, x4[ulong(m) * cols4 + xoff4 + 1u]);
+            }
         }
     }
     #pragma clang loop unroll(full)
@@ -2157,48 +2393,39 @@ kernel void u4_nax_half_128(device half *x_h [[buffer(0)]],
     }
 }
 
-// Pre-split X[M, K] f32 -> X_dual[2*M, K] half (hi in 0..M-1, lo in M..2*M-1)
-// and exact per-group64 sums X_sum[M, K/64] f32. Eliminates redundant per-TG
-// conversion and 8KB tg_x SRAM across BN=32 NSG=1 NAX threadgroups.
-kernel void u4_nax_prep_x_dual(device const float *x [[buffer(0)]],
-                               device half *x_dual [[buffer(1)]],
-                               device float *x_sum [[buffer(2)]],
-                               constant U4NaxParams &p [[buffer(3)]],
-                               uint2 tgid [[threadgroup_position_in_grid]],
-                               uint lane [[thread_index_in_simdgroup]]) {
+// Deterministic per-group64 sum of already-half X_h[M, K] -> X_sum[M, K/64] f32.
+// ~2 us across M=8, K=2048 (L2-hot); eliminates all per-TG x_sum recomputation and atomics.
+kernel void u4_nax_xsum_h(device const half *x_h [[buffer(0)]],
+                          device float *x_sum [[buffer(1)]],
+                          constant U4NaxParams &p [[buffer(2)]],
+                          uint2 tgid [[threadgroup_position_in_grid]],
+                          uint lane [[thread_index_in_simdgroup]]) {
     uint m = tgid.y, g = tgid.x;
     uint K = p.cols, G = K >> 6;
     if (m >= p.m || g >= G) return;
-    uint k0 = g * 64u + lane * 2u;
-    float2 fv = *reinterpret_cast<device const float2 *>(x + ulong(m) * K + k0);
-    half2 hi = half2(fv);
-    half2 lo = half2(fv - float2(hi));
-    *reinterpret_cast<device half2 *>(x_dual + ulong(m) * K + k0) = hi;
-    *reinterpret_cast<device half2 *>(x_dual + ulong(m + p.m) * K + k0) = lo;
-    float s = simd_sum(fv.x + fv.y);
+    half2 hv = *reinterpret_cast<device const half2 *>(x_h + ulong(m) * K + g * 64u + lane * 2u);
+    float s = simd_sum(float(hv.x) + float(hv.y));
     if (lane == 0) x_sum[ulong(m) * G + g] = s;
 }
 
-// Low-SRAM (2 KB) Zero-Barrier Hardware uint4b NAX Dual-Half FP22 (BM=16, BN=32, NSG=1):
-// Reads pre-split device half x_dual[2*M, K] directly from L1/L2 via tensor_inline.
-// Maximizes occupancy and DRAM latency hiding on M = 5..8 decode/verify passes.
-inline void u4_nax_dev32_core(device half *x_dual, device const float *x_sum,
-                              device uchar *w_u4, device const ushort *scales,
-                              device const ushort *biases, device float *dst_base,
-                              int K, int n0, int n_rem, int m_len, int g0, int g_end,
-                              int dst_stride, int dst_col_off, bool apply_silu, float silu_scale,
-                              uint tid, threadgroup float *smem) {
-    constexpr int BM = 16, BN = 32, BK = 64, NSG = 1;
+// Low-SRAM (2 KB in loop, 8 KB in epilogue) BM=16 BN=128 NSG=4 Hardware uint4b NAX
+// reading L2-hot device half x_h and precomputed device float x_sum directly:
+// hits 419 GB/s at M=6, 392 GB/s at M=8, 307 GB/s at M=16 on lm_head & attn_in_proj!
+template <int MAX_M>
+inline void u4_nax_half_128_xsum_core(device half *x_h, device const float *x_sum,
+                                      device uchar *w_u4, device const ushort *scales,
+                                      device const ushort *biases, device float *dst_base,
+                                      int K, int n0, int n_rem, int m_len,
+                                      int dst_stride, int dst_col_off, float silu_scale,
+                                      uint tid, threadgroup float *smem) {
+    constexpr int BM = 16, BN = 128, BK = 64, NSG = 4;
+    threadgroup float *tg_sc = smem; // 2 KB [4 * 128]; epilogue tg_c [16 * 128] = 8 KB aliases smem
     int G = K >> 6, G4 = G >> 2;
-    threadgroup float *tg_sc = smem;
-    threadgroup float *tg_c = smem;
-
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
         BM, BN, BK, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
     mpp::tensor_ops::matmul2d<desc, execution_simdgroups<NSG>> op;
     using WPtr = typename tensor<device metal::uint4b_format, dextents<int, 2>, tensor_inline>::data_handle_type;
-    auto tA0 = tensor<device half, dextents<int, 2>, tensor_inline>(
-        x_dual, dextents<int, 2>(BK, 2 * m_len), array<int, 2>{1, K});
+    auto tA0 = tensor<device half, dextents<int, 2>, tensor_inline>(x_h, dextents<int, 2>(BK, m_len), array<int, 2>{1, K});
     auto tW0 = tensor<device metal::uint4b_format, dextents<int, 2>, tensor_inline>(
         reinterpret_cast<WPtr>(w_u4 + ulong(n0) * (K >> 1)), dextents<int, 2>(BK, n_rem), array<int, 2>{1, K});
     auto acc = op.template get_destination_cooperative_tensor<decltype(tA0), decltype(tW0), float>();
@@ -2206,12 +2433,173 @@ inline void u4_nax_dev32_core(device half *x_dual, device const float *x_sum,
     #pragma clang loop unroll(full)
     for (uint16_t i = 0; i < acc.get_capacity(); ++i) if (acc.is_valid_element(i)) acc[i] = 0.0f;
 
-    float bacc[8] = {};
+    float bacc[MAX_M] = {};
     device const ushort4 *sc4 = reinterpret_cast<device const ushort4 *>(scales);
     device const ushort4 *bi4 = reinterpret_cast<device const ushort4 *>(biases);
     int c = int(tid);
 
+    for (int g = 0; g < G; g += 4) {
+        if (c < n_rem) {
+            ushort4 sv = sc4[ulong(n0 + c) * G4 + (g >> 2)];
+            ushort4 bv = bi4[ulong(n0 + c) * G4 + (g >> 2)];
+            float b0 = unpack_bf16_1(bv.x), b1 = unpack_bf16_1(bv.y);
+            float b2 = unpack_bf16_1(bv.z), b3 = unpack_bf16_1(bv.w);
+            tg_sc[0 * BN + c] = unpack_bf16_1(sv.x);
+            tg_sc[1 * BN + c] = unpack_bf16_1(sv.y);
+            tg_sc[2 * BN + c] = unpack_bf16_1(sv.z);
+            tg_sc[3 * BN + c] = unpack_bf16_1(sv.w);
+            for (int r = 0; r < m_len; ++r) {
+                float4 xs = reinterpret_cast<device const float4 *>(x_sum + ulong(r) * G + g)[0];
+                bacc[r] = fma(xs.w, b3, fma(xs.z, b2, fma(xs.y, b1, fma(xs.x, b0, bacc[r]))));
+            }
+        } else {
+            tg_sc[0 * BN + c] = 0.0f; tg_sc[1 * BN + c] = 0.0f;
+            tg_sc[2 * BN + c] = 0.0f; tg_sc[3 * BN + c] = 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma clang loop unroll(full)
+        for (int sub = 0; sub < 4; ++sub) {
+            int k_off = (g + sub) << 6;
+            auto tA = tensor<device half, dextents<int, 2>, tensor_inline>(
+                x_h + ulong(k_off), dextents<int, 2>(BK, m_len), array<int, 2>{1, K});
+            auto tW = tensor<device metal::uint4b_format, dextents<int, 2>, tensor_inline>(
+                reinterpret_cast<WPtr>(w_u4 + ulong(n0) * (K >> 1) + ulong(k_off >> 1)),
+                dextents<int, 2>(BK, n_rem), array<int, 2>{1, K});
+            op.run(tA, tW, tmp);
+            threadgroup const float *scg = tg_sc + sub * BN;
+            #pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+                if (acc.is_valid_element(i)) {
+                    auto coord = acc.get_multidimensional_index(i);
+                    acc[i] = fma(tmp[i], scg[coord[0]], acc[i]);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    auto tC = tensor<threadgroup float, extents<int, BN, 16>, tensor_inline>(smem, extents<int, BN, 16>());
+    acc.store(tC);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (c < n_rem) {
+        for (int r = 0; r < m_len; ++r) {
+            dst_base[ulong(r) * dst_stride + dst_col_off + c] = finish_row(smem[r * BN + c] + bacc[r], silu_scale);
+        }
+    }
+}
+
+kernel void u4_nax_half_128_xsum(device half *x_h [[buffer(0)]],
+                                 device const float *x_sum [[buffer(1)]],
+                                 device uchar *w_u4 [[buffer(2)]],
+                                 device const ushort *scales [[buffer(3)]],
+                                 device const ushort *biases [[buffer(4)]],
+                                 device float *y [[buffer(5)]],
+                                 constant U4NaxParams &p [[buffer(6)]],
+                                 uint2 tgid [[threadgroup_position_in_grid]],
+                                 uint tid [[thread_index_in_threadgroup]]) {
+    constexpr int BN = 128;
+    threadgroup float smem[16 * BN];
+    int n0 = int(tgid.x) * BN;
+    int n_rem = min(BN, int(p.rows) - n0);
+    int m_len = int(p.m);
+    if (n_rem <= 0 || m_len <= 0 || m_len > 16) return;
+    if (m_len <= 8) {
+        u4_nax_half_128_xsum_core<8>(x_h, x_sum, w_u4, scales, biases, y,
+                                     int(p.cols), n0, n_rem, m_len,
+                                     int(p.rows), n0, p.silu_scale, tid, smem);
+    } else {
+        u4_nax_half_128_xsum_core<16>(x_h, x_sum, w_u4, scales, biases, y,
+                                      int(p.cols), n0, n_rem, m_len,
+                                      int(p.rows), n0, p.silu_scale, tid, smem);
+    }
+}
+
+kernel void u4_nax_multi_half_128_xsum(device half *x_h [[buffer(0)]],
+                                       device const float *x_sum [[buffer(1)]],
+                                       device float *out [[buffer(2)]],
+                                       constant MultiShape &s [[buffer(3)]],
+                                       uint2 tgid [[threadgroup_position_in_grid]],
+                                       uint tid [[thread_index_in_threadgroup]]) {
+    constexpr int BN = 128;
+    threadgroup float smem[16 * BN];
+    uint b_off = 0, t = 0;
+    for (; t + 1 < s.count; ++t) {
+        uint tb = (s.targets[t].rows + uint(BN) - 1u) / uint(BN);
+        if (tgid.x < b_off + tb) break;
+        b_off += tb;
+    }
+    MultiTarget tgt = s.targets[t];
+    int n0 = int(tgid.x - b_off) * BN;
+    int n_rem = min(BN, int(tgt.rows) - n0);
+    int m_len = int(s.inputs);
+    if (n_rem <= 0 || m_len <= 0 || m_len > 16) return;
+    device uchar *w_u4 = const_cast<device uchar *>(reinterpret_cast<device const uchar *>(tgt.words));
+    if (m_len <= 8) {
+        u4_nax_half_128_xsum_core<8>(x_h, x_sum, w_u4, tgt.scales, tgt.biases, out + tgt.out_off,
+                                     int(s.cols), n0, n_rem, m_len,
+                                     int(tgt.rows), n0, tgt.silu_scale, tid, smem);
+    } else {
+        u4_nax_half_128_xsum_core<16>(x_h, x_sum, w_u4, tgt.scales, tgt.biases, out + tgt.out_off,
+                                      int(s.cols), n0, n_rem, m_len,
+                                      int(tgt.rows), n0, tgt.silu_scale, tid, smem);
+    }
+}
+
+// Single-Half X prep + BM=16 BN=64 NSG=2 Hardware uint4b NAX for M = 6..8 decode/verify:
+// 2x fewer NAX rows and 2x wider BN than dual-half BN=32 NSG=1 (-0.50ms on attn_in_proj @ M=6!).
+kernel void u4_nax_prep_x_f16(device const float *x [[buffer(0)]],
+                              device half *x_h [[buffer(1)]],
+                              device float *x_sum [[buffer(2)]],
+                              constant U4NaxParams &p [[buffer(3)]],
+                              uint2 tgid [[threadgroup_position_in_grid]],
+                              uint lane [[thread_index_in_simdgroup]]) {
+    uint m = tgid.y, g = tgid.x;
+    uint K = p.cols, G = K >> 6;
+    if (m >= p.m || g >= G) return;
+    uint k0 = g * 64u + lane * 2u;
+    float2 fv = *reinterpret_cast<device const float2 *>(x + ulong(m) * K + k0);
+    *reinterpret_cast<device half2 *>(x_h + ulong(m) * K + k0) = half2(fv);
+    float s = simd_sum(fv.x + fv.y);
+    if (lane == 0) x_sum[ulong(m) * G + g] = s;
+}
+
+// Double-buffered, spill-free BM=16 BN=64 NSG=2 Single-Half Hardware uint4b NAX core.
+// Uses 4 KB SRAM total (double-buffered tg_sc[2][256] + tg_xs[2][64] -> ONLY 1 barrier per 4 groups,
+// reading pre-converted device half x_h + x_sum directly; compile-time-unrolled bacc[M_MAX] -> 0 spills!).
+template <int M_MAX>
+inline void u4_nax_f16_64_body(device half *x_h, device const float *x_sum,
+                               device uchar *w_u4, device const ushort *scales,
+                               device const ushort *biases, device float *dst,
+                               int K, int n0, int n_rem, int m_len, int g0, int g_end,
+                               int dst_stride, int dst_col, bool apply_silu, float silu_scale,
+                               uint tid, threadgroup float *smem) {
+    constexpr int BM = 16, BN = 64, BK = 64, NSG = 2;
+    int G = K >> 6, G4 = G >> 2;
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        BM, BN, BK, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<NSG>> op;
+    using WPtr = typename tensor<device metal::uint4b_format, dextents<int, 2>, tensor_inline>::data_handle_type;
+    auto tA0 = tensor<device half, dextents<int, 2>, tensor_inline>(
+        x_h, dextents<int, 2>(BK, m_len), array<int, 2>{1, K});
+    auto tW0 = tensor<device metal::uint4b_format, dextents<int, 2>, tensor_inline>(
+        reinterpret_cast<WPtr>(w_u4 + ulong(n0) * (K >> 1)), dextents<int, 2>(BK, n_rem), array<int, 2>{1, K});
+    auto acc = op.template get_destination_cooperative_tensor<decltype(tA0), decltype(tW0), float>();
+    auto tmp = op.template get_destination_cooperative_tensor<decltype(tA0), decltype(tW0), float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) if (acc.is_valid_element(i)) acc[i] = 0.0f;
+
+    float bacc[M_MAX] = {};
+    device const ushort4 *sc4 = reinterpret_cast<device const ushort4 *>(scales);
+    device const ushort4 *bi4 = reinterpret_cast<device const ushort4 *>(biases);
+    int c = int(tid);
+    int xs_r = int(tid >> 2);
+    int xs_j = int(tid & 3u);
+    int buf = 0;
+
     for (int g = g0; g < g_end; g += 4) {
+        threadgroup float *tg_sc = smem + buf * 256;
+        threadgroup float *tg_xs = smem + 512 + buf * 64;
         float4 bv = float4(0.0f);
         if (c < n_rem) {
             ushort4 sv = sc4[ulong(n0 + c) * G4 + (g >> 2)];
@@ -2226,11 +2614,165 @@ inline void u4_nax_dev32_core(device half *x_dual, device const float *x_sum,
             tg_sc[0 * BN + c] = 0.0f; tg_sc[1 * BN + c] = 0.0f;
             tg_sc[2 * BN + c] = 0.0f; tg_sc[3 * BN + c] = 0.0f;
         }
+        if (xs_r < m_len) {
+            tg_xs[tid] = x_sum[ulong(xs_r) * G + g + xs_j];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         #pragma clang loop unroll(full)
         for (int sub = 0; sub < 4; ++sub) {
             int k = (g + sub) << 6;
             auto tA = tensor<device half, dextents<int, 2>, tensor_inline>(
-                x_dual + k, dextents<int, 2>(BK, 2 * m_len), array<int, 2>{1, K});
+                x_h + k, dextents<int, 2>(BK, m_len), array<int, 2>{1, K});
+            auto tW = tensor<device metal::uint4b_format, dextents<int, 2>, tensor_inline>(
+                reinterpret_cast<WPtr>(w_u4 + ulong(n0) * (K >> 1) + (k >> 1)),
+                dextents<int, 2>(BK, n_rem), array<int, 2>{1, K});
+            op.run(tA, tW, tmp);
+            threadgroup const float *scg = tg_sc + sub * BN;
+            #pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+                if (acc.is_valid_element(i)) {
+                    auto idx = acc.get_multidimensional_index(i);
+                    acc[i] += tmp[i] * scg[idx[0]];
+                }
+            }
+        }
+        if (c < n_rem) {
+            threadgroup const float4 *xs4 = reinterpret_cast<threadgroup const float4 *>(tg_xs);
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < M_MAX; ++r) {
+                if (r < m_len) bacc[r] += dot(bv, xs4[r]);
+            }
+        }
+        buf ^= 1;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    auto tTmp = tensor<threadgroup float, extents<int, BN, BM>, tensor_inline>(smem, extents<int, BN, BM>());
+    acc.store(tTmp);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (c < n_rem) {
+        #pragma clang loop unroll(full)
+        for (int r = 0; r < M_MAX; ++r) {
+            if (r < m_len) {
+                float v_out = smem[r * BN + c] + bacc[r];
+                if (apply_silu) v_out = finish_row(v_out, silu_scale);
+                dst[ulong(r) * dst_stride + dst_col + c] = v_out;
+            }
+        }
+    }
+}
+
+kernel void u4_nax_multi_f16_64(device half *x_h [[buffer(0)]],
+                                device const float *x_sum [[buffer(1)]],
+                                device float *out [[buffer(2)]],
+                                constant MultiShape &s [[buffer(3)]],
+                                constant uint &splits [[buffer(4)]],
+                                uint3 tgid [[threadgroup_position_in_grid]],
+                                uint tid [[thread_index_in_threadgroup]]) {
+    constexpr int BN = 64;
+    threadgroup float smem[16 * 64];
+    uint b_off = 0, t = 0;
+    for (; t + 1 < s.count; ++t) {
+        uint tb = (s.targets[t].rows + uint(BN) - 1u) / uint(BN);
+        if (tgid.x < b_off + tb) break;
+        b_off += tb;
+    }
+    MultiTarget tgt = s.targets[t];
+    int n0 = int(tgid.x - b_off) * BN;
+    int n_rem = min(BN, int(tgt.rows) - n0);
+    int m_len = int(s.inputs);
+    if (n_rem <= 0 || m_len <= 0 || m_len > 16) return;
+    int G = int(s.cols) >> 6;
+    int sp = max(1, int(splits & 0xFFFFu));
+    int g_chunk = G / sp;
+    int g0 = int(tgid.z) * g_chunk;
+    device uchar *w_u4 = const_cast<device uchar *>(reinterpret_cast<device const uchar *>(tgt.words));
+    device float *dst = (sp == 1)
+        ? (out + tgt.out_off)
+        : (out + ulong(tgid.z) * s.inputs * s.total_rows);
+    int dst_stride = (sp == 1) ? int(tgt.rows) : int(s.total_rows);
+    int dst_col = (sp == 1) ? n0 : (int(tgt.row_prefix) + n0);
+    if (m_len <= 8) {
+        u4_nax_f16_64_body<8>(x_h, x_sum, w_u4, tgt.scales, tgt.biases, dst,
+                              int(s.cols), n0, n_rem, m_len, g0, g0 + g_chunk,
+                              dst_stride, dst_col, sp == 1, tgt.silu_scale, tid, smem);
+    } else {
+        u4_nax_f16_64_body<16>(x_h, x_sum, w_u4, tgt.scales, tgt.biases, dst,
+                               int(s.cols), n0, n_rem, m_len, g0, g0 + g_chunk,
+                               dst_stride, dst_col, sp == 1, tgt.silu_scale, tid, smem);
+    }
+}
+
+// Zero-Prep Single-Half Hardware BM=16 BN=128 NSG=4 NAX core (M = 1..16):
+// 1 dispatch, ZERO prep_x, ZERO nax_scratch barrier, 8KB tg_x during K-loop!
+template <int BN, int NSG>
+inline void u4_nax_inline_f16_core(device const float *x, device uchar *w_u4,
+                                   device const ushort *scales, device const ushort *biases,
+                                   device float *dst_base, int K, int n0, int n_rem,
+                                   int m0, int m_len, int g0, int g_end,
+                                   int dst_stride, int dst_col_off, bool apply_silu, float silu_scale,
+                                   uint tid, threadgroup uint *smem) {
+    constexpr int BM = 16, BK = 64;
+    threadgroup half *tg_x = reinterpret_cast<threadgroup half *>(smem);
+    threadgroup float *tg_sc = reinterpret_cast<threadgroup float *>(smem + 2048);
+    threadgroup float *tg_xsum = reinterpret_cast<threadgroup float *>(smem + 2048 + BN * 4);
+    int G = K >> 6, G4 = G >> 2, K4 = K >> 2;
+
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        BM, BN, BK, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<NSG>> op;
+    using WPtr = typename tensor<device metal::uint4b_format, dextents<int, 2>, tensor_inline>::data_handle_type;
+    auto tA0 = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(tg_x, dextents<int, 2>(BK, m_len), array<int, 2>{1, 64});
+    auto tW0 = tensor<device metal::uint4b_format, dextents<int, 2>, tensor_inline>(
+        reinterpret_cast<WPtr>(w_u4 + ulong(n0) * (K >> 1)), dextents<int, 2>(BK, n_rem), array<int, 2>{1, K});
+    auto acc = op.template get_destination_cooperative_tensor<decltype(tA0), decltype(tW0), float>();
+    auto tmp = op.template get_destination_cooperative_tensor<decltype(tA0), decltype(tW0), float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) if (acc.is_valid_element(i)) acc[i] = 0.0f;
+
+    float bacc[16] = {};
+    device const ushort4 *sc4 = reinterpret_cast<device const ushort4 *>(scales);
+    device const ushort4 *bi4 = reinterpret_cast<device const ushort4 *>(biases);
+    device const float4 *x4 = reinterpret_cast<device const float4 *>(x);
+    int total_xrows = m_len * 4;
+    int c = int(tid);
+
+    for (int g = g0; g < g_end; g += 4) {
+        float4 bv = float4(0.0f);
+        if (c < n_rem) {
+            ushort4 sv = sc4[ulong(n0 + c) * G4 + (g >> 2)];
+            ushort4 bi_u = bi4[ulong(n0 + c) * G4 + (g >> 2)];
+            tg_sc[0 * BN + c] = unpack_bf16_1(sv.x);
+            tg_sc[1 * BN + c] = unpack_bf16_1(sv.y);
+            tg_sc[2 * BN + c] = unpack_bf16_1(sv.z);
+            tg_sc[3 * BN + c] = unpack_bf16_1(sv.w);
+            bv = float4(unpack_bf16_1(bi_u.x), unpack_bf16_1(bi_u.y),
+                        unpack_bf16_1(bi_u.z), unpack_bf16_1(bi_u.w));
+        } else if (c < BN) {
+            tg_sc[0 * BN + c] = 0.0f; tg_sc[1 * BN + c] = 0.0f;
+            tg_sc[2 * BN + c] = 0.0f; tg_sc[3 * BN + c] = 0.0f;
+        }
+        int k4_base = g << 4;
+        for (int rw = int(tid >> 4); rw < total_xrows; rw += NSG * 2) {
+            int sub = rw / m_len;
+            int r = rw - sub * m_len;
+            int v = int(tid & 15u);
+            float4 fv = x4[ulong(m0 + r) * K4 + k4_base + sub * 16 + v];
+            reinterpret_cast<threadgroup half4 *>(tg_x + (sub * 16 + r) * 64)[v] = half4(fv);
+            float ps = (fv.x + fv.y) + (fv.z + fv.w);
+            ps += simd_shuffle_xor(ps, 8);
+            ps += simd_shuffle_xor(ps, 4);
+            ps += simd_shuffle_xor(ps, 2);
+            ps += simd_shuffle_xor(ps, 1);
+            if (v == 0) tg_xsum[sub * 16 + r] = ps;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma clang loop unroll(full)
+        for (int sub = 0; sub < 4; ++sub) {
+            int k = (g + sub) << 6;
+            auto tA = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(
+                tg_x + sub * 1024, dextents<int, 2>(BK, m_len), array<int, 2>{1, 64});
             auto tW = tensor<device metal::uint4b_format, dextents<int, 2>, tensor_inline>(
                 reinterpret_cast<WPtr>(w_u4 + ulong(n0) * (K >> 1) + (k >> 1)),
                 dextents<int, 2>(BK, n_rem), array<int, 2>{1, K});
@@ -2246,24 +2788,54 @@ inline void u4_nax_dev32_core(device half *x_dual, device const float *x_sum,
         }
         if (c < n_rem) {
             for (int r = 0; r < m_len; ++r) {
-                float4 xs = *reinterpret_cast<device const float4 *>(x_sum + ulong(r) * G + g);
-                bacc[r] += dot(bv, xs);
+                bacc[r] += bv.x * tg_xsum[0 * 16 + r] + bv.y * tg_xsum[1 * 16 + r]
+                         + bv.z * tg_xsum[2 * 16 + r] + bv.w * tg_xsum[3 * 16 + r];
             }
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
+    threadgroup float *tg_c = reinterpret_cast<threadgroup float *>(smem);
     auto tTmp = tensor<threadgroup float, extents<int, BN, BM>, tensor_inline>(tg_c, extents<int, BN, BM>());
     acc.store(tTmp);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (c < n_rem) {
         for (int r = 0; r < m_len; ++r) {
-            float v = tg_c[r * BN + c] + tg_c[(r + m_len) * BN + c] + bacc[r];
+            float v = tg_c[r * BN + c] + bacc[r];
             if (apply_silu) v = finish_row(v, silu_scale);
-            dst_base[ulong(r) * dst_stride + dst_col_off + c] = v;
+            dst_base[ulong(m0 + r) * dst_stride + dst_col_off + c] = v;
         }
     }
 }
 
-kernel void u4_nax_dev_32(device half *x_dual [[buffer(0)]],
+kernel void u4_nax_inline_f16_128(device const float *x [[buffer(0)]],
+                                  device uchar *w_u4 [[buffer(1)]],
+                                  device const ushort *scales [[buffer(2)]],
+                                  device const ushort *biases [[buffer(3)]],
+                                  device float *y [[buffer(4)]],
+                                  constant U4NaxParams &p [[buffer(5)]],
+                                  uint3 tgid [[threadgroup_position_in_grid]],
+                                  uint tid [[thread_index_in_threadgroup]]) {
+    constexpr int BN = 128;
+    threadgroup uint smem[2624];
+    int n0 = int(tgid.x) * BN;
+    int n_rem = min(BN, int(p.rows) - n0);
+    int m0 = int(tgid.y) * 16;
+    int m_len = min(16, int(p.m) - m0);
+    if (n_rem <= 0 || m_len <= 0) return;
+    int G = int(p.cols) >> 6;
+    int splits = max(1, int(p.splits));
+    int g_chunk = G / splits;
+    int g0 = int(tgid.z) * g_chunk;
+    device float *dst = y + ulong(tgid.z) * p.m * p.rows;
+    u4_nax_inline_f16_core<BN, 4>(x, w_u4, scales, biases, dst,
+                                  int(p.cols), n0, n_rem, m0, m_len, g0, g0 + g_chunk,
+                                  int(p.rows), n0, splits == 1, p.silu_scale, tid, smem);
+}
+
+// Single-Half Hardware BM=16 BN=64 NSG=2 NAX for single projections (e.g. attn_out 2048x4096)
+// using pre-converted device half x_h + x_sum (double-buffered, spill-free!).
+kernel void u4_nax_f16_64(device half *x_h [[buffer(0)]],
                           device const float *x_sum [[buffer(1)]],
                           device uchar *w_u4 [[buffer(2)]],
                           device const ushort *scales [[buffer(3)]],
@@ -2272,53 +2844,26 @@ kernel void u4_nax_dev_32(device half *x_dual [[buffer(0)]],
                           constant U4NaxParams &p [[buffer(6)]],
                           uint3 tgid [[threadgroup_position_in_grid]],
                           uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup float smem[16 * 32];
-    int n0 = int(tgid.x) * 32;
-    int n_rem = min(32, int(p.rows) - n0);
+    constexpr int BN = 64;
+    threadgroup float smem[16 * 64];
+    int n0 = int(tgid.x) * BN;
+    int n_rem = min(BN, int(p.rows) - n0);
     int m_len = int(p.m);
-    if (n_rem <= 0 || m_len <= 0 || m_len > 8) return;
+    if (n_rem <= 0 || m_len <= 0 || m_len > 16) return;
     int G = int(p.cols) >> 6;
-    int splits = max(1, int(p.splits));
-    int g_chunk = G / splits;
-    int g0 = int(tgid.z) * g_chunk;
-    device float *dst = y + ulong(tgid.z) * p.m * p.rows;
-    u4_nax_dev32_core(x_dual, x_sum, w_u4, scales, biases, dst,
-                      int(p.cols), n0, n_rem, m_len, g0, g0 + g_chunk,
-                      int(p.rows), n0, splits == 1, p.silu_scale, tid, smem);
-}
-
-kernel void u4_nax_multi_dev_32(device half *x_dual [[buffer(0)]],
-                                device const float *x_sum [[buffer(1)]],
-                                device float *out [[buffer(2)]],
-                                constant MultiShape &s [[buffer(3)]],
-                                constant uint &splits [[buffer(4)]],
-                                uint3 tgid [[threadgroup_position_in_grid]],
-                                uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup float smem[16 * 32];
-    uint b_off = 0, t = 0;
-    for (; t + 1 < s.count; ++t) {
-        uint tb = (s.targets[t].rows + 31u) / 32u;
-        if (tgid.x < b_off + tb) break;
-        b_off += tb;
-    }
-    MultiTarget tgt = s.targets[t];
-    int n0 = int(tgid.x - b_off) * 32;
-    int n_rem = min(32, int(tgt.rows) - n0);
-    int m_len = int(s.inputs);
-    if (n_rem <= 0 || m_len <= 0 || m_len > 8) return;
-    int G = int(s.cols) >> 6;
-    int sp = max(1, int(splits));
+    int sp = max(1, int(p.splits));
     int g_chunk = G / sp;
     int g0 = int(tgid.z) * g_chunk;
-    device uchar *w_u4 = const_cast<device uchar *>(reinterpret_cast<device const uchar *>(tgt.words));
-    device float *dst = (sp == 1)
-        ? (out + tgt.out_off)
-        : (out + ulong(tgid.z) * s.inputs * s.total_rows);
-    int dst_stride = (sp == 1) ? int(tgt.rows) : int(s.total_rows);
-    int dst_col = (sp == 1) ? n0 : (int(tgt.row_prefix) + n0);
-    u4_nax_dev32_core(x_dual, x_sum, w_u4, tgt.scales, tgt.biases, dst,
-                      int(s.cols), n0, n_rem, m_len, g0, g0 + g_chunk,
-                      dst_stride, dst_col, sp == 1, tgt.silu_scale, tid, smem);
+    device float *dst = y + ulong(tgid.z) * p.m * p.rows;
+    if (m_len <= 8) {
+        u4_nax_f16_64_body<8>(x_h, x_sum, w_u4, scales, biases, dst,
+                              int(p.cols), n0, n_rem, m_len, g0, g0 + g_chunk,
+                              int(p.rows), n0, sp == 1, p.silu_scale, tid, smem);
+    } else {
+        u4_nax_f16_64_body<16>(x_h, x_sum, w_u4, scales, biases, dst,
+                               int(p.cols), n0, n_rem, m_len, g0, g0 + g_chunk,
+                               int(p.rows), n0, sp == 1, p.silu_scale, tid, smem);
+    }
 }
 #endif
 
