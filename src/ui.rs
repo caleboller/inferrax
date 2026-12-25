@@ -1641,8 +1641,9 @@ pub fn print_help(to_stderr: bool) {
         st.muted("<command> [options]  |  inferrax --model <PATH|ORG/REPO> [serve options]")
     ));
 
-    s.push_str(&section("SERVING & INTERACTIVE DECK"));
-    s.push_str(&row("serve", "--model <SPEC> [options]", "Live Cyberpunk HUD + OpenAI/Anthropic/Harness HTTP/SSE server"));
+    s.push_str(&section("SERVING, LAUNCHING & INTERACTIVE DECK"));
+    s.push_str(&row("serve", "--model <SPEC> [options]", "OpenAI/Anthropic HUD server, or serve + launch --harness <CLI>"));
+    s.push_str(&row("launch", "<HARNESS> --model <SPEC>", "Configure & launch agent CLI (xerxes, hermes, claude, codex, opencode)"));
     s.push_str(&row("chat", "--model <SPEC> [options]", "Interactive terminal chat with live speed charts & cache HUD"));
     s.push('\n');
 
@@ -1670,6 +1671,11 @@ pub fn print_help(to_stderr: bool) {
         "    {} {}\n",
         st.magenta_bold("❯"),
         st.white_bold("inferrax serve --model erfanzar/Qwen4-rax --harness xerxes --cc 4 --max-model-len 131k --quant mxfp4")
+    ));
+    s.push_str(&format!(
+        "    {} {}\n",
+        st.magenta_bold("❯"),
+        st.white_bold("inferrax launch hermes --model erfanzar/Qwen4-rax --max-model-len 131k --quant mxfp4")
     ));
     s.push_str(&format!(
         "    {} {}\n",
@@ -1706,16 +1712,22 @@ pub fn print_subcommand_help(cmd: &str) {
     };
 
     match cmd {
-        "serve" => {
+        "serve" | "launch" => {
             s.push_str(&format!(
                 "  {} {} {}\n\n",
                 st.white_bold("Usage:"),
-                st.cyan_bold("inferrax serve"),
-                st.muted("--model <PATH|FILE.rax|ORG/REPO> [options]  |  inferrax serve <MODEL_DIR> [options]")
+                st.cyan_bold(if cmd == "launch" { "inferrax launch" } else { "inferrax serve" }),
+                st.muted(if cmd == "launch" {
+                    "<xerxes|hermes|claude|codex|opencode> --model <SPEC> [options] [-- <harness args...>]"
+                } else {
+                    "--model <PATH|FILE.rax|ORG/REPO> [options] [-- <harness args...>]"
+                })
             ));
             s.push_str(&format!("  {} {}\n", st.magenta_bold("◢"), st.indigo_bold("NETWORK, MODEL & HARNESS")));
             s.push_str(&flag("--model <SPEC>", "Local dir, .rax file, or HF repo (org/repo[@rev][:subpath])"));
-            s.push_str(&flag("--harness <NAME>", "Serving harness: openai (default), xerxes, chat"));
+            s.push_str(&flag("--harness <NAME>", "Server: openai (default), chat  |  Launchers: xerxes, hermes, claude, codex, opencode"));
+            s.push_str(&flag("--config-only, --no-launch", "Write harness config & keep server in foreground without spawning CLI"));
+            s.push_str(&flag("-- <ARGS...>", "Forward trailing arguments verbatim to the launched harness CLI"));
             s.push_str(&flag("--host <HOST>", "Bind address (default: 127.0.0.1)"));
             s.push_str(&flag("--port <PORT>", "Listen port (default: 8080)"));
             s.push_str(&flag("--model-name <NAME>", "Advertised model ID (default: repo or directory name)"));
@@ -1742,7 +1754,7 @@ pub fn print_subcommand_help(cmd: &str) {
             s.push_str(&format!("  {} {}\n", st.magenta_bold("◢"), st.indigo_bold("ENDPOINTS")));
             s.push_str("    OpenAI:     POST /v1/chat/completions • POST /v1/completions • GET /v1/models\n");
             s.push_str("    Anthropic:  POST /v1/messages • POST /v1/messages/count_tokens\n");
-            s.push_str("    Harness:    GET /v1/harness • GET /health\n\n");
+            s.push_str("    Harness:    GET /v1/harness • GET /api/v0/models • GET /props • GET /health\n\n");
         }
         "pack" | "convert" => {
             s.push_str(&format!(

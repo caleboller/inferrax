@@ -43,12 +43,14 @@ fn help_and_version_commands_succeed_cleanly() {
         &["-h"],
         &["help"],
         &["help", "serve"],
+        &["help", "launch"],
         &["help", "chat"],
         &["help", "pack"],
         &["help", "convert"],
         &["help", "push"],
         &["help", "inspect"],
         &["serve", "--help"],
+        &["launch", "--help"],
         &["chat", "--help"],
         &["pack", "--help"],
         &["push", "--help"],
@@ -131,6 +133,152 @@ fn cli_pack_and_inspect_verify_roundtrip() {
         push_stderr.contains("HF_TOKEN"),
         "expected actionable HF_TOKEN auth error, got: {push_stderr}"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_serve_launcher_spawns_xerxes_against_live_rax_server() {
+    let dir = std::env::temp_dir().join(format!("inferrax-cli-launch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let src = dir.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+
+    // Minimal valid qwen3_next checkpoint so `Server::start` boots cleanly.
+    let hidden = 64usize;
+    let vocab = 64usize;
+    std::fs::write(
+        src.join("config.json"),
+        format!(
+            r#"{{"model_type":"qwen3_next","num_hidden_layers":1,"hidden_size":{hidden},"linear_num_key_heads":2,"linear_num_value_heads":2,"linear_key_head_dim":32,"linear_value_head_dim":32,"linear_conv_kernel_dim":2,"vocab_size":{vocab},"max_position_embeddings":64,"layer_types":["linear_attention"],"tie_word_embeddings":false,"rms_norm_eps":1e-6}}"#
+        ),
+    )
+    .unwrap();
+    let mut tok_vocab = String::from("{");
+    for i in 0..vocab {
+        if i > 0 {
+            tok_vocab.push(',');
+        }
+        tok_vocab.push_str(&format!("\"t{i}\":{i}"));
+    }
+    tok_vocab.push('}');
+    std::fs::write(
+        src.join("tokenizer.json"),
+        format!(
+            r#"{{"version":"1.0","model":{{"type":"WordLevel","vocab":{tok_vocab},"unk_token":"t0"}},"pre_tokenizer":{{"type":"Whitespace"}}}}"#
+        ),
+    )
+    .unwrap();
+
+    // Build minimal SafeTensors payload matching qwen3_next layer 0.
+    let specs: Vec<(&str, Vec<usize>, f32)> = vec![
+        ("model.embed_tokens.weight", vec![vocab, hidden], 0.01),
+        ("model.layers.0.input_layernorm.weight", vec![hidden], 1.0),
+        ("model.layers.0.post_attention_layernorm.weight", vec![hidden], 1.0),
+        ("model.layers.0.linear_attn.in_proj_qkvz.weight", vec![256, hidden], 0.01),
+        ("model.layers.0.linear_attn.in_proj_ba.weight", vec![4, hidden], 0.01),
+        ("model.layers.0.linear_attn.conv1d.weight", vec![192, 1, 2], 0.01),
+        ("model.layers.0.linear_attn.A_log", vec![2], 0.0),
+        ("model.layers.0.linear_attn.dt_bias", vec![2], 0.0),
+        ("model.layers.0.linear_attn.norm.weight", vec![32], 1.0),
+        ("model.layers.0.linear_attn.out_proj.weight", vec![hidden, hidden], 0.01),
+        ("model.layers.0.mlp.gate_proj.weight", vec![hidden, hidden], 0.01),
+        ("model.layers.0.mlp.up_proj.weight", vec![hidden, hidden], 0.01),
+        ("model.layers.0.mlp.down_proj.weight", vec![hidden, hidden], 0.01),
+        ("model.norm.weight", vec![hidden], 1.0),
+        ("lm_head.weight", vec![vocab, hidden], 0.01),
+    ];
+    let mut data = Vec::new();
+    let mut header_entries = Vec::new();
+    for (name, shape, val) in &specs {
+        let count: usize = shape.iter().product();
+        let start = data.len();
+        for _ in 0..count {
+            data.extend_from_slice(&val.to_le_bytes());
+        }
+        let end = data.len();
+        let shape_s: Vec<String> = shape.iter().map(|d| d.to_string()).collect();
+        header_entries.push(format!(
+            "\"{name}\":{{\"dtype\":\"F32\",\"shape\":[{}],\"data_offsets\":[{start},{end}]}}",
+            shape_s.join(",")
+        ));
+    }
+    let mut hdr = format!("{{{}}}", header_entries.join(","));
+    while !hdr.len().is_multiple_of(8) {
+        hdr.push(' ');
+    }
+    let mut st = (hdr.len() as u64).to_le_bytes().to_vec();
+    st.extend_from_slice(hdr.as_bytes());
+    st.extend_from_slice(&data);
+    std::fs::write(src.join("model.safetensors"), st).unwrap();
+
+    // Pack to standalone `.rax`, then launch `inferrax serve --model <rax> --harness xerxes`
+    // with an isolated XERXES_HOME and stub executable.
+    let rax_file = dir.join("tiny.rax");
+    let pack = Command::new(env!("CARGO_BIN_EXE_inferrax"))
+        .args(["pack", src.to_str().unwrap(), "--out", rax_file.to_str().unwrap(), "--quant", "mxfp4"])
+        .output()
+        .unwrap();
+    assert!(pack.status.success(), "pack failed: {pack:?}");
+
+    let xerxes_home = dir.join("xerxes-home");
+    let captured = dir.join("captured.txt");
+    let stub = dir.join("stub-xerxes.sh");
+    std::fs::write(
+        &stub,
+        format!(
+            "#!/bin/sh\nset -e\n\
+             printf 'BASE=%s\\nMODEL=%s\\nARGS=%s\\n' \"$XERXES_BASE_URL\" \"$XERXES_MODEL\" \"$*\" > \"{}\"\n\
+             test -f \"$XERXES_HOME/profiles.json\"\n",
+            captured.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let run = Command::new(env!("CARGO_BIN_EXE_inferrax"))
+        .env("XERXES_HOME", &xerxes_home)
+        .env("INFERRAX_HARNESS_BIN", &stub)
+        .args([
+            "serve",
+            "--model",
+            rax_file.to_str().unwrap(),
+            "--harness",
+            "xerxes",
+            "--port",
+            "0",
+            "--max-model-len",
+            "64",
+            "--cc",
+            "2",
+            "--",
+            "--resume",
+            "check",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "launcher serve failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(stderr.contains("Launching xerxes"), "stderr={stderr}");
+    assert!(stderr.contains("SESSION DEBRIEF"), "stderr={stderr}");
+
+    let cap = std::fs::read_to_string(&captured).unwrap();
+    assert!(cap.contains("BASE=http://127.0.0.1:"), "cap={cap}");
+    assert!(cap.contains("/v1\n"), "cap={cap}");
+    assert!(cap.contains("ARGS=--resume check"), "cap={cap}");
+
+    let profiles = std::fs::read_to_string(xerxes_home.join("profiles.json")).unwrap();
+    assert!(profiles.contains("\"active\": \"inferrax\""), "profiles={profiles}");
+    assert!(profiles.contains("\"context_limit\": 64"), "profiles={profiles}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

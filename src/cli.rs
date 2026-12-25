@@ -171,7 +171,7 @@ fn normalize_equals_args(args: &[String]) -> Vec<String> {
     out
 }
 
-/// Parsed options for `inferrax serve` and top-level `inferrax --model ...`.
+/// Parsed options for `inferrax serve`, `inferrax launch`, and top-level `inferrax --model ...`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ServeArgs {
     pub model: String,
@@ -195,6 +195,8 @@ pub struct ServeArgs {
     pub target_quant: Option<QuantFormat>,
     pub act_quant: ActQuantMode,
     pub plain_mode: bool,
+    pub config_only: bool,
+    pub harness_args: Vec<String>,
     pub revision: Option<String>,
     pub offline: bool,
 }
@@ -329,10 +331,18 @@ pub fn parse_cli_args(raw_args: &[String]) -> Result<CliCommand, String> {
         return Ok(CliCommand::Version);
     }
 
+    // Only inspect flags before `--` when checking for `-h` / `--help` so
+    // `inferrax serve --model ... --harness xerxes -- --help` forwards `--help` to the harness.
+    let sep_pos = raw_args
+        .iter()
+        .position(|a| a == "--")
+        .unwrap_or(raw_args.len());
+    let before_sep = &raw_args[..sep_pos];
+
     // Subcommand-specific `--help` / `-h`.
     if !first.starts_with('-')
-        && raw_args.len() >= 2
-        && raw_args[1..].iter().any(|a| a == "-h" || a == "--help")
+        && before_sep.len() >= 2
+        && before_sep[1..].iter().any(|a| a == "-h" || a == "--help")
     {
         return Ok(CliCommand::Help(Some(first.to_owned())));
     }
@@ -340,7 +350,7 @@ pub fn parse_cli_args(raw_args: &[String]) -> Result<CliCommand, String> {
     // Top-level flag invocation (e.g. `inferrax --model erfanzar/Qwen4-rax --harness xerxes ...`)
     // defaults directly to `serve` mode!
     if first.starts_with('-') {
-        if raw_args.iter().any(|a| a == "-h" || a == "--help") {
+        if before_sep.iter().any(|a| a == "-h" || a == "--help") {
             return Ok(CliCommand::Help(None));
         }
         return parse_serve_args(raw_args).map(CliCommand::Serve);
@@ -353,6 +363,7 @@ pub fn parse_cli_args(raw_args: &[String]) -> Result<CliCommand, String> {
             _ => Err("Usage: inferrax bench [--small]".into()),
         },
         "serve" => parse_serve_args(&raw_args[1..]).map(CliCommand::Serve),
+        "launch" => parse_launch_args(&raw_args[1..]).map(CliCommand::Serve),
         "chat" => parse_chat_args(&raw_args[1..]).map(CliCommand::Chat),
         "pack" | "convert" => parse_pack_args(&raw_args[1..]).map(CliCommand::Pack),
         "push" => parse_push_args(&raw_args[1..]).map(CliCommand::Push),
@@ -386,11 +397,36 @@ pub fn parse_cli_args(raw_args: &[String]) -> Result<CliCommand, String> {
     }
 }
 
+pub fn parse_launch_args(raw: &[String]) -> Result<ServeArgs, String> {
+    if raw.is_empty() || raw[0].starts_with('-') {
+        return Err(
+            "Usage: inferrax launch <xerxes|hermes|claude|codex|opencode> --model <PATH|ORG/REPO> [options] [-- <harness args...>]"
+                .into(),
+        );
+    }
+    let h = resolve_harness(&raw[0])?;
+    if !h.is_launcher() {
+        return Err(format!(
+            "harness '{}' is a server-only mode; launchable harnesses are: xerxes, hermes, claude, codex, opencode",
+            h.name()
+        ));
+    }
+    parse_serve_args_with_harness(&raw[1..], h.name().to_owned())
+}
+
 pub fn parse_serve_args(raw: &[String]) -> Result<ServeArgs, String> {
-    let args = normalize_equals_args(raw);
+    parse_serve_args_with_harness(raw, "openai".to_owned())
+}
+
+fn parse_serve_args_with_harness(raw: &[String], initial_harness: String) -> Result<ServeArgs, String> {
+    let (before_sep, harness_args) = match raw.iter().position(|a| a == "--") {
+        Some(idx) => (&raw[..idx], raw[idx + 1..].to_vec()),
+        None => (raw, Vec::new()),
+    };
+    let args = normalize_equals_args(before_sep);
     let mut model: Option<String> = None;
     let mut model_name: Option<String> = None;
-    let mut harness = "openai".to_owned();
+    let mut harness = initial_harness;
     let mut host = "127.0.0.1".to_owned();
     let mut port: u16 = 8080;
     let mut shared_cache_bytes: usize = 2048 << 20;
@@ -409,6 +445,7 @@ pub fn parse_serve_args(raw: &[String]) -> Result<ServeArgs, String> {
     let mut target_quant: Option<QuantFormat> = None;
     let mut act_quant = ActQuantMode::Auto;
     let mut plain_mode = false;
+    let mut config_only = false;
     let mut revision: Option<String> = None;
     let mut offline = false;
 
@@ -426,6 +463,11 @@ pub fn parse_serve_args(raw: &[String]) -> Result<ServeArgs, String> {
         match tok {
             "--plain" | "--no-tui" => {
                 plain_mode = true;
+                i += 1;
+                continue;
+            }
+            "--config-only" | "--no-launch" => {
+                config_only = true;
                 i += 1;
                 continue;
             }
@@ -553,6 +595,8 @@ pub fn parse_serve_args(raw: &[String]) -> Result<ServeArgs, String> {
         target_quant,
         act_quant,
         plain_mode,
+        config_only,
+        harness_args,
         revision,
         offline,
     })

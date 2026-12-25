@@ -4,6 +4,7 @@
 use inferrax::{
     ActQuantMode, Checkpoint, DFlash2, QuantFormat, Server, greedy_token,
     cli::{ChatArgs, ServeArgs},
+    harness::{HarnessLaunchContext, resolve_harness, spawn_harness},
     hf::{HfOptions, ModelSpec, ResolvedModel, parse_model_spec, resolve_hf_repo, resolve_model_spec},
     rax,
     scheduler::{Scheduler, SchedulerOptions},
@@ -34,6 +35,12 @@ extern "C" fn handle_sigint(_sig: i32) {
         unsafe { _exit(130); }
     }
 }
+
+// Custom no-op SIGINT handler used while an interactive child harness owns the terminal:
+// POSIX `execve` resets caught handlers back to SIG_DFL in the child (unlike SIG_IGN),
+// so Ctrl-C works natively inside `xerxes`/`claude`/`hermes` without prematurely killing
+// the background `inferrax` server.
+extern "C" fn pass_sigint_to_child(_sig: i32) {}
 
 unsafe extern "C" {
     fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
@@ -532,7 +539,12 @@ pub(super) fn serve(args: ServeArgs) -> Result<(), String> {
         resolved_draft,
     );
     let plain_mode = args.plain_mode;
+    let config_only = args.config_only;
+    let harness_args = args.harness_args.clone();
     let draft_format_explicit = args.draft_format_explicit;
+
+    let selected_harness = resolve_harness(&cfg.harness)?;
+    let launch_child = selected_harness.is_launcher() && !config_only;
 
     if cfg.draft_dir.is_some() && !draft_format_explicit {
         // Inkling-2 DSpark prefers MXFP8 by default unless the caller chose another format.
@@ -543,8 +555,8 @@ pub(super) fn serve(args: ServeArgs) -> Result<(), String> {
             }
         }
     }
-    let use_tui = st.tty && st.color && !plain_mode;
-    cfg.log_requests = !use_tui;
+    let use_tui = st.tty && st.color && !plain_mode && !launch_child;
+    cfg.log_requests = !use_tui && !launch_child;
     let load_label = if cfg.draft_dir.is_some() {
         format!(
             "Booting {} [{}] + spec ({})...",
@@ -570,6 +582,142 @@ pub(super) fn serve(args: ServeArgs) -> Result<(), String> {
     };
 
     let addr = server.local_addr();
+    let harness = server.harness();
+    let launch_ctx = HarnessLaunchContext {
+        addr: addr.to_string(),
+        model_name: cfg.model_name.clone(),
+        max_model_len: server.max_model_len(),
+        default_thinking: cfg.default_thinking.clone(),
+        supports_vision: server.supports_vision(),
+        supports_thinking: server.supports_thinking(),
+        passthrough_args: harness_args,
+        config_home_override: None,
+        binary_override: None,
+    };
+
+    if harness.is_launcher() {
+        let min_ctx = harness.min_recommended_context();
+        if min_ctx > 0 && server.max_model_len() < min_ctx {
+            eprintln!(
+                "  {} Context window is {} tokens; {} recommends at least {} (try `--max-model-len {}`).",
+                st.amber_bold("!"),
+                ui::fmt_num(server.max_model_len()),
+                harness.name(),
+                ui::fmt_num(min_ctx),
+                ui::fmt_num(min_ctx),
+            );
+        }
+    }
+
+    // Ollama-style launcher mode: keep `inferrax` serving in the background, configure the
+    // external agent CLI, hand over the terminal to it, and tear down cleanly when it exits.
+    if launch_child {
+        let shutdown = server.shutdown_handle();
+        let model_name_disp = cfg.model_name.clone();
+        let max_len_disp = server.max_model_len();
+        let harness_name = harness.name();
+
+        let bg = thread::Builder::new()
+            .name("inferrax-serve-bg".into())
+            .spawn(move || {
+                let r = server.run();
+                (server, r)
+            })
+            .map_err(|e| format!("failed to spawn background server thread: {e}"))?;
+
+        const SIGINT: i32 = 2;
+        // SAFETY: `pass_sigint_to_child` is a no-op async-signal-safe handler; `execve` resets
+        // it to SIG_DFL inside the spawned child harness so Ctrl-C works natively there.
+        unsafe {
+            signal(SIGINT, pass_sigint_to_child);
+        }
+
+        eprintln!(
+            "  {} Launching {} → {}  {}  {} tok\n",
+            st.green_bold("◈"),
+            st.magenta_bold(harness_name),
+            st.cyan_bold(&launch_ctx.base_url_root()),
+            st.white_bold(&model_name_disp),
+            ui::fmt_num(max_len_disp),
+        );
+
+        let spawn_res = spawn_harness(harness.as_ref(), &launch_ctx);
+
+        shutdown.store(true, Ordering::Relaxed);
+        let (server, srv_res) = bg
+            .join()
+            .map_err(|_| "background server thread panicked".to_owned())?;
+
+        let (plan, exit_status) = match spawn_res {
+            Ok(pair) => pair,
+            Err(err) => return Err(err),
+        };
+
+        let stats = server.stats();
+        let mut summary_lines = vec![
+            format!(
+                "{}  {} ({})   {} {}",
+                st.muted("Harness:   "),
+                st.magenta_bold(harness_name),
+                st.white_bold(&plan.program),
+                st.muted("endpoint:"),
+                st.cyan(&launch_ctx.base_url_root()),
+            ),
+            format!(
+                "{}  {}   {} {} hits ({} cached tok)",
+                st.muted("Requests:  "),
+                st.white_bold(&stats.total_requests.to_string()),
+                st.muted("prefix cache:"),
+                st.green_bold(&stats.prefix.hits.to_string()),
+                st.green(&ui::fmt_num(stats.prefix.cached_tokens_read)),
+            ),
+            format!(
+                "{}  {} peak phys  •  {} peak rss  •  {} Metal",
+                st.muted("Memory:    "),
+                st.cyan_bold(&ui::fmt_bytes(stats.memory.phys_footprint_peak_bytes as usize)),
+                st.white_bold(&ui::fmt_bytes(stats.memory.rss_peak_bytes as usize)),
+                st.white_bold(&ui::fmt_bytes(stats.memory.metal_allocated_bytes as usize)),
+            ),
+        ];
+        if let Some(cfg_path) = &plan.config_path {
+            summary_lines.push(format!(
+                "{}  {}",
+                st.muted("Config:    "),
+                st.dim(&cfg_path.display().to_string()),
+            ));
+        }
+        eprint!(
+            "\n{}",
+            ui::render_card(st, &st.magenta_bold("SESSION DEBRIEF"), &summary_lines, 64)
+        );
+        srv_res?;
+        #[cfg(unix)]
+        let interrupted_by_sigint = {
+            use std::os::unix::process::ExitStatusExt;
+            exit_status.signal() == Some(2)
+        };
+        #[cfg(not(unix))]
+        let interrupted_by_sigint = false;
+        if !exit_status.success() && !interrupted_by_sigint {
+            return Err(format!("harness '{harness_name}' exited with {exit_status}"));
+        }
+        return Ok(());
+    }
+
+    let configured_path = if harness.is_launcher() && config_only {
+        let p = harness.configure(&launch_ctx)?;
+        if let Some(path) = &p {
+            eprintln!(
+                "  {} Configured {} → {}",
+                st.green_bold("✓"),
+                st.magenta_bold(harness.name()),
+                st.white_bold(&path.display().to_string()),
+            );
+        }
+        p
+    } else {
+        None
+    };
     let spec_label_plain = if let Some(fmt) = server.spec_format() {
         fmt.to_owned()
     } else if cfg.lookahead > 0 {
@@ -730,6 +878,13 @@ pub(super) fn serve(args: ServeArgs) -> Result<(), String> {
                 ))
             ),
         ];
+        if let Some(path) = &configured_path {
+            card_lines.push(format!(
+                "{}  {}",
+                st.green_bold("Config:    "),
+                st.dim(&path.display().to_string())
+            ));
+        }
         if let Some(hint) = server.harness_hint() {
             card_lines.push(format!(
                 "{}  {}",

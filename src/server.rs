@@ -2600,6 +2600,24 @@ impl Server {
         self.shared.harness.name()
     }
 
+    pub fn harness(&self) -> Arc<dyn Harness> {
+        Arc::clone(&self.shared.harness)
+    }
+
+    pub fn supports_vision(&self) -> bool {
+        self.shared.vision_config.is_some()
+    }
+
+    pub fn supports_thinking(&self) -> bool {
+        matches!(
+            self.shared.tokenizer.kind,
+            TemplateKind::Qwen4
+                | TemplateKind::Qwen35
+                | TemplateKind::Mistral
+                | TemplateKind::Inkling2
+        )
+    }
+
     pub fn harness_hint(&self) -> Option<String> {
         self.shared
             .harness
@@ -3083,6 +3101,23 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
                 });
             state.harness.decorate_health(&mut health);
             write_json_response(&mut stream, 200, "OK", &health);
+        }
+        ("GET", "/props") => {
+            write_json_response(
+                &mut stream,
+                200,
+                "OK",
+                &json!({
+                    "default_generation_settings": {
+                        "n_ctx": state.max_model_len,
+                    },
+                    "total_slots": state.config.max_sequences,
+                    "model_path": state.config.model_name,
+                    "modalities": {
+                        "vision": state.vision_config.is_some(),
+                    },
+                }),
+            );
         }
         ("GET", "/v1/models") | ("GET", "/models") | ("GET", "/api/v0/models") | ("GET", "/api/v1/models") => {
             write_json_response(
