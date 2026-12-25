@@ -394,7 +394,7 @@ struct M5LayerDesc {
     attn_kind: u32,
     ffn_kind: u32,
     has_indexer: u32,
-    pad0: u32,
+    expert_mxfp4: u32,
     aux_buf: *mut c_void,
     state_buf: *mut *mut c_void,
     idx_k_buf: *mut *mut c_void,
@@ -659,6 +659,7 @@ struct M5PrefillMoeDesc {
 struct M5ExpertTable {
     switch_names: [String; 2],
     plane_bytes: u32,
+    is_mxfp4: bool,
     cached_cid: u64,
     cached_gen: [u64; 2],
     table_buf: Packed,
@@ -905,6 +906,7 @@ impl GpuMtp {
             experts: M5ExpertTable {
                 switch_names: [w1_name, w2_name],
                 plane_bytes: pb1,
+                is_mxfp4: true,
                 cached_cid: 0,
                 cached_gen: [u64::MAX, u64::MAX],
                 table_buf,
@@ -1074,26 +1076,30 @@ impl GpuMistral5 {
                 let Some(up) = check_q8_packed(c, &format!("{mlp}.routed_expert_up_proj"))? else { return Ok(None) };
                 let w1_name = format!("{mlp}.switch_mlp.w1");
                 let w2_name = format!("{mlp}.switch_mlp.w2");
-                let (Some((b1, g1, d1)), Some((b2, g2, d2))) =
-                    (c.expert_affine_spec(&w1_name)?, c.expert_affine_spec(&w2_name)?)
-                else {
-                    return Ok(None);
-                };
-                if g1 != 64 || g2 != 64 || d1 != Dtype::BF16 || d2 != Dtype::BF16
-                    || b1 != b2 || (b1 != 2 && b1 != 3)
-                {
-                    return Ok(None);
-                }
-                let bits = b1 as u32;
-                if let Some(prev) = expert_bits_seen {
-                    if prev != bits {
-                        return Ok(None);
-                    }
-                } else {
-                    expert_bits_seen = Some(bits);
-                }
-                let pb1 = c.expert_plane_bytes(&w1_name)?;
-                let pb2 = c.expert_plane_bytes(&w2_name)?;
+                let (pb1, pb2, is_mxfp4) =
+                    if let (Some(m1), Some(m2)) = (c.mxfp4_plane_bytes(&w1_name)?, c.mxfp4_plane_bytes(&w2_name)?) {
+                        (m1, m2, true)
+                    } else {
+                        let (Some((b1, g1, d1)), Some((b2, g2, d2))) =
+                            (c.expert_affine_spec(&w1_name)?, c.expert_affine_spec(&w2_name)?)
+                        else {
+                            return Ok(None);
+                        };
+                        if g1 != 64 || g2 != 64 || d1 != Dtype::BF16 || d2 != Dtype::BF16
+                            || b1 != b2 || (b1 != 2 && b1 != 3)
+                        {
+                            return Ok(None);
+                        }
+                        let bits = b1 as u32;
+                        if let Some(prev) = expert_bits_seen {
+                            if prev != bits {
+                                return Ok(None);
+                            }
+                        } else {
+                            expert_bits_seen = Some(bits);
+                        }
+                        (c.expert_plane_bytes(&w1_name)?, c.expert_plane_bytes(&w2_name)?, false)
+                    };
                 if pb1 != pb2 || pb1 == 0 {
                     return Ok(None);
                 }
@@ -1104,6 +1110,7 @@ impl GpuMistral5 {
                 (sr, sn, rb, rn, Some(gp), Some(dp), Some(up), Some(M5ExpertTable {
                     switch_names: [w1_name, w2_name],
                     plane_bytes: pb1,
+                    is_mxfp4,
                     cached_cid: 0,
                     cached_gen: [u64::MAX, u64::MAX],
                     table_buf,
@@ -1330,11 +1337,12 @@ impl GpuMistral5 {
             None => NativeProjection::zeroed(),
         };
         let tbl_ptr = layer.experts.as_ref().map_or(ptr::null_mut(), |e| e.table_buf.handle.as_ptr());
+        let expert_mxfp4 = u32::from(layer.experts.as_ref().is_some_and(|e| e.is_mxfp4));
         Ok(M5LayerDesc {
             attn_kind: layer.attn_kind,
             ffn_kind: layer.ffn_kind,
             has_indexer: u32::from(layer.has_indexer),
-            pad0: 0,
+            expert_mxfp4,
             aux_buf: layer.aux_buf.handle.as_ptr(),
             state_buf: &mut layer.state_buf as *mut *mut c_void,
             idx_k_buf: &mut layer.idx_k_buf as *mut *mut c_void,
@@ -1691,9 +1699,9 @@ impl GpuMistral5 {
                     .map(|e| e as u32)
                     .collect();
 
-                let (switch_names, plane_bytes) = {
+                let (switch_names, plane_bytes, is_mxfp4) = {
                     let et = self.layers[l].experts.as_ref().ok_or("missing Mistral 5 MoE table")?;
-                    (et.switch_names.clone(), et.plane_bytes)
+                    (et.switch_names.clone(), et.plane_bytes, et.is_mxfp4)
                 };
                 let bytes_per_expert = 2usize * plane_bytes as usize;
                 // Keep each cache group within the 25% SLRU probationary segment so a group
@@ -1706,7 +1714,11 @@ impl GpuMistral5 {
                     // reader threads, then run Attention + Shared FFN on GPU in parallel!
                     if let Some(group0) = unique_experts.chunks(max_exp_per_group).next() {
                         let te_pre = prof.then(std::time::Instant::now);
-                        c.prefetch_experts_2(&switch_names, group0, plane_bytes)?;
+                        if is_mxfp4 {
+                            c.prefetch_mxfp4_experts_2(&switch_names, group0, plane_bytes)?;
+                        } else {
+                            c.prefetch_experts_2(&switch_names, group0, plane_bytes)?;
+                        }
                         if let Some(t) = te_pre { t_exp += t.elapsed().as_secs_f64() * 1000.0; }
                     }
                     let tp2 = prof.then(std::time::Instant::now);
@@ -1735,10 +1747,11 @@ impl GpuMistral5 {
                 let use_scan = p >= 128 && cache_budget >= layer_bytes.saturating_mul(4);
                 for (g_idx, group_exps) in unique_experts.chunks(max_exp_per_group).enumerate() {
                     let te0 = prof.then(std::time::Instant::now);
-                    let loaded = if use_scan {
-                        c.ensure_experts_resident_2_scan(&switch_names, group_exps, plane_bytes)?
-                    } else {
-                        c.ensure_experts_resident_2(&switch_names, group_exps, plane_bytes)?
+                    let loaded = match (is_mxfp4, use_scan) {
+                        (true, true) => c.ensure_mxfp4_experts_resident_2_scan(&switch_names, group_exps, plane_bytes)?,
+                        (true, false) => c.ensure_mxfp4_experts_resident_2(&switch_names, group_exps, plane_bytes)?,
+                        (false, true) => c.ensure_experts_resident_2_scan(&switch_names, group_exps, plane_bytes)?,
+                        (false, false) => c.ensure_experts_resident_2(&switch_names, group_exps, plane_bytes)?,
                     };
                     if !loaded {
                         return Err(format!(
@@ -2078,11 +2091,12 @@ impl GpuMistral5 {
                     None => NativeProjection::zeroed(),
                 };
                 let tbl_ptr = layer.experts.as_ref().map_or(ptr::null_mut(), |e| e.table_buf.handle.as_ptr());
+                let expert_mxfp4 = u32::from(layer.experts.as_ref().is_some_and(|e| e.is_mxfp4));
                 descs.push(M5LayerDesc {
                     attn_kind: layer.attn_kind,
                     ffn_kind: layer.ffn_kind,
                     has_indexer: u32::from(layer.has_indexer),
-                    pad0: 0,
+                    expert_mxfp4,
                     aux_buf: layer.aux_buf.handle.as_ptr(),
                     state_buf: &mut layer.state_buf as *mut *mut c_void,
                     idx_k_buf: &mut layer.idx_k_buf as *mut *mut c_void,
@@ -2227,7 +2241,11 @@ impl GpuMistral5 {
                         unique.push(id);
                     }
                 }
-                let loaded = c.ensure_experts_resident_2(&et.switch_names, &unique, et.plane_bytes)?;
+                let loaded = if et.is_mxfp4 {
+                    c.ensure_mxfp4_experts_resident_2(&et.switch_names, &unique, et.plane_bytes)?
+                } else {
+                    c.ensure_experts_resident_2(&et.switch_names, &unique, et.plane_bytes)?
+                };
                 if !loaded {
                     return Err(format!(
                         "Mistral 5 expert cache too small to hold {} active experts at layer {ml}",

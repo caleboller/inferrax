@@ -958,6 +958,26 @@ struct M5TestSpec {
     decay_lower_bound: Option<f32>,
     dt_bias_val: f32,
     router_biases: [f32; 8],
+    expert_mode: M5ExpertMode,
+}
+
+#[derive(Clone, Copy)]
+enum M5ExpertMode {
+    Affine3,
+    Mxfp4,
+    F32DequantMxfp4,
+}
+
+fn decode_fp4_e2m1(nibble: u8) -> f32 {
+    const LUT: [f32; 16] = [
+        0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+        -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+    ];
+    LUT[(nibble & 15) as usize]
+}
+
+fn ue8m0_to_f32(e: u8) -> f32 {
+    if e == 0 { 5.87747175e-39 } else { f32::from_bits((e as u32) << 23) }
 }
 
 fn build_m5_fixture(spec: &M5TestSpec) -> Fixture {
@@ -983,11 +1003,15 @@ fn build_m5_fixture(spec: &M5TestSpec) -> Fixture {
     qcfg.insert("mode".into(), json!("affine"));
     for (li, &ffn) in spec.ffn_layer_types.iter().enumerate() {
         if ffn == "moe" {
-            for p in ["w1", "w2"] {
-                qcfg.insert(
-                    format!("language_model.model.layers.{li}.mlp.switch_mlp.{p}"),
-                    json!({"bits": 3, "group_size": 64, "mode": "affine"}),
-                );
+            let entry = match spec.expert_mode {
+                M5ExpertMode::Affine3 => Some(json!({"bits": 3, "group_size": 64, "mode": "affine"})),
+                M5ExpertMode::Mxfp4 => Some(json!({"bits": 4, "group_size": 32, "mode": "mxfp4"})),
+                M5ExpertMode::F32DequantMxfp4 => None,
+            };
+            if let Some(v) = entry {
+                for p in ["w1", "w2"] {
+                    qcfg.insert(format!("language_model.model.layers.{li}.mlp.switch_mlp.{p}"), v.clone());
+                }
             }
         }
     }
@@ -1073,6 +1097,39 @@ fn build_m5_fixture(spec: &M5TestSpec) -> Fixture {
             self.add_raw(&format!("{base}.weight"), "U32", &[rows, cols / 4], &codes);
             self.add_raw(&format!("{base}.scales"), "BF16", &[rows, groups], &scales);
             self.add_raw(&format!("{base}.biases"), "BF16", &[rows, groups], &biases);
+        }
+        fn add_mxfp4_or_f32(&mut self, base: &str, experts: usize, rows: usize, cols: usize, seed: usize, f32_dequant: bool) {
+            let row_words = cols / 8;
+            let row_bytes = row_words * 4;
+            let groups = cols / 32;
+            let mut codes = vec![0u8; experts * rows * row_bytes];
+            for e in 0..experts {
+                let s = (e * 37 + seed * 19 + 5) as u8;
+                for (j, byte) in codes[e * rows * row_bytes..(e + 1) * rows * row_bytes].iter_mut().enumerate() {
+                    *byte = s.wrapping_add((j.wrapping_mul(13) ^ (j / 11)) as u8);
+                }
+            }
+            // UE8M0 exponents around 2^-6 .. 2^-4 (small finite weights matching BF16/FP16 range).
+            let scales: Vec<u8> = (0..experts * rows * groups)
+                .map(|g| 121u8 + ((g + seed * 3) % 3) as u8)
+                .collect();
+            if f32_dequant {
+                let mut vals = vec![0.0f32; experts * rows * cols];
+                for e in 0..experts {
+                    for r in 0..rows {
+                        for c in 0..cols {
+                            let byte = codes[(e * rows + r) * row_bytes + (c / 2)];
+                            let nib = if (c & 1) == 0 { byte & 15 } else { (byte >> 4) & 15 };
+                            let sc = ue8m0_to_f32(scales[(e * rows + r) * groups + (c / 32)]);
+                            vals[(e * rows + r) * cols + c] = decode_fp4_e2m1(nib) * sc;
+                        }
+                    }
+                }
+                self.add_f32(&format!("{base}.weight"), &[experts, rows, cols], &vals);
+            } else {
+                self.add_raw(&format!("{base}.weight"), "U32", &[experts, rows, row_words], &codes);
+                self.add_raw(&format!("{base}.scales"), "U8", &[experts, rows, groups], &scales);
+            }
         }
         fn add_affine3(&mut self, base: &str, experts: usize, rows: usize, cols: usize, seed: usize) {
             let row_words = (cols / 32) * 3;
@@ -1161,7 +1218,12 @@ fn build_m5_fixture(spec: &M5TestSpec) -> Fixture {
             b.add_q8(&format!("{l}.mlp.shared_experts.w1"), dense_inter, hidden, 6 + li);
             b.add_q8(&format!("{l}.mlp.shared_experts.w2"), hidden, dense_inter, 7 + li);
             for (pi, (name, rows, cols)) in [("w1", moe_inter, latent), ("w2", latent, moe_inter)].into_iter().enumerate() {
-                b.add_affine3(&format!("{l}.mlp.switch_mlp.{name}"), experts, rows, cols, pi + li);
+                let base = format!("{l}.mlp.switch_mlp.{name}");
+                match spec.expert_mode {
+                    M5ExpertMode::Affine3 => b.add_affine3(&base, experts, rows, cols, pi + li),
+                    M5ExpertMode::Mxfp4 => b.add_mxfp4_or_f32(&base, experts, rows, cols, pi + li, false),
+                    M5ExpertMode::F32DequantMxfp4 => b.add_mxfp4_or_f32(&base, experts, rows, cols, pi + li, true),
+                }
             }
         }
     }
@@ -1232,6 +1294,7 @@ fn mistral5_gpu_wide_hidden_and_8_heads_match_host_oracle() {
         decay_lower_bound: None,
         dt_bias_val: 0.0,
         router_biases: [0.02, -0.01, 0.03, -0.02, 0.01, 0.0, -0.03, 0.015],
+        expert_mode: M5ExpertMode::Affine3,
     });
     assert_m5_gpu_matches_oracle(&f, &f, 8, "wide-hidden-3584-heads-8");
 }
@@ -1250,6 +1313,28 @@ fn mistral5_gpu_logit_router_bias_and_decay_lower_bound_match_host_oracle() {
         decay_lower_bound: Some(-1.5),
         dt_bias_val: 50.0,
         router_biases: [-2.0, 2.5, -1.5, 0.8, 1.9, -0.5, 0.4, -1.0],
+        expert_mode: M5ExpertMode::Affine3,
     });
     assert_m5_gpu_matches_oracle(&f, &f, 8, "logit-bias-and-decay-bound");
 }
+
+#[test]
+fn mistral5_gpu_mxfp4_moe_matches_dequantized_host_oracle_across_decode_and_prefill() {
+    let base = M5TestSpec {
+        hidden: 512,
+        vocab: 8,
+        heads: 8,
+        layer_types: &["full_attention"],
+        ffn_layer_types: &["moe"],
+        router_bias_space: "logit",
+        decay_lower_bound: None,
+        dt_bias_val: 0.0,
+        router_biases: [0.1, -0.2, 0.3, -0.1, 0.2, 0.0, -0.3, 0.15],
+        expert_mode: M5ExpertMode::Mxfp4,
+    };
+    let oracle_spec = M5TestSpec { expert_mode: M5ExpertMode::F32DequantMxfp4, ..base };
+    let gpu_f = build_m5_fixture(&base);
+    let oracle_f = build_m5_fixture(&oracle_spec);
+    assert_m5_gpu_matches_oracle(&gpu_f, &oracle_f, 8, "mxfp4-moe");
+}
+
