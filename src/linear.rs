@@ -333,21 +333,59 @@ impl NativeProjection {
         })
     }
 
+    pub(crate) fn from_quant_packed(packed: &Packed, rows: usize, cols: usize) -> Result<Self, String> {
+        let (fmt, tensor_scale) = packed
+            .quant
+            .ok_or_else(|| "from_quant_packed requires Packed with quant metadata".to_owned())?;
+        Ok(Self {
+            layout: Layout {
+                cols: u32::try_from(cols).map_err(|_| "quant cols overflow")?,
+                bits: 0,
+                group: 0,
+                format: 0,
+                weight_stride: 0,
+                param_stride: 0,
+                silu_scale: 0.0,
+                lane_tile: 0,
+                quant_fmt: 1 + (fmt as u32),
+                tensor_scale,
+            },
+            rows,
+            x: ptr::null(),
+            data: ptr::null(),
+            scales: ptr::null(),
+            biases: ptr::null(),
+            output: ptr::null_mut(),
+            packed: packed.handle.as_ptr(),
+            packed_offset: packed.offset,
+        })
+    }
+
     pub(crate) fn is_packed(&self) -> bool {
         !self.packed.is_null()
     }
 
-    /// Raw GPU buffer + byte offset for packed dense BF16 weights (`bits == 0, format == 2`).
+    /// Raw GPU buffer + byte offset for packed dense BF16 weights (`bits == 0, format == 2` or `QuantFormat::Bf16`).
     pub(crate) fn bf16_dense_raw(&self) -> Option<(*mut c_void, u64, usize, usize)> {
         if !self.packed.is_null()
             && self.layout.bits == 0
-            && self.layout.format == 2
-            && self.layout.quant_fmt == 0
+            && ((self.layout.quant_fmt == 0 && self.layout.format == 2)
+                || self.layout.quant_fmt == 2) // 1 + QuantFormat::Bf16
         {
             Some((self.packed, self.packed_offset as u64, self.rows, self.layout.cols as usize))
         } else {
             None
         }
+    }
+
+    pub(crate) fn is_affine4_g64(&self) -> bool {
+        !self.packed.is_null()
+            && self.layout.quant_fmt == 0
+            && self.layout.bits == 4
+            && self.layout.group == 64
+            && self.layout.format == 2
+            && self.layout.cols > 0
+            && (self.layout.cols % 64) == 0
     }
 }
 

@@ -1708,8 +1708,8 @@ pub fn print_subcommand_help(cmd: &str) {
             s.push_str(&flag("--plain, --no-tui", "Disable full-screen live chart HUD and print scrolling logs"));
             s.push('\n');
             s.push_str(&format!("  {} {}\n", st.magenta_bold("◢"), st.indigo_bold("SPECULATION & CACHES")));
-            s.push_str(&flag("--draft <DIR>", "DFlash2 draft model directory for speculative decoding"));
-            s.push_str(&flag("--draft-format <FMT>", "Draft quantization: mxfp4 (default), int4, int8, mxfp8, bf16"));
+            s.push_str(&flag("--draft <PATH>", "DFlash2 draft directory or Inkling-2 mtp.safetensors file/dir"));
+            s.push_str(&flag("--draft-format <FMT>", "Draft quant: mxfp4 (DFlash2) / mxfp8 (DSpark), int4, int8, bf16"));
             s.push_str(&flag("--draft-clip <auto|0..1>", "Adaptive Dinkelbach depth (auto) or fixed probability clip"));
             s.push_str(&flag("--lookahead <N>", "Max draft window (0..15)"));
             s.push_str(&flag("--shared-cache-mib <MIB>", "Shared GPU weight cache budget (default: auto)"));
@@ -1731,10 +1731,10 @@ pub fn print_subcommand_help(cmd: &str) {
                 st.muted("<MODEL_DIR> [options]")
             ));
             s.push_str(&format!("  {} {}\n", st.magenta_bold("◢"), st.indigo_bold("OPTIONS")));
-            s.push_str(&flag("--draft <DIR>", "DFlash2 draft model directory for 2x+ faster streaming"));
+            s.push_str(&flag("--draft <PATH>", "DFlash2 draft dir or Inkling-2 mtp.safetensors for 2x+ streaming"));
             s.push_str(&flag("--quant, --model-format <FMT>", "Target weight format: native, nvfp4, mxfp4, int4-row, int8-row, mxfp8, nvfp8, int4, int8, fp16, bf16"));
             s.push_str(&flag("--act-quant <MODE>", "Activation quant: auto (default), int8, fp8, mxfp4, off"));
-            s.push_str(&flag("--draft-format <FMT>", "Draft format: mxfp4 (default), int4, int8, mxfp8, bf16"));
+            s.push_str(&flag("--draft-format <FMT>", "Draft quant: mxfp4 (DFlash2) / mxfp8 (DSpark), int4, int8, bf16"));
             s.push_str(&flag("--draft-clip <auto|0..1>", "Adaptive depth control (default: auto)"));
             s.push_str(&flag("--thinking <LEVEL>", "Initial reasoning effort: off, low, high, xhigh (default: high)"));
             s.push_str(&flag("--system <PROMPT>", "Optional system instruction"));

@@ -36,9 +36,10 @@ hf download mlx-community/Qwen3.5-9B-MLX-bf16
 ./target/release/inferrax serve /path/to/lmstudio-community/Qwen4-35B-A3B-MLX-4bit \
   --draft /path/to/RadixArk/Qwen4-35B-A3B-Dflash2 --draft-format mxfp4 --kv-cache int8 --cc 4 --port 8080
 
-# Serve Inkling-2-Mini (looped mixed NVFP4+MXFP8 MoE) with INT8 KV (or --expert-cache-mib 8192 for 16 GiB Macs)
+# Serve Inkling-2-Mini with native 8-token DSpark/MTP (up to 154 tok/s, bit-exact greedy parity;
+# pass --draft /path/to/mtp.safetensors or place mtp.safetensors inside the model dir to auto-enable)
 ./target/release/inferrax serve /path/to/lmstudio-community/Inkling-2-Mini-MLX-4bit \
-  --kv-cache int8 --expert-cache-mib 16384 --port 8080
+  --draft /path/to/mtp.safetensors --kv-cache int8 --expert-cache-mib 16384 --port 8080
 
 # Serve a dense BF16 checkpoint quantized on load to int8-row or nvfp4
 ./target/release/inferrax serve /path/to/Qwen3.5-9B-MLX-bf16 --quant nvfp4 --port 8080
@@ -119,7 +120,7 @@ Measured on an **Apple M5 Max** (40-core GPU, 18-core CPU, 64 GiB unified memory
 </p>
 
 <p align="center">
-  <img src="docs/editorial-inkling2.png" alt="Inkling-2-Mini benchmark card comparing Inferrax v0.1.1 (INT8 KV, FP16 KV, and 8 GB bounded cap) against Apple MLX mlx_vlm." width="840">
+  <img src="docs/editorial-inkling2.png" alt="Inkling-2-Mini benchmark card comparing Inferrax v0.1.1 + native DSpark, Inferrax ordinary, LM Studio oMLX 0.12.0, Apple MLX mlx_vlm, and 8 GB bounded cap." width="840">
 </p>
 
 <p align="center">
@@ -139,14 +140,16 @@ Measured on an **Apple M5 Max** (40-core GPU, 18-core CPU, 64 GiB unified memory
 | **inferrax `v0.1.1` + DFlash2** (`mxfp4`, FP16 KV) | **264.0-288.0 tok/s** *(up to 3.53×)* | 74-84 ms | **227.5 tok/s** *(v0.1.0 idle)* | 92.7 ms | **12.5-13.0 GiB** *(0.22s load)* |
 | **inferrax `v0.1.1` + DFlash2** (`--kv-cache int8`) | **320.6 tok/s** *(3.93× MLX / 1.24× LMS)* | 92.0 ms | **176.7 tok/s** | 114.9 ms | **19.0 GiB** *(10.6s 61K TTFT)* |
 
-**Inkling-2-Mini** (`lmstudio-community/Inkling-2-Mini-MLX-4bit`, 17.3 GiB looped 48-visit MoE, mixed NVFP4 + MXFP8; `0.00265`/`0.00608` KLD & `98.4%`/`96.9%` Top-1, `100%` Top-5 vs `mlx_vlm`; `0.5–0.9 s` cold boot):
+**Inkling-2-Mini** (`lmstudio-community/Inkling-2-Mini-MLX-4bit`, 17.3 GiB looped 48-visit MoE, mixed NVFP4 + MXFP8; `0.00226` FP16 / `0.00404` INT8 KLD, **`100.0%` / `98.4%` Top-1**, `100%` Top-5 vs `mlx_vlm`; `0.40–0.46 s` cold boot; native DSpark uses standalone `606 MiB` `mtp.safetensors` with **100% bit-exact greedy parity**):
 
-| Engine & Mode | Short Decode (128 tok) | 4K Decode (TTFT) | 16K Decode (TTFT) | Peak Memory (Short / 16K) | Swap |
+| Engine & Mode | Short Code (128 / 512 tok) | 4K Decode (TTFT) | 16K Decode (TTFT) | Peak Memory (Short / 16K) | Swap |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Apple MLX (`mlx_vlm 0.8.3`, full load) | 43.3-43.5 tok/s | 40.6 tok/s (3.39 s) | 39.1 tok/s (11.51 s) | 17.0 / **46.0 GiB** | 0 B |
-| **inferrax `v0.1.1`** (FP16 KV, 16 GiB cap) | **71.3-71.5 tok/s** *(1.64×)* | **68.0 tok/s** (**2.69 s**) | **60.0 tok/s** (**10.96 s**) | **16.0 / 17.0 GiB** | **0 B** |
-| **inferrax `v0.1.1`** (`--kv-cache int8`, 16 GiB cap) | **72.4-72.6 tok/s** *(1.67×)* | **71.7 tok/s** (**2.15 s**, *1.58×*) | **63.2 tok/s** (**9.59 s**, *1.20×*) | **16.0 / 16.0 GiB** *(2.88× less RAM)* | **0 B** |
-| **inferrax `v0.1.1`** (`--kv-cache int8`, 8 GiB cap) | 24.4-25.5 tok/s | 24.6 tok/s (11.4 s) | — | **9.4 GiB** *(10.0 GiB @ 4K)* | **0 B** |
+| Apple MLX (`mlx_vlm 0.8.3`, full load) | 43.5 tok/s / — | 40.6 tok/s (3.39 s) | 39.1 tok/s (11.51 s) | 17.0 / **46.0 GiB** | 0 B |
+| LM Studio (`oMLX 0.12.0`, `15.4 s` load) | 57.8 tok/s / — | 46.2 tok/s (9.11 s) | 52.1 tok/s (21.16 s) | 17.0 / 19.0 GiB | 0 B |
+| **inferrax `v0.1.1`** (ordinary, INT8 KV, 16 GiB cap) | **90.2 / 86.9 tok/s** *(2.07×)* | **80.1 tok/s** (**2.02–2.11 s**) | **66.0 tok/s** (**9.16–9.26 s**) | **16.0 / 16.0 GiB** | **0 B** |
+| **inferrax `v0.1.1` + DSpark** (`INT8 KV`, `mtp.safetensors`) | **152.6 / 135.1 tok/s** *(3.51×)* | **112.7 tok/s** (**2.04 s**) | **72.7 tok/s** (**9.21 s**) | **16.0 / 16.0 GiB** *(2.88× less RAM)* | **0 B** |
+| **inferrax `v0.1.1` + DSpark** (`FP16 KV`, `mtp.safetensors`) | **153.7 / 150.0 tok/s** *(3.53× MLX / 2.66× LMS)* | **116.8 tok/s** (**2.01 s**) | **82.3 tok/s** (**9.21 s**) | **16.0 / 17.0 GiB** | **0 B** |
+| **inferrax `v0.1.1`** (ordinary, INT8 KV, 8 GiB cap) | 24.4–25.5 tok/s | 24.6 tok/s (11.4 s) | — | **9.4 GiB** *(10.0 GiB @ 4K)* | **0 B** |
 
 *(Tight bounded caps on Qwen4-35B-A3B without a draft head: `4 GB` cap hits **`31.0-32.1 tok/s`** and **`2.50 s`** 9.8K TTFT in `8.0-8.6 GiB`; `8 GB` cap hits **`46.8-49.1 tok/s`** and **`2.47-2.92 s`** 9.8K TTFT in `12.0-13.0 GiB`, `0 B` swap.)*
 
@@ -212,7 +215,7 @@ Measured with [`examples/quant_kld.rs`](examples/quant_kld.rs) over 261 full-voc
 
 | Architecture | Execution path | Context, vision & speculation |
 | --- | --- | --- |
-| **Inkling-2 & Inkling-2-Mini** (`inkling2*`, `inkling2_loop*`) | Built on shared modular `ops` layer (`OpsTape`, Metal 4.1 NAX grouped MoE + Metal 3.2 fallback): looped 3-pass core, mixed NVFP4 + MXFP8 + Affine 4-bit MoE, sliding + global banded rel-bias attention with sinks & sigmoid gates, static/dynamic k=4 short convs, Block AttentionResidual, loop MessageControllers | Up to **131,072** tokens; FP16 & **INT8 KV**; bounded SLRU expert caps down to **10 GiB** (`0 B` swap) |
+| **Inkling-2 & Inkling-2-Mini** (`inkling2*`, `inkling2_loop*`) | Built on shared modular `ops` layer (`OpsTape`, Metal 4.1 NAX grouped MoE + 16-lane coalesced NVFP4 + Metal 3.2 fallback): looped 3-pass core, mixed NVFP4 + MXFP8 + Affine 4-bit MoE, sliding + global banded rel-bias attention with sinks & sigmoid gates, static/dynamic k=4 short convs, Block AttentionResidual, loop MessageControllers | Up to **131,072** tokens; FP16 & **INT8 KV**; native **8-token DSpark/MTP** (`mtp.safetensors`); bounded SLRU expert caps down to **10 GiB** (`0 B` swap) |
 | **Mistral Large 5** (`mistral_large5`) | Metal 4.1 NAX & Metal 3 prefill/decode: 3-stream wide residual, multi-step GDP, sparse-indexer MQA, clamped squared-ReLU MoE (including 2-bit routed experts) | Up to **131,072** tokens (DSA sparse indexer); native **MTP** |
 | **Qwen4 MoE** (`qwen4_moe_text`) | 4-stream hyperconnections, sharded n-gram PLE, hybrid GatedDeltaNet + GQA, routed/shared MoE with hit/miss GPU-I/O overlap | Up to **1M** config limit via **Sparse QSA** (tested to 120K); FP16 & **INT8 KV**; **native ViT + 3D MRoPE**; **DFlash2** & native **4-stream MTP** |
 | **Qwen3.5 / Qwen3-Next** (`qwen3_5*`, `qwen3_next`) | Metal 4.1 single-CB execution (BF16, 8-bit, 4-bit, and Walsh-Hadamard 2-bit NAX prefill) | Dense BF16/quantized and hybrid MoE; **native ViT + 3D MRoPE** |
@@ -220,7 +223,7 @@ Measured with [`examples/quant_kld.rs`](examples/quant_kld.rs) over 261 full-voc
 ## Repository layout
 
 - `src/ops.rs`, `native/ops.{metal,inc}` - reusable, model-agnostic Metal 4.1 `MTL4` auto-hazard concurrent GPU primitives (`OpsTape`: norms, 2D-parallel short convs, Block AttentionResidual, hardware NAX & GQA-grouped FlashAttention, NAX dense BF16 GEMM, fused multi-projection decode & greedy LM head, Metal 4.1 NAX & Metal 3.2 grouped/decode MoE across NVFP4/MXFP8/Affine4) so new architectures compose existing optimized kernels instead of rewriting GEMM/MoE/Attention from scratch.
-- `src/inkling2.rs` - modular Inkling-2 and Inkling-2-Mini decoder composed on `src/ops.rs`.
+- `src/inkling2.rs`, `src/dspark.rs` - modular Inkling-2 / Inkling-2-Mini decoder and native 8-token DSpark/MTP speculative drafter (`mtp.safetensors`, zero-sync GPU Markov RNN, bit-exact rollback) composed on `src/ops.rs`.
 
 - `src/quant.rs`, `native/quant.{metal,inc}` - 12-format weight quantization, dynamic activation quant, Metal 4.1 NAX and 4-row SIMD kernels.
 - `src/vision.rs`, `native/vision.{metal,m}` - Apple `ImageIO`/`CoreGraphics` image decode, single-CB Metal ViT encoder, and 3D interleaved MRoPE.
@@ -234,7 +237,7 @@ Measured with [`examples/quant_kld.rs`](examples/quant_kld.rs) over 261 full-voc
 
 ```bash
 cargo test --release --locked -p surgecore        # Scheduler core tests
-cargo test --release --locked                     # Full Rust + Metal GPU test suite (237 + 52 surgecore tests)
+cargo test --release --locked                     # Full Rust + Metal GPU test suite (249 + 52 surgecore tests)
 ```
 
 ## License

@@ -237,7 +237,7 @@ impl<'a> Scheduler<'a> {
         // when the core admits a request, never for the whole waiting queue.
         let mut decoder = checkpoint.decoder_with_max_model_len(max_model_len)?;
         if lookahead >= Qwen4::BATCH_ROWS || (lookahead != 0 && !decoder.can_verify()) {
-            return Err("lookahead requires resident Qwen4 or Mistral5 attention and at most fifteen drafts".into());
+            return Err("lookahead requires resident Qwen4, Mistral5, or Inkling2 attention and at most fifteen drafts".into());
         }
         let builtin_mtp = dflash.is_none() && lookahead > 0 && decoder.has_builtin_mtp();
         let vocab = decoder.vocab_size() as u32;
@@ -1101,10 +1101,18 @@ impl<'a> Scheduler<'a> {
                                 } else {
                                     let proposed: Vec<i32> = if self.builtin_mtp {
                                         let anchor = *ids.last().expect("nonempty ids");
-                                        // Dynamically match MTP draft depth to the acceptance regime so
-                                        // moderate-acceptance realistic text saves lm_head + verify bandwidth
-                                        // (depth 2) while high-acceptance code uses full depth 3+.
-                                        let eff_cap = if sequence.mtp_acc_ewma < 0.40 {
+                                        // Inkling-2 DSpark scales verify width dynamically with EWMA acceptance
+                                        // so low-acceptance prose avoids extra unique MoE expert reads while
+                                        // high-acceptance code rides the full configured lookahead.
+                                        let eff_cap = if self.checkpoint.has_inkling2_mtp() {
+                                            if sequence.mtp_acc_ewma < 0.70 {
+                                                cap.min(2)
+                                            } else if sequence.mtp_acc_ewma < 1.35 {
+                                                cap.min(3)
+                                            } else {
+                                                cap
+                                            }
+                                        } else if sequence.mtp_acc_ewma < 0.40 {
                                             cap.min(1)
                                         } else if sequence.mtp_acc_ewma < 1.55 {
                                             cap.min(2)
@@ -1267,7 +1275,7 @@ impl<'a> Scheduler<'a> {
             None => {
                 let mut d = self.checkpoint.decoder_with_max_model_len(self.max_model_len_override)?;
                 if self.builtin_mtp {
-                    d.enable_mtp();
+                    d.enable_mtp()?;
                 }
                 d
             }

@@ -373,32 +373,36 @@ impl Decoder<'_> {
 
     pub(crate) fn can_verify(&mut self) -> bool {
         match &mut self.state {
+            State::Inkling2(s) => s.can_verify(),
             State::Qwen4(s) => s.can_verify(),
             State::Mistral5(s) => s.can_verify(),
             _ => false,
         }
     }
 
-    pub(crate) fn has_builtin_mtp(&self) -> bool {
+    pub fn has_builtin_mtp(&self) -> bool {
         match &self.state {
+            State::Inkling2(s) => s.has_mtp(),
             State::Mistral5(s) => s.has_mtp(),
             State::Qwen4(s) => s.has_mtp(),
             _ => false,
         }
     }
 
-    pub(crate) fn enable_mtp(&mut self) {
+    pub fn enable_mtp(&mut self) -> Result<(), String> {
         match &mut self.state {
-            State::Mistral5(s) => s.enable_mtp(),
-            State::Qwen4(s) => s.enable_mtp(),
-            _ => {}
+            State::Inkling2(s) => s.enable_mtp(self.checkpoint),
+            State::Mistral5(s) => { s.enable_mtp(); Ok(()) }
+            State::Qwen4(s) => { s.enable_mtp(); Ok(()) }
+            _ => Ok(()),
         }
     }
 
-    pub(crate) fn propose_mtp(&mut self, anchor_token: u32, max_drafts: usize) -> Result<Vec<u32>, String> {
+    pub fn propose_mtp(&mut self, anchor_token: u32, max_drafts: usize) -> Result<Vec<u32>, String> {
         let head = self.head().to_owned();
         let vocab = self.vocab;
         match &mut self.state {
+            State::Inkling2(s) => s.propose_mtp(self.checkpoint, anchor_token, max_drafts),
             State::Mistral5(s) => s.propose_mtp(self.checkpoint, anchor_token, max_drafts),
             State::Qwen4(s) => s.propose_mtp(self.checkpoint, &head, vocab, anchor_token, max_drafts),
             _ => Ok(Vec::new()),
@@ -421,6 +425,22 @@ impl Decoder<'_> {
     ) -> Vec<Result<(Vec<u32>, usize, usize, Vec<Vec<f32>>), String>> {
         let Some((first, _)) = rows.first() else { return Vec::new() };
         let c = first.checkpoint;
+        if matches!(first.state, State::Inkling2(_)) {
+            return rows.iter_mut().map(|(decoder, tokens)| {
+                if !std::ptr::eq(decoder.checkpoint, c) {
+                    return Err("mixed verification checkpoints".into());
+                }
+                let end = decoder.begin_chunk(tokens)?;
+                let start = end - tokens.len();
+                let submitted = tokens.len() - 1;
+                let State::Inkling2(s) = &mut decoder.state else {
+                    return Err("mixed verification model types".into());
+                };
+                let (ids, replayed) = s.verify_greedy_mtp(c, tokens, start)?;
+                decoder.finish_advance(start + ids.len());
+                Ok((ids, submitted, replayed, Vec::new()))
+            }).collect();
+        }
         if matches!(first.state, State::Mistral5(_)) {
             return rows.iter_mut().map(|(decoder, tokens)| {
                 if !std::ptr::eq(decoder.checkpoint, c) {

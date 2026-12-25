@@ -350,6 +350,7 @@ struct ChatTokenizer {
     mistral_tool_calls: Option<u32>,
     mistral_tool_results_open: Option<u32>,
     mistral_tool_results_close: Option<u32>,
+    ink_bos: Option<u32>,
     ink_msg_sys: Option<u32>,
     ink_msg_user: Option<u32>,
     ink_msg_model: Option<u32>,
@@ -405,6 +406,7 @@ impl ChatTokenizer {
         let mistral_tool_calls = tokenizer.token_to_id("[TOOL_CALLS]");
         let mistral_tool_results_open = tokenizer.token_to_id("[TOOL_RESULTS]");
         let mistral_tool_results_close = tokenizer.token_to_id("[/TOOL_RESULTS]");
+        let ink_bos = tokenizer.token_to_id("<|begin_of_text|>");
         let ink_msg_sys = tokenizer.token_to_id("<|message_system|>");
         let ink_msg_user = tokenizer.token_to_id("<|message_user|>");
         let ink_msg_model = tokenizer.token_to_id("<|message_model|>");
@@ -471,6 +473,7 @@ impl ChatTokenizer {
             mistral_tool_calls,
             mistral_tool_results_open,
             mistral_tool_results_close,
+            ink_bos,
             ink_msg_sys,
             ink_msg_user,
             ink_msg_model,
@@ -984,6 +987,9 @@ impl ChatTokenizer {
                 }
             }
             TemplateKind::Inkling2 => {
+                if let Some(bos) = self.ink_bos {
+                    ids.push(bos);
+                }
                 let m_sys = self.ink_msg_sys.unwrap();
                 let m_user = self.ink_msg_user.unwrap();
                 let m_model = self.ink_msg_model.unwrap();
@@ -1113,6 +1119,10 @@ impl ChatTokenizer {
                 }
                 if !effort_emitted {
                     emit_effort(&mut ids, &mut boundaries)?;
+                }
+                if matches!(effort, "off" | "none") && effective_tools.is_empty() {
+                    ids.push(m_model);
+                    ids.push(c_text);
                 }
                 initial_think_close = None;
             }
@@ -2185,15 +2195,20 @@ impl Server {
                     let chat_tok =
                         ChatTokenizer::load(&cfg_for_thread.model_dir, &model_type, eos_ids)?;
                     let draft = if let Some(dpath) = &cfg_for_thread.draft_dir {
-                        let mut d = unsafe {
-                            DFlash2::open_with_format(dpath, &model, cfg_for_thread.draft_format)
-                        }?;
-                        d.set_use_selector(true);
-                        match cfg_for_thread.draft_clip {
-                            None => d.set_throughput_sizing(true, 0),
-                            Some(c) => d.set_adaptive_clip(c, 0),
+                        if model.is_inkling2_mtp_target() {
+                            model.set_mtp_path(dpath, cfg_for_thread.draft_format)?;
+                            None
+                        } else {
+                            let mut d = unsafe {
+                                DFlash2::open_with_format(dpath, &model, cfg_for_thread.draft_format)
+                            }?;
+                            d.set_use_selector(true);
+                            match cfg_for_thread.draft_clip {
+                                None => d.set_throughput_sizing(true, 0),
+                                Some(c) => d.set_adaptive_clip(c, 0),
+                            }
+                            Some(d)
                         }
-                        Some(d)
                     } else {
                         None
                     };
@@ -2248,10 +2263,8 @@ impl Server {
                     None => {
                         let mut effective_lookahead = if cfg_for_thread.lookahead > 0 {
                             cfg_for_thread.lookahead
-                        } else if model.has_builtin_mtp() {
-                            3
                         } else {
-                            0
+                            model.default_mtp_lookahead()
                         };
                         let opts = |la| SchedulerOptions {
                             max_sequences: cfg_for_thread.max_sequences,
@@ -2288,7 +2301,14 @@ impl Server {
                         let spec_format = if draft.is_some() {
                             Some(cfg_for_thread.draft_format.name().to_owned())
                         } else if builtin_mtp_depth > 0 {
-                            Some(format!("mtp (depth={builtin_mtp_depth})"))
+                            if model.has_inkling2_mtp() {
+                                Some(format!(
+                                    "mtp-dspark {} (depth={builtin_mtp_depth})",
+                                    model.dspark_format().name()
+                                ))
+                            } else {
+                                Some(format!("mtp (depth={builtin_mtp_depth})"))
+                            }
                         } else {
                             None
                         };
@@ -5554,7 +5574,8 @@ mod tests {
                 {"id": 6, "content": "<|content_text|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
                 {"id": 7, "content": "<|content_thinking|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
                 {"id": 8, "content": "<|content_xml|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
-                {"id": 9, "content": "<|content_invoke_tool_json|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+                {"id": 9, "content": "<|content_invoke_tool_json|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 18, "content": "<|begin_of_text|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
             ],
             "normalizer": null,
             "pre_tokenizer": {"type": "WhitespaceSplit"},
@@ -5568,7 +5589,7 @@ mod tests {
                     "<|content_text|>": 6, "<|content_thinking|>": 7, "<|content_xml|>": 8,
                     "<|content_invoke_tool_json|>": 9,
                     "Thinking": 10, "effort": 11, "level:": 12, "0.9": 13, "0": 14,
-                    "hello": 15, "plan": 16, "answer": 17
+                    "hello": 15, "plan": 16, "answer": 17, "<|begin_of_text|>": 18
                 },
                 "unk_token": "hello"
             }
@@ -5591,8 +5612,12 @@ mod tests {
         }];
         let (ids, think_close, _) = ct.render_chat(&msgs, &[], "high", &RenderOptions::default()).unwrap();
         assert_eq!(think_close, None);
-        // Must contain <|message_system|> <|content_text|> Thinking effort level: 0.9 <|end_message|> <|message_user|> <|content_text|> hello <|end_message|>
-        assert_eq!(ids, vec![0, 6, 10, 11, 12, 13, 4, 1, 6, 15, 4]);
+        // Must start with <|begin_of_text|> and contain Thinking effort level: 0.9 + user hello
+        assert_eq!(ids, vec![18, 0, 6, 10, 11, 12, 13, 4, 1, 6, 15, 4]);
+        // With effort="off" and no tools, directly prime <|message_model|><|content_text|>
+        let (ids_off, think_off, _) = ct.render_chat(&msgs, &[], "off", &RenderOptions::default()).unwrap();
+        assert_eq!(think_off, None);
+        assert_eq!(ids_off, vec![18, 0, 6, 10, 11, 12, 14, 4, 1, 6, 15, 4, 2, 6]);
 
         // Verify streaming output separates thinking and text cleanly with ZERO leaked delimiters.
         let mut parser = StreamParser::new("t1".into(), Vec::new(), None, true);

@@ -156,7 +156,7 @@ pub(super) fn run(cmd: &str, dir: &Path, args: &[OsString]) -> Result<(), String
                         .ok_or_else(|| format!("invalid {flag} size in MiB"))?,
                 );
             }
-            "--lookahead" if is_batch => {
+            "--lookahead" => {
                 if lookahead.is_some() {
                     return Err(format!("duplicate {flag}"));
                 }
@@ -165,13 +165,13 @@ pub(super) fn run(cmd: &str, dir: &Path, args: &[OsString]) -> Result<(), String
                         .map_err(|_| format!("invalid {flag} value: {n}"))?,
                 );
             }
-            "--draft" if is_batch => {
+            "--draft" => {
                 if draft_dir.is_some() {
                     return Err(format!("duplicate {flag}"));
                 }
                 draft_dir = Some(*n);
             }
-            "--draft-format" if is_batch => {
+            "--draft-format" => {
                 if draft_fmt.is_some() {
                     return Err(format!("duplicate {flag}"));
                 }
@@ -210,6 +210,16 @@ pub(super) fn run(cmd: &str, dir: &Path, args: &[OsString]) -> Result<(), String
     }
     model.set_expert_cache_bytes(cache_bytes)?;
     model.set_shared_cache_bytes(shared_bytes);
+    if matches!(cmd, "bench-decode" | "bench-batch") {
+        let _ = model.prewarm_experts();
+    }
+    if let Some(dpath) = draft_dir {
+        if model.is_inkling2_mtp_target() {
+            let fmt = draft_fmt.unwrap_or(QuantFormat::MxFp8);
+            model.set_mtp_path(Path::new(dpath), fmt)?;
+            draft_dir = None;
+        }
+    }
     if is_batch {
         let [count, slots, budget, prompts @ ..] = args else {
             return Err(super::USAGE.into());
@@ -236,9 +246,9 @@ pub(super) fn run(cmd: &str, dir: &Path, args: &[OsString]) -> Result<(), String
             let measure = (cmd == "bench-batch").then_some((&model, max_drafts));
             return batch(scheduler, &t, prompts, count, measure);
         }
-        let window = lookahead.unwrap_or(0);
+        let window = lookahead.unwrap_or_else(|| model.default_mtp_lookahead());
         let mut scheduler = Scheduler::with_lookahead(&model, slots, budget, window)?;
-        if window > 0 {
+        if window > 0 && !model.has_builtin_mtp() {
             scheduler.set_draft_tokenizer(&t);
         }
         let measure = (cmd == "bench-batch").then_some((&model, window));
@@ -258,6 +268,15 @@ pub(super) fn run(cmd: &str, dir: &Path, args: &[OsString]) -> Result<(), String
             .collect::<Result<Vec<_>, _>>()?
     };
     let mut decoder = model.decoder()?;
+    let mtp_depth = if model.has_builtin_mtp() && lookahead != Some(0) {
+        let d = lookahead.unwrap_or_else(|| model.default_mtp_lookahead());
+        if d > 0 {
+            decoder.enable_mtp()?;
+        }
+        d
+    } else {
+        0
+    };
     let ready = Instant::now();
     let logits = decoder.prefill(&tokens)?;
     let prefilled = Instant::now();
@@ -265,6 +284,8 @@ pub(super) fn run(cmd: &str, dir: &Path, args: &[OsString]) -> Result<(), String
     let mut token = greedy_token(&logits)?;
     let first = Instant::now();
     let mut generated = vec![token];
+    let mut draft_verified = 0usize;
+    let mut draft_accepted = 0usize;
 
     // Live incremental streaming to stdout when running `generate` on a TTY.
     let live_stream = cmd == "generate" && io::stdout().is_terminal();
@@ -299,6 +320,33 @@ pub(super) fn run(cmd: &str, dir: &Path, args: &[OsString]) -> Result<(), String
     }
 
     while generated.len() < count && !model.is_eos(token) {
+        if mtp_depth > 0 {
+            let rem = count - generated.len();
+            let room = decoder.context_limit().saturating_sub(decoder.position().unwrap_or(0) + 1);
+            let max_d = mtp_depth.min(rem.saturating_sub(1)).min(room);
+            if max_d > 0 {
+                let drafts = decoder.propose_mtp(token, max_d)?;
+                if !drafts.is_empty() {
+                    let submitted = drafts.len();
+                    let emitted = decoder.verify_greedy(token, &drafts)?;
+                    draft_verified += submitted;
+                    draft_accepted += emitted.len().saturating_sub(1);
+                    for &tok_id in &emitted {
+                        token = tok_id;
+                        generated.push(tok_id);
+                        if generated.len() >= count || model.is_eos(tok_id) {
+                            break;
+                        }
+                    }
+                    if live_stream {
+                        if let Some(tok) = &t {
+                            flush_live(tok, &generated, &mut emitted_bytes, false)?;
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
         token = decoder.greedy(&[token])?;
         generated.push(token);
         if live_stream {
@@ -363,6 +411,9 @@ pub(super) fn run(cmd: &str, dir: &Path, args: &[OsString]) -> Result<(), String
             "decode_tokens": steps, "decode_ms": decode_secs * 1000.,
             "decode_tok_s": (steps > 0 && decode_secs > 0.).then(|| steps as f64 / decode_secs),
             "prefill_waits": prefill_waits, "decode_waits": model.metal_waits() - prefill_waits,
+            "drafts": (draft_verified > 0).then(|| json!({
+                "verified": draft_verified, "accepted": draft_accepted, "depth": mtp_depth,
+            })),
             "expert_cache": cache,
             "shared_cache": (shared_bytes > 0).then(|| json!({
                 "budget_bytes": shared_bytes, "resident_bytes": model.shared_cache_bytes(),
@@ -446,6 +497,7 @@ pub(super) fn serve(dir: &Path, raw_args: &[OsString]) -> Result<(), String> {
     }
     let mut cfg = ServerConfig::new(dir.to_path_buf());
     let mut plain_mode = false;
+    let mut draft_format_explicit = false;
     let mut i = 0;
     while i < args.len() {
         let flag = args[i];
@@ -496,7 +548,10 @@ pub(super) fn serve(dir: &Path, raw_args: &[OsString]) -> Result<(), String> {
                     .map_err(|_| format!("invalid --lookahead: {val}"))?;
             }
             "--draft" => cfg.draft_dir = Some(PathBuf::from(val)),
-            "--draft-format" => cfg.draft_format = QuantFormat::parse(val)?,
+            "--draft-format" => {
+                cfg.draft_format = QuantFormat::parse(val)?;
+                draft_format_explicit = true;
+            }
             "--draft-clip" => {
                 if val.eq_ignore_ascii_case("auto") {
                     cfg.draft_clip = None;
@@ -540,6 +595,15 @@ pub(super) fn serve(dir: &Path, raw_args: &[OsString]) -> Result<(), String> {
         i += 2;
     }
 
+    if cfg.draft_dir.is_some() && !draft_format_explicit {
+        // Inkling-2 DSpark prefers MXFP8 by default unless the caller chose another format.
+        if let Some(p) = &cfg.draft_dir {
+            let is_mtp = p.is_file() || p.join("mtp.safetensors").is_file();
+            if is_mtp {
+                cfg.draft_format = QuantFormat::MxFp8;
+            }
+        }
+    }
     let st = ui::Style::stderr();
     let use_tui = st.tty && st.color && !plain_mode;
     cfg.log_requests = !use_tui;
@@ -813,6 +877,7 @@ pub(super) fn chat(dir: &Path, raw_args: &[OsString]) -> Result<(), String> {
     let mut lookahead: usize = 0;
     let mut draft_dir: Option<PathBuf> = None;
     let mut draft_format = QuantFormat::MxFp4;
+    let mut draft_format_explicit = false;
     let mut draft_clip: Option<f32> = None;
     let mut thinking = "high".to_owned();
     let mut system_prompt: Option<String> = None;
@@ -854,7 +919,10 @@ pub(super) fn chat(dir: &Path, raw_args: &[OsString]) -> Result<(), String> {
                     .map_err(|_| format!("invalid --lookahead: {val}"))?;
             }
             "--draft" => draft_dir = Some(PathBuf::from(val)),
-            "--draft-format" => draft_format = QuantFormat::parse(val)?,
+            "--draft-format" => {
+                draft_format = QuantFormat::parse(val)?;
+                draft_format_explicit = true;
+            }
             "--draft-clip" => {
                 if val.eq_ignore_ascii_case("auto") {
                     draft_clip = None;
@@ -927,15 +995,22 @@ pub(super) fn chat(dir: &Path, raw_args: &[OsString]) -> Result<(), String> {
     model.set_shared_cache_bytes(effective_shared);
     model.set_expert_cache_bytes(expert_bytes)?;
     model.set_kv_cache(kv_cache);
+    let _ = model.prewarm_experts();
     let formatter = ChatFormatter::load(dir, &model_type, model.eos_ids().to_vec())?;
     let draft = if let Some(dpath) = &draft_dir {
-        let mut d = unsafe { DFlash2::open_with_format(dpath, &model, draft_format) }?;
-        d.set_use_selector(true);
-        match draft_clip {
-            None => d.set_throughput_sizing(true, 0),
-            Some(c) => d.set_adaptive_clip(c, 0),
+        if model.is_inkling2_mtp_target() {
+            let fmt = if draft_format_explicit { draft_format } else { QuantFormat::MxFp8 };
+            model.set_mtp_path(dpath, fmt)?;
+            None
+        } else {
+            let mut d = unsafe { DFlash2::open_with_format(dpath, &model, draft_format) }?;
+            d.set_use_selector(true);
+            match draft_clip {
+                None => d.set_throughput_sizing(true, 0),
+                Some(c) => d.set_adaptive_clip(c, 0),
+            }
+            Some(d)
         }
-        Some(d)
     } else {
         None
     };
@@ -975,10 +1050,8 @@ pub(super) fn chat(dir: &Path, raw_args: &[OsString]) -> Result<(), String> {
         None => {
             let mut eff_la = if lookahead > 0 {
                 lookahead
-            } else if model.has_builtin_mtp() {
-                3
             } else {
-                0
+                model.default_mtp_lookahead()
             };
             let opts = |la| SchedulerOptions {
                 max_sequences: 1,
@@ -1006,8 +1079,15 @@ pub(super) fn chat(dir: &Path, raw_args: &[OsString]) -> Result<(), String> {
     let spec_str = if draft.is_some() {
         st.badge_green(&format!("DFLASH2 {}", draft_format.name().to_uppercase()))
     } else if model.has_builtin_mtp() {
-        let d = if lookahead > 0 { lookahead } else { 3 };
-        st.badge_green(&format!("MTP depth={d}"))
+        let d = if lookahead > 0 { lookahead } else { model.default_mtp_lookahead() };
+        if model.has_inkling2_mtp() {
+            st.badge_green(&format!(
+                "DSPARK {} depth={d}",
+                model.dspark_format().name().to_uppercase()
+            ))
+        } else {
+            st.badge_green(&format!("MTP depth={d}"))
+        }
     } else {
         st.muted("off")
     };

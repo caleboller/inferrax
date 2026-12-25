@@ -3,6 +3,7 @@
 mod checkpoint;
 mod decoder;
 pub mod dflash2;
+mod dspark;
 mod experts;
 mod inkling2;
 mod linear;

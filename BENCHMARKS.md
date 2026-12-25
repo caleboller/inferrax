@@ -9,7 +9,7 @@ All numbers below were measured on Apple Silicon hardware using release builds (
 - **inferrax**: **`v0.1.1`** (and `v0.1.0` baseline for version-to-version deltas), Rust + native Metal Shading Language + Objective-C bridge
 - **`mlx-rs`**: [`OminiX-ai/OminiX-MLX`](https://github.com/OminiX-ai/OminiX-MLX) (`qwen4-mlx` / `qwen3-5-35b-mlx`, Rust `mlx-rs` v1.2.0, release build, SSD PLE offload)
 - **Apple MLX**: `mlx 0.32.5`, `mlx-vlm 0.8.3`, `mlx-lm 0.32.3.dev9`, `omlx 0.8.8`
-- **LM Studio**: `0.4.31` (`Splash 1.8.0` for Qwen4-35B-A3B, `oMLX 0.12.0` for Mistral 5 95B-A7B)
+- **LM Studio**: `0.4.31` (`Splash 1.8.0` for Qwen4-35B-A3B, `oMLX 0.12.0` for Inkling-2-Mini & Mistral 5 95B-A7B)
 - **llama.cpp**: `2.89.0` (commit `b4db4eb`, Apple Metal + AdvSIMD) - see [llama.cpp comparison](#llamacpp-comparison)
 
 Reproduce short-prompt sweeps with [`benchmarks/compare.py`](benchmarks/compare.py) and KLD sweeps with [`examples/quant_kld.rs`](examples/quant_kld.rs).
@@ -23,7 +23,7 @@ Reproduce short-prompt sweeps with [`benchmarks/compare.py`](benchmarks/compare.
 </p>
 
 <p align="center">
-  <img src="docs/editorial-inkling2.png" alt="Inkling-2-Mini benchmark comparison across Inferrax v0.1.1 (INT8 KV, FP16 KV, and 8 GB bounded cap) vs Apple MLX mlx_vlm." width="860">
+  <img src="docs/editorial-inkling2.png" alt="Inkling-2-Mini benchmark comparison across Inferrax v0.1.1 + native DSpark (FP16 and INT8 KV), Inferrax ordinary, LM Studio oMLX 0.12.0, Apple MLX mlx_vlm, and 8 GB bounded cap." width="860">
 </p>
 
 <p align="center">
@@ -67,20 +67,23 @@ Reproduce short-prompt sweeps with [`benchmarks/compare.py`](benchmarks/compare.
 
 *\*Note: `v0.1.1` FP16 short-prompt runs and `mlx-rs` runs were captured while desktop video encoding used ~30% background GPU; `v0.1.1` coding still reached `288.0 tok/s` peak (`264.0` median) at `12.98 GiB` peak footprint and `0 B` swap. `--kv-cache int8` runs use warm 19 GiB expert cache (`0 B` swap).*
 
-### Model 2: Inkling-2-Mini (Looped 48-Visit MoE, Mixed NVFP4 + MXFP8)
+### Model 2: Inkling-2-Mini (Looped 48-Visit MoE, Mixed NVFP4 + MXFP8 + Native DSpark)
 
 - **Checkpoint**: `lmstudio-community/Inkling-2-Mini-MLX-4bit` (`17.27 GiB` on disk, 24 physical layers unrolled into 48 visits via 3-pass looped core `6..17`, mixed NVFP4 `weight_scale_2` layers `0..19` + MXFP8 layers `20..23`, sliding-window + global banded-relative-bias attention with sinks & sigmoid gates, static/dynamic k=4 short convs, Block AttentionResidual, loop MessageControllers)
-- **Implementation**: Built cleanly on `inferrax`'s shared modular GPU primitives (`src/ops.rs`, `native/ops.{metal,inc}`) — native Metal 4.1 `MTL4` concurrent auto-hazard command tape, hardware NAX FlashAttention (`ops_attn_flash_nax`), NAX grouped MoE (`BM=64 BN=64 BK=64`), NAX dense BF16 GEMM, fused multi-projection decode & greedy LM head, GQA-grouped split-K decode, and Metal 3.2 fallback (`0.47–0.89 s` cold boot)
-- **Cross-engine fidelity vs Apple MLX (`mlx_vlm 0.8.3`, 64 full-vocab 200,058-token steps)**: FP16 KV Mean KLD = **`0.00265`** (**`98.4%` Top-1**, `100.0%` Top-5, PPL `9.754` vs `9.850`); INT8 KV Mean KLD = **`0.00608`** (**`96.9%` Top-1**, `100.0%` Top-5, PPL `10.050`)
+- **Native 8-token DSpark / MTP drafter (`src/dspark.rs`)**: loads standalone `mtp.safetensors` (`606 MiB`, zero base-model duplication, MXFP8 default via `--draft /path/to/mtp.safetensors` or auto-detected when placed in the model directory), pre-folds `lm_head @ hidden_out` to per-row INT8 on GPU, runs the 3-layer bidirectional drafter + 7-step Markov RNN inside one Metal command buffer with zero CPU sync, and verifies against the target with **100% bit-exact greedy parity** on both Metal 4.1 and Metal 3.2 (`0.40–0.46 s` cold boot vs `15.41 s` on LM Studio `oMLX 0.12.0`)
+- **Modular Metal 4.1 ops (`src/ops.rs`, `native/ops.{metal,inc}`)**: native Metal 4.1 `MTL4` concurrent auto-hazard tape, 16-lane exact-coalesced NVFP4 MoE + low-register `tile_m=4` grouped MoE, pre-normed zero-SRAM SIMT multi-projection (`N=2..8`), fused `ops_moe_slot_reduce_conv` & inline `ConvHist` rollback, NAX FlashAttention & NAX grouped MoE prefill, and IEEE-exact SIMT / Metal 4.1 NAX library split
+- **Cross-engine fidelity vs Apple MLX (`mlx_vlm 0.8.3`, 64 full-vocab 200,058-token steps)**: FP16 KV Mean KLD = **`0.00226`** (**`100.0%` Top-1**, `100.0%` Top-5, PPL `9.792` vs `9.850`); INT8 KV Mean KLD = **`0.00404`** (**`98.4%` Top-1**, `100.0%` Top-5, PPL `9.974`)
 
-| Engine & Mode | Short Code (128 tok) | Short Chat (128 tok) | 4K Decode (TTFT) | 16K Decode (TTFT) | Peak Phys (Short / 4K / 16K) | Swap Delta |
+| Engine & Mode | Short Code (128 / 512 tok) | Short Think / Chat (128 tok) | 4K Decode (TTFT) | 16K Decode (TTFT) | Peak Phys (Short / 4K / 16K) | Swap Delta |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Apple MLX** (`mlx_vlm 0.8.3`, full load) | 43.5 tok/s | 43.3 tok/s | 40.6 tok/s (3.39 s) | 39.1 tok/s (11.51 s) | 17.0 / 23.0 / **46.0 GiB** | 0.0 MiB |
-| **inferrax `v0.1.1`** (FP16 KV, 16 GiB cap) | **71.5 tok/s** *(1.64×)* | **71.3 tok/s** *(1.65×)* | **68.0 tok/s** (**2.69 s**) | **60.0 tok/s** (**10.96 s**) | **16.0 / 16.0 / 17.0 GiB** | **0.0 MiB** |
-| **inferrax `v0.1.1`** (`--kv-cache int8`, 16 GiB cap) | **72.4 tok/s** *(1.67×)* | **72.6 tok/s** *(1.68×)* | **71.7 tok/s** (**2.15 s**, *1.58×*) | **63.2 tok/s** (**9.59 s**, *1.20×*) | **16.0 / 16.0 / 16.0 GiB** *(2.88× less RAM)* | **0.0 MiB** |
-| **inferrax `v0.1.1`** (`--kv-cache int8`, **8 GiB cap**) | 24.4 tok/s | 25.5 tok/s | 24.6 tok/s (11.4 s) | — | **9.4 / 10.0 GiB** *(fits 16 GB Mac)* | **0.0 MiB** |
+| **Apple MLX** (`mlx_vlm 0.8.3`, full load) | 43.5 tok/s / — | — / 43.3 tok/s | 40.6 tok/s (3.39 s) | 39.1 tok/s (11.51 s) | 17.0 / 23.0 / **46.0 GiB** | 0.0 MiB |
+| **LM Studio** (`oMLX 0.12.0`, `15.41 s` load) | 57.8 tok/s / — | 57.8 / 48.0 tok/s | 46.2 tok/s (9.11 s) | 52.1 tok/s (21.16 s) | 17.0 / 18.0 / 19.0 GiB | 0.0 MiB |
+| **inferrax `v0.1.1`** (ordinary, INT8 KV, 16 GiB cap) | **90.2 / 86.9 tok/s** *(2.07× MLX)* | **92.1 / 88.5 tok/s** | **80.1 tok/s** (**2.02–2.11 s**) | **66.0 tok/s** (**9.16–9.26 s**) | **16.0 / 16.0 / 16.0 GiB** | **0.0 MiB** |
+| **inferrax `v0.1.1` + DSpark** (`INT8 KV`, `mtp.safetensors`) | **152.6 / 135.1 tok/s** *(3.51× MLX)* | **142.0 / 87.7 tok/s** | **112.7 tok/s** (**2.04 s**, *4.5× LMS*) | **72.7 tok/s** (**9.21 s**, *2.3× LMS*) | **16.0 / 16.0 / 16.0 GiB** *(2.88× less RAM)* | **0.0 MiB** |
+| **inferrax `v0.1.1` + DSpark** (`FP16 KV`, `mtp.safetensors`) | **153.7 / 150.0 tok/s** *(3.53× MLX / 2.66× LMS)* | **129.3 / 85.7 tok/s** | **116.8 tok/s** (**2.01 s**, *2.88× MLX*) | **82.3 tok/s** (**9.21 s**, *2.10× MLX*) | **16.0 / 16.0 / 17.0 GiB** | **0.0 MiB** |
+| **inferrax `v0.1.1`** (ordinary, INT8 KV, **8 GiB cap**) | 24.4 tok/s / — | — / 25.5 tok/s | 24.6 tok/s (11.4 s) | — | **9.4 / 10.0 GiB** *(fits 16 GB Mac)* | **0.0 MiB** |
 
-*(100% needle recall `COBALT-8821-DELTA` across 4K, 16K, and bounded 8 GiB cap; measured on M5 Max 64 GB with background desktop GPU activity.)*
+*(100% needle recall `COBALT-8821-DELTA` and 100% bit-exact greedy parity between ordinary and DSpark across short, 4K, and 16K prompts; warm single-process `bench-decode` reaches `93.5–95.2 tok/s` ordinary and `151.5 tok/s` DSpark. Measured on M5 Max 64 GB with background desktop GPU activity.)*
 
 ### Model 3: Mistral 5 95B-A7B (MoE + MTP, 95B total / 7B active)
 
@@ -316,6 +319,6 @@ python3 benchmarks/compare.py llama \
 | Native VLM image input | **Yes (Qwen4 / Qwen3.5 float ViT + 3D MRoPE)** | Yes (`qwen4-vision`) | Yes (`mlx-vlm`) | Yes (`mmproj`) |
 | Metal 4.1 NAX `matmul2d` kernels | **Yes (12 formats + Apple10 native probe)** | Via prebuilt MLX metallib | Partial (select formats) | No |
 | On-load weight requantization | **Yes (`int8-row`, `mxfp8`, `nvfp4`, `mxfp4`, etc.)** | Offline conversion | Offline conversion | Offline conversion |
-| Built-in speculation | **DFlash2 (MXFP4 tree) + native MTP** | Qwen4 1-layer MTP | Draft model / oMLX MTP | Draft model |
+| Built-in speculation | **DFlash2 (MXFP4 tree) + native DSpark/MTP** | Qwen4 1-layer MTP | Draft model / oMLX MTP | Draft model |
 | Concurrent prefix sharing | **GPU blit-clone + cold coalescing + multimodal hash** | Single-stream CLI example | Exact prefix KV cache | Slot prompt cache |
 | OpenAI + Anthropic HTTP/SSE + HUD | **Built-in (`inferrax serve`)** | Separate apps | Separate servers (`omlx` / LM Studio) | Built-in `llama-server` |

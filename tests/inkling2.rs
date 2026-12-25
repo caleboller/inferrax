@@ -1218,3 +1218,161 @@ fn inkling2_small_unlooped_matches_oracle_across_mxfp8_and_affine_experts() {
         }
     }
 }
+
+#[test]
+fn inkling2_dspark_speculative_and_conv_rollback_bit_exact_parity() {
+    let (dir, oracle) = build_fixture(true, 0x7711_2233);
+    // Attach a valid synthetic mtp.safetensors + mtp_config onto the looped Inkling-2 fixture.
+    let h = oracle.hidden;
+    let nq = oracle.nq;
+    let nk = oracle.nk;
+    let hd = oracle.hd;
+    let inter = 128usize;
+    let num_mtp_layers = 2usize;
+    let block_size = 4usize;
+    let rank = 16usize;
+    let n_visits = oracle.layer_indices.len();
+    let target_layer_ids = vec![0usize, 2, 4, n_visits];
+
+    let mut cfg_val: Value =
+        serde_json::from_str(&fs::read_to_string(dir.0.join("config.json")).unwrap()).unwrap();
+    cfg_val.as_object_mut().unwrap().insert(
+        "mtp_config".into(),
+        json!({
+            "hidden_size": h,
+            "num_hidden_layers": num_mtp_layers,
+            "num_attention_heads": nq,
+            "num_key_value_heads": nk,
+            "head_dim": hd,
+            "intermediate_size": inter,
+            "max_position_embeddings": 1024,
+            "torch_dtype": "bfloat16",
+            "q_bias": false,
+            "o_bias": false,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 1_000_000.0,
+            "local_layer_ids": [0],
+            "sliding_window_size": 4,
+            "block_size": block_size,
+            "markov_rank": rank,
+            "markov_head_type": "rnn_hidden",
+            "target_layer_ids": target_layer_ids,
+        }),
+    );
+    fs::write(dir.0.join("config.json"), cfg_val.to_string()).unwrap();
+
+    let mut rng = Rng(0xabc1_2345);
+    let mut tb = TensorBuilder::new();
+    let mut rand_bf16 = |tb: &mut TensorBuilder, name: &str, shape: &[usize], scale: f32| {
+        let n: usize = shape.iter().product();
+        let v: Vec<f32> = (0..n).map(|_| rng.f32(scale)).collect();
+        tb.push_bf16(name, shape, &v);
+    };
+    rand_bf16(&mut tb, "fuse_weight", &[num_mtp_layers + 1, target_layer_ids.len()], 0.4);
+    rand_bf16(&mut tb, "mask_embed", &[h], 0.2);
+    rand_bf16(&mut tb, "norm.weight", &[h], 1.0);
+    for i in 0..num_mtp_layers {
+        let lp = format!("layers.{i}");
+        let ap = format!("{lp}.self_attn");
+        let mp = format!("{lp}.mlp");
+        rand_bf16(&mut tb, &format!("{lp}.dflare_norm.weight"), &[h], 0.9);
+        rand_bf16(&mut tb, &format!("{lp}.input_layernorm.weight"), &[h], 0.9);
+        rand_bf16(&mut tb, &format!("{lp}.post_attention_layernorm.weight"), &[h], 0.9);
+        rand_bf16(&mut tb, &format!("{ap}.q_norm.weight"), &[hd], 0.9);
+        rand_bf16(&mut tb, &format!("{ap}.k_norm.weight"), &[hd], 0.9);
+        rand_bf16(&mut tb, &format!("{ap}.k_norm_ctx.weight"), &[hd], 0.9);
+        rand_bf16(&mut tb, &format!("{ap}.q_proj.weight"), &[nq * hd, h], 0.2);
+        rand_bf16(&mut tb, &format!("{ap}.k_proj.weight"), &[nk * hd, h], 0.2);
+        rand_bf16(&mut tb, &format!("{ap}.v_proj.weight"), &[nk * hd, h], 0.2);
+        rand_bf16(&mut tb, &format!("{ap}.o_proj.weight"), &[h, nq * hd], 0.2);
+        rand_bf16(&mut tb, &format!("{ap}.k_proj_ctx.weight"), &[nk * hd, h], 0.2);
+        rand_bf16(&mut tb, &format!("{ap}.v_proj_ctx.weight"), &[nk * hd, h], 0.2);
+        rand_bf16(&mut tb, &format!("{mp}.gate_proj.weight"), &[inter, h], 0.2);
+        rand_bf16(&mut tb, &format!("{mp}.up_proj.weight"), &[inter, h], 0.2);
+        rand_bf16(&mut tb, &format!("{mp}.down_proj.weight"), &[h, inter], 0.2);
+    }
+    rand_bf16(&mut tb, "markov_head.dflare_norm.weight", &[h], 0.9);
+    rand_bf16(&mut tb, "markov_head.markov_w1.weight", &[oracle.vocab, rank], 0.2);
+    rand_bf16(&mut tb, "markov_head.rnn_proj.weight", &[3 * rank, 2 * rank + 2 * h], 0.2);
+    rand_bf16(&mut tb, "markov_head.rnn_proj.bias", &[3 * rank], 0.1);
+    rand_bf16(&mut tb, "markov_head.hidden_out.weight", &[h, rank], 0.2);
+    rand_bf16(&mut tb, "markov_head.hidden_out.bias", &[h], 0.1);
+    tb.write_to(&dir.0.join("mtp.safetensors"));
+
+    let prompt = vec![2u32, 5, 11, 0, 8, 3, 14, 1, 9];
+    let gen_steps = 20usize;
+
+    for mode in [KvCacheMode::Fp16, KvCacheMode::Int8] {
+        let mut ckpt = unsafe { Checkpoint::open(&dir.0) }.unwrap();
+        ckpt.set_shared_cache_bytes(64 << 20);
+        ckpt.set_kv_cache(mode);
+        assert!(ckpt.has_inkling2_mtp());
+        assert!(ckpt.has_builtin_mtp());
+        assert_eq!(ckpt.default_mtp_lookahead(), block_size - 1);
+
+        // 1) Ordinary greedy reference
+        let mut dec_ord = ckpt.decoder().unwrap();
+        let mut ref_toks = Vec::with_capacity(gen_steps);
+        let mut tok = dec_ord.greedy(&prompt).unwrap();
+        ref_toks.push(tok);
+        while ref_toks.len() < gen_steps {
+            tok = dec_ord.greedy(&[tok]).unwrap();
+            ref_toks.push(tok);
+        }
+
+        // 2) Speculative DSpark via Scheduler (exercises auto-enable, propose_mtp, verify_greedy_mtp,
+        //    partial-acceptance zero-replay conv_hist rollback, and deferred ingest!)
+        let mut sched = inferrax::scheduler::Scheduler::with_lookahead(&ckpt, 1, 1024, block_size - 1).unwrap();
+        sched.submit("r0", prompt.clone(), gen_steps).unwrap();
+        let mut spec_toks = Vec::new();
+        while !sched.is_empty() {
+            for ev in sched.tick().unwrap() {
+                assert!(ev.error.is_none(), "scheduler error: {:?}", ev.error);
+                if let Some(t) = ev.token {
+                    spec_toks.push(t);
+                }
+            }
+        }
+        assert_eq!(
+            spec_toks, ref_toks,
+            "DSpark speculative output diverged from ordinary greedy (mode={mode:?})"
+        );
+        let ds = sched.draft_stats();
+        assert!(ds.verified > 0, "expected DSpark drafts to be verified");
+        assert_eq!(ds.replayed, 0, "expected 0 replayed tokens with conv_hist rollback");
+
+        // 3) Explicitly test partial-acceptance rollback (mix of matching + deliberately wrong drafts)
+        let mut dec_mix = ckpt.decoder().unwrap();
+        dec_mix.enable_mtp().unwrap();
+        let mut mix_toks = Vec::with_capacity(gen_steps);
+        let mut cur = dec_mix.greedy(&prompt).unwrap();
+        mix_toks.push(cur);
+        let mut step_idx = 0usize;
+        while mix_toks.len() < gen_steps {
+            let mut drafts = dec_mix.propose_mtp(cur, block_size - 1).unwrap();
+            assert_eq!(drafts.len(), block_size - 1);
+            // Force partial match on even steps (1 correct + 2 wrong), all-reject on odd steps
+            let next_ref = ref_toks[mix_toks.len()];
+            if step_idx % 2 == 0 {
+                drafts[0] = next_ref;
+                drafts[1] = (next_ref + 1) % (oracle.unpadded_vocab as u32);
+                drafts[2] = (next_ref + 2) % (oracle.unpadded_vocab as u32);
+            } else {
+                drafts[0] = (next_ref + 3) % (oracle.unpadded_vocab as u32);
+            }
+            let emitted = dec_mix.verify_greedy(cur, &drafts).unwrap();
+            for &t in &emitted {
+                cur = t;
+                mix_toks.push(t);
+                if mix_toks.len() >= gen_steps {
+                    break;
+                }
+            }
+            step_idx += 1;
+        }
+        assert_eq!(
+            mix_toks, ref_toks,
+            "Partial-acceptance conv rollback diverged from ordinary greedy (mode={mode:?})"
+        );
+    }
+}

@@ -28,6 +28,10 @@ impl OpsBuf {
     pub fn from_packed(p: &Packed, off: u64) -> Self {
         Self { buf: p.handle.as_ptr(), off }
     }
+
+    pub const fn at(self, add_off: usize) -> Self {
+        Self { buf: self.buf, off: self.off + add_off as u64 }
+    }
 }
 
 /// Owned Metal buffer managed by the modular ops layer (`shared` for CPU+GPU access,
@@ -138,6 +142,7 @@ pub(crate) struct OpsConvParams {
     pub n_heads: u32,
     pub has_resid: u32,
     pub inv_scale: f32,
+    pub save_hist: u32,
 }
 
 #[repr(C)]
@@ -199,7 +204,25 @@ pub(crate) struct OpsMoeParams {
     pub n_experts: u32,
     pub fixed_buckets: u32,
     pub tile_m: u32,
-    pub pad_m: u32,
+    pub fuse_flags: u32,
+    pub norm_eps: f32,
+    pub conv_inv_scale: f32,
+    pub pad0: u32,
+    pub pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct OpsQrClipParams {
+    pub count: u32,
+    pub nq: u32,
+    pub q_hd: u32,
+    pub r_hd: u32,
+    pub base_pos: u32,
+    pub q_thresh: f32,
+    pub r_thresh: f32,
+    pub log_floor: f32,
+    pub log_alpha: f32,
 }
 
 #[repr(C)]
@@ -208,6 +231,65 @@ pub(crate) struct OpsLogitParams {
     pub vocab: u32,
     pub unpadded_vocab: u32,
     pub softcap: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct OpsMixNormParams {
+    pub count: u32,
+    pub dim: u32,
+    pub n_taps: u32,
+    pub tap_stride_rows: u32,
+    pub eps: f32,
+    pub alphas: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct OpsQkRopeParams {
+    pub count: u32,
+    pub n_heads: u32,
+    pub head_dim: u32,
+    pub base_pos: u32,
+    pub has_norm: u32,
+    pub eps: f32,
+    pub rope_theta: f32,
+    pub pad0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct OpsConvHistParams {
+    pub count: u32,
+    pub channels: u32,
+    pub mode: u32,
+    pub pad0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct OpsBatchHeadParams {
+    pub count: u32,
+    pub cols: u32,
+    pub vocab: u32,
+    pub unpadded_vocab: u32,
+    pub write_f16: u32,
+    pub softcap: f32,
+    pub n_tiles: u32,
+    pub pad0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct OpsDsparkStepParams {
+    pub step: u32,
+    pub rank: u32,
+    pub hidden: u32,
+    pub unpadded_vocab: u32,
+    pub n_tiles: u32,
+    pub softcap: f32,
+    pub pad0: u32,
+    pub pad1: u32,
 }
 
 #[repr(C)]
@@ -236,12 +318,18 @@ pub(crate) struct OpsMoeBucket {
 pub(crate) union OpsParamsUnion {
     pub norm: OpsNormParams,
     pub l2clip: OpsL2ClipParams,
+    pub qr_clip: OpsQrClipParams,
     pub conv: OpsConvParams,
     pub attn_res: OpsAttnResParams,
     pub attn: OpsAttnParams,
     pub route: OpsRouteParams,
     pub moe: OpsMoeParams,
     pub logit: OpsLogitParams,
+    pub mix_norm: OpsMixNormParams,
+    pub qk_rope: OpsQkRopeParams,
+    pub conv_hist: OpsConvHistParams,
+    pub batch_head: OpsBatchHeadParams,
+    pub dspark: OpsDsparkStepParams,
 }
 
 #[repr(C)]
@@ -276,6 +364,17 @@ const OP_LOGIT_SOFTCAP_GREEDY: u32 = 15;
 const OP_MESSAGE_GATE_PROJ_APPLY: u32 = 16;
 const OP_PROJECT_MULTI: u32 = 17;
 const OP_LM_HEAD_GREEDY: u32 = 18;
+const OP_QR_CLIP_SCALE: u32 = 19;
+const OP_KV_CONV_WRITE: u32 = 20;
+const OP_MSG_CTRL_DOWN_BATCH: u32 = 21;
+const OP_MSG_GATE_BATCH: u32 = 22;
+const OP_MIX_RMS_NORM: u32 = 23;
+const OP_QK_NORM_ROPE: u32 = 24;
+const OP_SWIGLU_MUL: u32 = 25;
+const OP_ADD_RESID: u32 = 26;
+const OP_CONV_HIST: u32 = 27;
+const OP_LM_HEAD_BATCH: u32 = 28;
+const OP_DSPARK_STEP: u32 = 29;
 
 unsafe extern "C" {
     fn emlx_ops_buf_new(handle: *mut c_void, bytes: usize, shared: bool) -> *mut c_void;
@@ -295,6 +394,8 @@ unsafe extern "C" {
         cmd_count: usize,
         extra_projs: *const NativeProjection,
         extra_count: usize,
+        extra_bufs: *const OpsBuf,
+        extra_buf_count: usize,
         slabs: *const *mut c_void,
         slab_count: usize,
         error: *mut c_char,
@@ -307,12 +408,14 @@ unsafe extern "C" {
 pub(crate) struct OpsTape {
     cmds: Vec<OpsCmd>,
     extra_projs: Vec<NativeProjection>,
+    extra_bufs: Vec<OpsBuf>,
 }
 
 impl OpsTape {
     pub fn clear(&mut self) {
         self.cmds.clear();
         self.extra_projs.clear();
+        self.extra_bufs.clear();
     }
 
     pub fn is_empty(&self) -> bool {
@@ -391,6 +494,369 @@ impl OpsTape {
         c.b[1] = x_h;
         c.b[2] = x_sum;
         c.b[3] = out;
+        self.cmds.push(c);
+    }
+
+    /// BF16 decode projection with fused on-the-fly RMSNorm (`gamma` + `norm_sq` from producer).
+    pub fn project_bf16_norm(
+        &mut self,
+        proj: NativeProjection,
+        x_f32: OpsBuf,
+        gamma: OpsBuf,
+        norm_sq: OpsBuf,
+        out: OpsBuf,
+        count: usize,
+        eps: f32,
+    ) {
+        let mut c = Self::blank(OP_PROJECT);
+        c.flags = 2;
+        c.count = count as u32;
+        c.proj = proj;
+        c.b[0] = x_f32;
+        c.b[3] = out;
+        c.b[4] = gamma;
+        c.b[5] = norm_sq;
+        c.p = OpsParamsUnion {
+            norm: OpsNormParams { count: count as u32, dim: 0, has_gamma: 1, has_resid: 0, eps, norm_offset: 0.0 },
+        };
+        self.cmds.push(c);
+    }
+
+    /// Fused multi-projection decode for 1..=8 Affine 4-bit g64 projections with per-projection
+    /// `(proj, x, optional gamma, optional norm_sq, y)`, pre-normed `(x_h, x_sum)` scratch for
+    /// small-batch reuse (`count = 2..=8`), and optional fused `short_conv` + `resid` + `copy` epilogue on proj 0!
+    #[allow(clippy::too_many_arguments)]
+    pub fn project_multi_fused(
+        &mut self,
+        items: &[(NativeProjection, OpsBuf, Option<OpsBuf>, Option<OpsBuf>, OpsBuf)],
+        x_h: OpsBuf,
+        x_sum: OpsBuf,
+        count: usize,
+        norm_eps: f32,
+        conv: Option<(OpsBuf, OpsBuf, Option<OpsBuf>, Option<OpsBuf>, f32)>,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        debug_assert!(items.len() <= 8);
+        let pstart = self.extra_projs.len();
+        let bstart = self.extra_bufs.len();
+        let mut c = Self::blank(OP_PROJECT_MULTI);
+        c.flags = 2; // has_extra_bufs
+        c.count = count as u32;
+        c.aux_u32 = ((pstart as u32) << 8) | (items.len() as u32);
+        c.bytes = bstart as u64;
+        c.b[1] = x_h;
+        c.b[2] = x_sum;
+        for &(proj, x, gamma, nsq, y) in items {
+            self.extra_projs.push(proj);
+            self.extra_bufs.push(x);
+            self.extra_bufs.push(gamma.unwrap_or(OpsBuf::NULL));
+            self.extra_bufs.push(nsq.unwrap_or(OpsBuf::NULL));
+            self.extra_bufs.push(y);
+        }
+        let mut inv_sc = 0.0f32;
+        if let Some((cw, cs, resid, copy_dst, sc)) = conv {
+            c.flags |= 4;
+            c.b[3] = cw;
+            c.b[4] = cs;
+            if let Some(r) = resid {
+                c.flags |= 8;
+                c.b[5] = r;
+            }
+            if let Some((r, cd)) = resid.or(None).zip(copy_dst) {
+                let _ = (r, cd);
+            }
+            if let Some(cd) = copy_dst {
+                c.flags |= 16;
+                c.b[6] = cd;
+            }
+            inv_sc = sc;
+        }
+        c.p = OpsParamsUnion {
+            norm: OpsNormParams { count: count as u32, dim: 0, has_gamma: 0, has_resid: 0, eps: norm_eps, norm_offset: inv_sc },
+        };
+        self.cmds.push(c);
+    }
+
+    /// Fused `o_proj` + static k=4 `short_conv` + optional `resid` add + optional block boundary copy!
+    #[allow(clippy::too_many_arguments)]
+    pub fn project_affine4_conv(
+        &mut self,
+        proj: NativeProjection,
+        x_f32: OpsBuf,
+        out: OpsBuf,
+        conv_w: OpsBuf,
+        conv_state: OpsBuf,
+        resid_for_add: Option<OpsBuf>,
+        copy_src_and_dst: Option<(OpsBuf, OpsBuf)>,
+        inv_scale: f32,
+    ) {
+        let pstart = self.extra_projs.len();
+        let bstart = self.extra_bufs.len();
+        let mut c = Self::blank(OP_PROJECT_MULTI);
+        c.flags = 2 | 4; // has_extra_bufs | has_conv
+        c.count = 1;
+        c.aux_u32 = ((pstart as u32) << 8) | 1;
+        c.bytes = bstart as u64;
+        self.extra_projs.push(proj);
+        self.extra_bufs.push(x_f32);
+        self.extra_bufs.push(OpsBuf::NULL);
+        self.extra_bufs.push(OpsBuf::NULL);
+        self.extra_bufs.push(out);
+        c.b[3] = conv_w;
+        c.b[4] = conv_state;
+        if let Some(r) = resid_for_add {
+            c.flags |= 8;
+            c.b[5] = r;
+        }
+        if let Some((src, dst)) = copy_src_and_dst {
+            c.flags |= 16;
+            c.b[5] = src;
+            c.b[6] = dst;
+        }
+        c.p = OpsParamsUnion {
+            norm: OpsNormParams { count: 1, dim: 0, has_gamma: 0, has_resid: 0, eps: 0.0, norm_offset: inv_scale },
+        };
+        self.cmds.push(c);
+    }
+
+    /// Fused Q + R per-head scale + L2-clip + optional global log-length scaling in ONE dispatch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qr_clip_scale(
+        &mut self,
+        q_buf: OpsBuf,
+        q_scale: OpsBuf,
+        r_buf: OpsBuf,
+        r_scale: OpsBuf,
+        count: usize,
+        nq: usize,
+        q_hd: usize,
+        r_hd: usize,
+        base_pos: usize,
+        q_thresh: f32,
+        r_thresh: f32,
+        log_floor: f32,
+        log_alpha: f32,
+    ) {
+        let mut c = Self::blank(OP_QR_CLIP_SCALE);
+        c.b[0] = q_buf;
+        c.b[1] = q_scale;
+        c.b[2] = r_buf;
+        c.b[3] = r_scale;
+        c.p = OpsParamsUnion {
+            qr_clip: OpsQrClipParams {
+                count: count as u32,
+                nq: nq as u32,
+                q_hd: q_hd as u32,
+                r_hd: r_hd as u32,
+                base_pos: base_pos as u32,
+                q_thresh,
+                r_thresh,
+                log_floor,
+                log_alpha,
+            },
+        };
+        self.cmds.push(c);
+    }
+
+    /// Fused decode (count == 1) K/V static or dynamic k=4 ShortConv + K L2-clip + V RMSNorm + KV cache write.
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_conv_write(
+        &mut self,
+        k_in: OpsBuf,
+        v_in: OpsBuf,
+        k_cache: OpsBuf,
+        v_cache: OpsBuf,
+        k_scales: Option<OpsBuf>,
+        v_scales: Option<OpsBuf>,
+        k_w: OpsBuf,
+        v_w: OpsBuf,
+        k_state: OpsBuf,
+        v_state: OpsBuf,
+        dyn_kw: Option<OpsBuf>,
+        dyn_vw: Option<OpsBuf>,
+        mut params: OpsAttnParams,
+    ) {
+        params.splits = u32::from(dyn_kw.is_some());
+        let mut c = Self::blank(OP_KV_CONV_WRITE);
+        c.b[0] = k_in;
+        c.b[1] = v_in;
+        c.b[2] = k_cache;
+        c.b[3] = v_cache;
+        c.b[4] = k_scales.unwrap_or(OpsBuf::NULL);
+        c.b[5] = v_scales.unwrap_or(OpsBuf::NULL);
+        c.b[6] = k_w;
+        c.b[7] = v_w;
+        c.b[8] = k_state;
+        c.b[9] = v_state;
+        c.b[10] = dyn_kw.unwrap_or(OpsBuf::NULL);
+        c.b[11] = dyn_vw.unwrap_or(OpsBuf::NULL);
+        c.p = OpsParamsUnion { attn: params };
+        self.cmds.push(c);
+    }
+
+    /// Multi-TG decode Block AttentionResidual with optional per-query outputs & fused RMSNorm!
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_residual_norm(
+        &mut self,
+        blocks: OpsBuf,
+        partial: Option<OpsBuf>,
+        queries: OpsBuf,
+        outs: &[OpsBuf],
+        gammas: Option<&[OpsBuf]>,
+        count: usize,
+        dim: usize,
+        n_blocks: usize,
+        normalize_values: bool,
+        pre_normalized: bool,
+        eps: f32,
+        norm_eps: f32,
+    ) {
+        debug_assert!(!outs.is_empty() && outs.len() <= 4);
+        let mut c = Self::blank(OP_ATTN_RESIDUAL);
+        c.flags = 2; // per-query out buffers
+        if gammas.is_some() {
+            c.flags |= 1;
+        }
+        c.bytes = norm_eps.to_bits() as u64;
+        c.b[0] = blocks;
+        c.b[1] = partial.unwrap_or(OpsBuf::NULL);
+        c.b[2] = queries;
+        for (i, &ob) in outs.iter().enumerate() {
+            c.b[3 + i] = ob;
+        }
+        if let Some(gs) = gammas {
+            for (i, &gb) in gs.iter().enumerate() {
+                c.b[7 + i] = gb;
+            }
+        }
+        c.p = OpsParamsUnion {
+            attn_res: OpsAttnResParams {
+                count: count as u32,
+                dim: dim as u32,
+                n_blocks: n_blocks as u32,
+                has_partial: u32::from(partial.is_some()),
+                n_queries: outs.len() as u32,
+                normalize_values: u32::from(normalize_values),
+                pre_normalized: u32::from(pre_normalized),
+                eps,
+            },
+        };
+        self.cmds.push(c);
+    }
+
+    /// Batched single-pass MessagePairNorm + BF16 down_proj for 1..=3 controllers (count = 1..=8).
+    pub fn msg_ctrl_down_batch(
+        &mut self,
+        items: &[(OpsBuf, OpsBuf, NativeProjection, OpsBuf, Option<OpsBuf>)],
+        count: usize,
+        hidden: usize,
+        rank: usize,
+        eps: f32,
+    ) {
+        debug_assert!(!items.is_empty() && items.len() <= 3);
+        let pstart = self.extra_projs.len();
+        let mut c = Self::blank(OP_MSG_CTRL_DOWN_BATCH);
+        c.count = count as u32;
+        c.aux_u32 = ((pstart as u32) << 8) | (items.len() as u32);
+        for (k, &(x, msg, down, hid, nsq)) in items.iter().enumerate() {
+            c.b[k] = x;
+            c.b[3 + k] = msg;
+            c.b[6 + k] = hid;
+            c.b[9 + k] = nsq.unwrap_or(OpsBuf::NULL);
+            self.extra_projs.push(down);
+        }
+        c.p = OpsParamsUnion {
+            norm: OpsNormParams { count: rank as u32, dim: hidden as u32, has_gamma: 0, has_resid: 0, eps, norm_offset: 0.0 },
+        };
+        self.cmds.push(c);
+    }
+
+    /// Batched MessageController forget+gain BF16 proj + gate apply + atomic norm_sq for 1..=3 controllers (count = 1..=8).
+    pub fn msg_gate_batch(
+        &mut self,
+        items: &[(OpsBuf, OpsBuf, OpsBuf, NativeProjection, NativeProjection, OpsBuf, Option<OpsBuf>)],
+        count: usize,
+        hidden: usize,
+        rank: usize,
+    ) {
+        debug_assert!(!items.is_empty() && items.len() <= 3);
+        let pstart = self.extra_projs.len();
+        let bstart = self.extra_bufs.len();
+        let mut c = Self::blank(OP_MSG_GATE_BATCH);
+        c.count = count as u32;
+        c.aux_u32 = ((pstart as u32) << 8) | (items.len() as u32);
+        c.bytes = bstart as u64;
+        for (k, &(x, msg, hid, forget, gain, out, nsq)) in items.iter().enumerate() {
+            c.b[k] = x;
+            c.b[3 + k] = msg;
+            c.b[6 + k] = hid;
+            c.b[9 + k] = out;
+            self.extra_projs.push(forget);
+            self.extra_projs.push(gain);
+            self.extra_bufs.push(nsq.unwrap_or(OpsBuf::NULL));
+        }
+        c.p = OpsParamsUnion {
+            norm: OpsNormParams { count: rank as u32, dim: hidden as u32, has_gamma: 0, has_resid: 0, eps: 0.0, norm_offset: 0.0 },
+        };
+        self.cmds.push(c);
+    }
+
+    /// Fused decode MoE run with optional on-the-fly RMSNorm (`gamma` + `norm_sq`),
+    /// optional fused sigmoid top-K router (`route_logits` + `bias` + `route_scale`), and
+    /// optional fused static k=4 `mlp_sconv` + residual add epilogue!
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_run_decode_fused(
+        &mut self,
+        x: OpsBuf,
+        top_ids: OpsBuf,
+        top_wts: OpsBuf,
+        planes: OpsBuf,
+        mid: OpsBuf,
+        out: OpsBuf,
+        norm: Option<(OpsBuf, OpsBuf, f32)>,
+        route: Option<(OpsBuf, Option<OpsBuf>, f32)>,
+        conv: Option<(OpsBuf, OpsBuf, Option<OpsBuf>, f32)>,
+        mut params: OpsMoeParams,
+    ) {
+        let mut c = Self::blank(OP_MOE_RUN);
+        c.aux_u32 = 0;
+        c.b[0] = x;
+        c.b[1] = top_ids;
+        c.b[2] = top_wts;
+        c.b[3] = planes;
+        c.b[4] = mid;
+        c.b[6] = out;
+        params.fuse_flags = 0;
+        if let Some((gamma, nsq, eps)) = norm {
+            params.fuse_flags |= 1;
+            params.norm_eps = eps;
+            c.b[5] = gamma;
+            c.b[7] = nsq;
+        }
+        if let Some((rlogits, rbias, rscale)) = route {
+            let bstart = self.extra_bufs.len();
+            self.extra_bufs.push(rlogits);
+            self.extra_bufs.push(rbias.unwrap_or(OpsBuf::NULL));
+            c.bytes = bstart as u64;
+            params.fuse_flags |= 8;
+            if rbias.is_some() {
+                params.fuse_flags |= 16;
+            }
+            params.pad0 = rscale.to_bits();
+        }
+        if let Some((cw, cs, resid, inv_sc)) = conv {
+            params.fuse_flags |= 2;
+            params.conv_inv_scale = inv_sc;
+            c.b[8] = cw;
+            c.b[9] = cs;
+            if let Some(r) = resid {
+                params.fuse_flags |= 4;
+                c.b[10] = r;
+            }
+        }
+        c.p = OpsParamsUnion { moe: params };
         self.cmds.push(c);
     }
 
@@ -475,12 +941,29 @@ impl OpsTape {
         channels: usize,
         inv_scale: f32,
     ) {
+        self.short_conv_with_hist(x, weight, state, resid, out, None, count, channels, inv_scale);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn short_conv_with_hist(
+        &mut self,
+        x: OpsBuf,
+        weight: OpsBuf,
+        state: OpsBuf,
+        resid: Option<OpsBuf>,
+        out: OpsBuf,
+        hist: Option<OpsBuf>,
+        count: usize,
+        channels: usize,
+        inv_scale: f32,
+    ) {
         let mut c = Self::blank(OP_SHORT_CONV);
         c.b[0] = x;
         c.b[1] = weight;
         c.b[2] = state;
         c.b[3] = resid.unwrap_or(OpsBuf::NULL);
         c.b[4] = out;
+        c.b[5] = hist.unwrap_or(OpsBuf::NULL);
         c.p = OpsParamsUnion {
             conv: OpsConvParams {
                 count: count as u32,
@@ -488,6 +971,7 @@ impl OpsTape {
                 n_heads: 1,
                 has_resid: u32::from(resid.is_some()),
                 inv_scale,
+                save_hist: u32::from(hist.is_some()),
             },
         };
         self.cmds.push(c);
@@ -505,12 +989,30 @@ impl OpsTape {
         n_heads: usize,
         inv_scale: f32,
     ) {
+        self.dyn_short_conv_with_hist(x, static_w, dyn_w, state, out, None, count, channels, n_heads, inv_scale);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dyn_short_conv_with_hist(
+        &mut self,
+        x: OpsBuf,
+        static_w: OpsBuf,
+        dyn_w: OpsBuf,
+        state: OpsBuf,
+        out: OpsBuf,
+        hist: Option<OpsBuf>,
+        count: usize,
+        channels: usize,
+        n_heads: usize,
+        inv_scale: f32,
+    ) {
         let mut c = Self::blank(OP_DYN_SHORT_CONV);
         c.b[0] = x;
         c.b[1] = static_w;
         c.b[2] = dyn_w;
         c.b[3] = state;
         c.b[4] = out;
+        c.b[5] = hist.unwrap_or(OpsBuf::NULL);
         c.p = OpsParamsUnion {
             conv: OpsConvParams {
                 count: count as u32,
@@ -518,6 +1020,7 @@ impl OpsTape {
                 n_heads: n_heads as u32,
                 has_resid: 0,
                 inv_scale,
+                save_hist: u32::from(hist.is_some()),
             },
         };
         self.cmds.push(c);
@@ -750,6 +1253,66 @@ impl OpsTape {
         self.cmds.push(c);
     }
 
+    /// Grouped small-batch MoE (`count = 2..=8`) with pre-converted FP16 `x_h`, optional fused
+    /// deterministic RMSNorm (`gamma`), FP32 `slot_out` butterfly combine, and optional fused
+    /// static k=4 `short_conv` + `resid` + `conv_hist` save (bit-exact with `count == 1`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_run_grouped_small(
+        &mut self,
+        x: OpsBuf,
+        x_h: OpsBuf,
+        norm: Option<(OpsBuf, f32)>,
+        conv: Option<(OpsBuf, OpsBuf, Option<OpsBuf>, Option<OpsBuf>, f32)>,
+        top_ids: OpsBuf,
+        top_wts: OpsBuf,
+        planes: OpsBuf,
+        mid: OpsBuf,
+        slot_out: OpsBuf,
+        out: OpsBuf,
+        sorted_slots: OpsBuf,
+        buckets: OpsBuf,
+        bucket_meta: Option<OpsBuf>,
+        grid_buckets: usize,
+        mut params: OpsMoeParams,
+    ) {
+        let mut c = Self::blank(OP_MOE_RUN);
+        c.aux_u32 = grid_buckets as u32;
+        c.b[0] = x;
+        c.b[1] = top_ids;
+        c.b[2] = top_wts;
+        c.b[3] = planes;
+        c.b[4] = mid;
+        c.b[5] = slot_out;
+        c.b[6] = out;
+        c.b[7] = sorted_slots;
+        c.b[8] = buckets;
+        c.b[9] = bucket_meta.unwrap_or(OpsBuf::NULL);
+        c.b[10] = x_h;
+        if let Some((gamma, eps)) = norm {
+            params.fuse_flags |= 1;
+            params.norm_eps = eps;
+            c.b[11] = gamma;
+        }
+        if let Some((cw, cs, resid, hist, inv_sc)) = conv {
+            let bstart = self.extra_bufs.len();
+            self.extra_bufs.push(cw);
+            self.extra_bufs.push(cs);
+            self.extra_bufs.push(resid.unwrap_or(OpsBuf::NULL));
+            self.extra_bufs.push(hist.unwrap_or(OpsBuf::NULL));
+            c.bytes = bstart as u64;
+            params.fuse_flags |= 2;
+            params.conv_inv_scale = inv_sc;
+            if resid.is_some() {
+                params.fuse_flags |= 4;
+            }
+            if hist.is_some() {
+                params.fuse_flags |= 256;
+            }
+        }
+        c.p = OpsParamsUnion { moe: params };
+        self.cmds.push(c);
+    }
+
     pub fn copy_buf(&mut self, src: OpsBuf, dst: OpsBuf, bytes: usize) {
         if bytes == 0 {
             return;
@@ -813,6 +1376,216 @@ impl OpsTape {
         self.cmds.push(c);
     }
 
+    /// Weighted tap mixture + weighted RMSNorm over `[n_taps, tap_stride_rows, dim]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mix_rms_norm(
+        &mut self,
+        taps: OpsBuf,
+        gamma: OpsBuf,
+        out: OpsBuf,
+        count: usize,
+        dim: usize,
+        n_taps: usize,
+        tap_stride_rows: usize,
+        alphas: [f32; 4],
+        eps: f32,
+    ) {
+        let mut c = Self::blank(OP_MIX_RMS_NORM);
+        c.b[0] = taps;
+        c.b[1] = gamma;
+        c.b[2] = out;
+        c.p = OpsParamsUnion {
+            mix_norm: OpsMixNormParams {
+                count: count as u32,
+                dim: dim as u32,
+                n_taps: n_taps as u32,
+                tap_stride_rows: tap_stride_rows as u32,
+                eps,
+                alphas,
+            },
+        };
+        self.cmds.push(c);
+    }
+
+    /// In-place per-head RMSNorm + NeoX half-split RoPE.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qk_norm_rope(
+        &mut self,
+        buf: OpsBuf,
+        gamma: Option<OpsBuf>,
+        count: usize,
+        n_heads: usize,
+        head_dim: usize,
+        base_pos: usize,
+        eps: f32,
+        rope_theta: f32,
+    ) {
+        let mut c = Self::blank(OP_QK_NORM_ROPE);
+        c.b[0] = buf;
+        c.b[1] = gamma.unwrap_or(OpsBuf::NULL);
+        c.p = OpsParamsUnion {
+            qk_rope: OpsQkRopeParams {
+                count: count as u32,
+                n_heads: n_heads as u32,
+                head_dim: head_dim as u32,
+                base_pos: base_pos as u32,
+                has_norm: u32::from(gamma.is_some()),
+                eps,
+                rope_theta,
+                pad0: 0,
+            },
+        };
+        self.cmds.push(c);
+    }
+
+    /// Vectorized `silu(gate) * up` (`total_elems` must be a multiple of 4).
+    pub fn swiglu_mul(&mut self, gate: OpsBuf, up: OpsBuf, out: OpsBuf, total_elems: usize) {
+        let mut c = Self::blank(OP_SWIGLU_MUL);
+        c.count = (total_elems >> 2) as u32;
+        c.b[0] = gate;
+        c.b[1] = up;
+        c.b[2] = out;
+        self.cmds.push(c);
+    }
+
+    /// Vectorized in-place residual add `dst += src` (`total_elems` must be a multiple of 4).
+    pub fn add_resid(&mut self, dst: OpsBuf, src: OpsBuf, total_elems: usize) {
+        let mut c = Self::blank(OP_ADD_RESID);
+        c.count = (total_elems >> 2) as u32;
+        c.b[0] = dst;
+        c.b[1] = src;
+        self.cmds.push(c);
+    }
+
+    /// Save (`mode=0`) or restore (`mode=1`) ShortConv / DynShortConv rolling `[3, channels]` history.
+    pub fn conv_hist(
+        &mut self,
+        state: OpsBuf,
+        x: Option<OpsBuf>,
+        hist: OpsBuf,
+        count: usize,
+        channels: usize,
+        restore: bool,
+    ) {
+        let mut c = Self::blank(OP_CONV_HIST);
+        c.b[0] = state;
+        c.b[1] = x.unwrap_or(OpsBuf::NULL);
+        c.b[2] = hist;
+        c.p = OpsParamsUnion {
+            conv_hist: OpsConvHistParams {
+                count: count as u32,
+                channels: channels as u32,
+                mode: u32::from(restore),
+                pad0: 0,
+            },
+        };
+        self.cmds.push(c);
+    }
+
+    /// Batched LM Head for M = 1..=8 tokens (reads 260 MB weights ONCE!):
+    /// `write_f16 == false`: fused greedy argmax per token (`win_ids[M, tiles]`, `win_vals[M, tiles]`).
+    /// `write_f16 == true`: writes FP16 `logits_f16[M, unpadded_vocab]` for DSpark Markov refinement.
+    #[allow(clippy::too_many_arguments)]
+    pub fn lm_head_batch(
+        &mut self,
+        proj: NativeProjection,
+        x_f32: OpsBuf,
+        x_h: OpsBuf,
+        x_sum: OpsBuf,
+        win_ids: Option<OpsBuf>,
+        win_vals: Option<OpsBuf>,
+        logits_f16: Option<OpsBuf>,
+        logits_fallback: OpsBuf,
+        count: usize,
+        cols: usize,
+        vocab: usize,
+        unpadded_vocab: usize,
+        write_f16: bool,
+        softcap: f32,
+        n_tiles_stride: usize,
+    ) {
+        let mut c = Self::blank(OP_LM_HEAD_BATCH);
+        c.proj = proj;
+        c.b[0] = x_f32;
+        c.b[1] = x_h;
+        c.b[2] = x_sum;
+        c.b[3] = win_ids.unwrap_or(OpsBuf::NULL);
+        c.b[4] = win_vals.unwrap_or(OpsBuf::NULL);
+        c.b[5] = logits_f16.unwrap_or(OpsBuf::NULL);
+        c.b[6] = logits_fallback;
+        c.p = OpsParamsUnion {
+            batch_head: OpsBatchHeadParams {
+                count: count as u32,
+                cols: cols as u32,
+                vocab: vocab as u32,
+                unpadded_vocab: unpadded_vocab as u32,
+                write_f16: u32::from(write_f16),
+                softcap,
+                n_tiles: n_tiles_stride as u32,
+                pad0: 0,
+            },
+        };
+        self.cmds.push(c);
+    }
+
+    /// One sequential DSpark `rnn_hidden` Markov step + folded INT8 head bias + GPU argmax -> `tok_seq[step+1]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dspark_step(
+        &mut self,
+        state_in: OpsBuf,
+        tok_seq: OpsBuf,
+        markov_w1: OpsBuf,
+        draft_h: OpsBuf,
+        f_rnn: OpsBuf,
+        rnn_w: OpsBuf,
+        rnn_b: OpsBuf,
+        state_out: OpsBuf,
+        latent_out: OpsBuf,
+        base_logits_f16: OpsBuf,
+        fold_w_i8: OpsBuf,
+        fold_scale: OpsBuf,
+        fold_bias: OpsBuf,
+        win_ids: OpsBuf,
+        win_vals: OpsBuf,
+        step: usize,
+        rank: usize,
+        hidden: usize,
+        unpadded_vocab: usize,
+        softcap: f32,
+    ) {
+        let bstart = self.extra_bufs.len();
+        self.extra_bufs.push(base_logits_f16);
+        self.extra_bufs.push(fold_w_i8);
+        self.extra_bufs.push(fold_scale);
+        self.extra_bufs.push(fold_bias);
+        self.extra_bufs.push(win_ids);
+        self.extra_bufs.push(win_vals);
+        let mut c = Self::blank(OP_DSPARK_STEP);
+        c.bytes = bstart as u64;
+        c.b[0] = state_in;
+        c.b[1] = tok_seq;
+        c.b[2] = markov_w1;
+        c.b[3] = draft_h;
+        c.b[4] = f_rnn;
+        c.b[5] = rnn_w;
+        c.b[6] = rnn_b;
+        c.b[7] = state_out;
+        c.b[8] = latent_out;
+        c.p = OpsParamsUnion {
+            dspark: OpsDsparkStepParams {
+                step: step as u32,
+                rank: rank as u32,
+                hidden: hidden as u32,
+                unpadded_vocab: unpadded_vocab as u32,
+                n_tiles: ((unpadded_vocab + 511) / 512) as u32,
+                softcap,
+                pad0: 0,
+                pad1: 0,
+            },
+        };
+        self.cmds.push(c);
+    }
+
     /// Execute the recorded tape inside ONE Metal command buffer (1 GPU wait total).
     pub fn execute(&self, gpu: &Linear, slabs: &[*mut c_void]) -> Result<(), String> {
         if self.cmds.is_empty() {
@@ -826,6 +1599,8 @@ impl OpsTape {
                 self.cmds.len(),
                 if self.extra_projs.is_empty() { ptr::null() } else { self.extra_projs.as_ptr() },
                 self.extra_projs.len(),
+                if self.extra_bufs.is_empty() { ptr::null() } else { self.extra_bufs.as_ptr() },
+                self.extra_bufs.len(),
                 if slabs.is_empty() { ptr::null() } else { slabs.as_ptr() },
                 slabs.len(),
                 err.as_mut_ptr().cast(),
@@ -1345,7 +2120,8 @@ mod tests {
         let moe_p = OpsMoeParams {
             count: count as u32, top_k: top_k as u32, hidden: hidden as u32, inter: inter as u32,
             fmt: 0, act_mode: 1, gate_cap, up_cap,
-            n_experts: n_experts as u32, fixed_buckets: 0, tile_m: 0, pad_m: 0,
+            n_experts: n_experts as u32, fixed_buckets: 0, tile_m: 0,
+            fuse_flags: 0, norm_eps: 0.0, conv_inv_scale: 0.0, pad0: 0, pad1: 0,
         };
 
         // 1) Route + ungrouped decode MoE path (uses ops_moe_down_combine_par)
@@ -1366,7 +2142,7 @@ mod tests {
         let mut sorted = Vec::new();
         let mut buckets = Vec::new();
         build_moe_buckets(top_ids, n_experts, &mut sorted, &mut buckets);
-        let mut ss_b = OpsBuffer::new(&gpu, sorted.len() * 4, true).unwrap();
+        let mut ss_b = OpsBuffer::new(&gpu, sorted.len() * 8, true).unwrap();
         ss_b.as_mut_slice::<u32>(sorted.len()).copy_from_slice(&sorted);
         let mut bk_b = OpsBuffer::new(&gpu, (count * top_k).max(buckets.len()) * std::mem::size_of::<OpsMoeBucket>(), true).unwrap();
         bk_b.as_mut_slice::<OpsMoeBucket>(buckets.len()).copy_from_slice(&buckets);

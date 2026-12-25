@@ -106,6 +106,9 @@ pub struct Checkpoint {
     entry_names: Vec<String>,
     aux_buffers: RefCell<HashMap<String, Rc<Packed>>>,
     qwen4_template: RefCell<Option<Rc<crate::qwen4::Qwen4Template>>>,
+    mtp_path: Option<PathBuf>,
+    dspark_format: QuantFormat,
+    dspark_model: RefCell<Option<Rc<crate::dspark::DsparkModel>>>,
     prism: Option<Prism>,
     gpu: OnceCell<Linear>,
 }
@@ -272,8 +275,16 @@ impl Checkpoint {
             None => &[],
         }.iter().map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or("invalid eos_token_id"))
             .collect::<Result<Vec<_>, _>>()?;
+        let auto_mtp = config
+            .get("mtp_config")
+            .is_some_and(Value::is_object)
+            .then(|| crate::dspark::resolve_mtp_file(dir))
+            .flatten();
         Ok(Self { dir: dir.to_path_buf(), config, eos, entries, entry_index, entry_names, aux_buffers: RefCell::new(HashMap::new()),
             qwen4_template: RefCell::new(None),
+            mtp_path: auto_mtp,
+            dspark_format: QuantFormat::MxFp8,
+            dspark_model: RefCell::new(None),
             mmap_metal: RefCell::new(HashMap::new()),
             shards, sources, prefetched_pages: RefCell::new(Vec::new()), experts: None, prism, gpu: OnceCell::new(),
             shared_budget: 0, shared_used: Cell::new(0),
@@ -308,6 +319,7 @@ impl Checkpoint {
                 entry.quant_meta.take();
             }
             *self.qwen4_template.borrow_mut() = None;
+            *self.dspark_model.borrow_mut() = None;
             self.shared_used.set(0);
             self.shared_generation = self.shared_generation.wrapping_add(1);
             self.target_quant = fmt;
@@ -326,6 +338,7 @@ impl Checkpoint {
                 entry.quant_meta.take();
             }
             *self.qwen4_template.borrow_mut() = None;
+            *self.dspark_model.borrow_mut() = None;
             self.shared_used.set(0);
             self.shared_generation = self.shared_generation.wrapping_add(1);
             self.quant_lm_head = enabled;
@@ -366,6 +379,7 @@ impl Checkpoint {
             self.aux_buffers.borrow_mut().clear();
         }
         *self.qwen4_template.borrow_mut() = None;
+        *self.dspark_model.borrow_mut() = None;
         self.shared_budget = bytes;
         self.shared_used.set(0);
         self.shared_generation = self.shared_generation.wrapping_add(1);
@@ -1844,6 +1858,18 @@ impl Checkpoint {
         cursor.0 < planes.len()
     }
 
+    /// Synchronously pre-warm all stacked MoE expert planes when the entire set
+    /// fits within the configured slabbed expert cache budget (no-op otherwise).
+    pub fn prewarm_experts(&self) -> usize {
+        let planes = self.prewarmable_expert_planes();
+        if planes.is_empty() {
+            return 0;
+        }
+        let mut cursor = (0usize, 0usize);
+        while self.prewarm_expert_step(&planes, &mut cursor, 128) {}
+        planes.len()
+    }
+
     pub(crate) fn expert_plane_bytes(&self, base: &str) -> Result<u32, String> {
         let (_, m) = self.matrix(base, Some(0))?;
         let mut total = m.data.len();
@@ -2014,8 +2040,70 @@ impl Checkpoint {
         self.qwen4_mtp_prefix().is_some()
     }
 
+    /// True if this checkpoint is an Inkling-2 model carrying `mtp_config` in `config.json`.
+    pub fn is_inkling2_mtp_target(&self) -> bool {
+        self.text()
+            .get("model_type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.starts_with("inkling2"))
+            && self.config.get("mtp_config").is_some_and(Value::is_object)
+    }
+
+    /// Attach a standalone `mtp.safetensors` file (or directory containing it) for Inkling-2 DSpark/MTP.
+    pub fn set_mtp_path(&mut self, path: &Path, fmt: QuantFormat) -> Result<(), String> {
+        if !self.is_inkling2_mtp_target() {
+            return Err("checkpoint does not declare Inkling-2 mtp_config".into());
+        }
+        let resolved = crate::dspark::resolve_mtp_file(path)
+            .ok_or_else(|| format!("mtp.safetensors not found at {}", path.display()))?;
+        self.mtp_path = Some(resolved);
+        self.dspark_format = fmt;
+        *self.dspark_model.borrow_mut() = None;
+        Ok(())
+    }
+
+    pub fn has_inkling2_mtp(&self) -> bool {
+        self.is_inkling2_mtp_target() && self.mtp_path.is_some()
+    }
+
+    pub fn dspark_format(&self) -> QuantFormat {
+        self.dspark_format
+    }
+
+    /// Recommended default MTP draft depth (`4` for Inkling-2 MoE DSpark where 5-token verify
+    /// maximizes tok/s across active experts, `3` for Mistral5/Qwen4; override with `--lookahead`).
+    pub fn default_mtp_lookahead(&self) -> usize {
+        if self.has_inkling2_mtp() {
+            let bs = self
+                .config
+                .get("mtp_config")
+                .and_then(|m| m.get("block_size"))
+                .and_then(Value::as_u64)
+                .unwrap_or(8) as usize;
+            bs.saturating_sub(1).clamp(1, 4)
+        } else if self.has_mistral5_mtp() || self.has_qwen4_mtp() {
+            3
+        } else {
+            0
+        }
+    }
+
+    pub(crate) fn dspark_model(&self) -> Result<Rc<crate::dspark::DsparkModel>, String> {
+        if let Some(existing) = self.dspark_model.borrow().as_ref() {
+            return Ok(Rc::clone(existing));
+        }
+        let path = self
+            .mtp_path
+            .as_ref()
+            .ok_or_else(|| "inkling2 MTP weights not attached (pass --draft <mtp.safetensors>)".to_owned())?;
+        // SAFETY: caller upholds checkpoint & mtp.safetensors immutability contract.
+        let model = Rc::new(unsafe { crate::dspark::DsparkModel::open(path, self, self.dspark_format)? });
+        *self.dspark_model.borrow_mut() = Some(Rc::clone(&model));
+        Ok(model)
+    }
+
     pub fn has_builtin_mtp(&self) -> bool {
-        self.has_mistral5_mtp() || self.has_qwen4_mtp()
+        self.has_mistral5_mtp() || self.has_qwen4_mtp() || self.has_inkling2_mtp()
     }
 
     pub(crate) fn linears<const N: usize>(
