@@ -1842,13 +1842,13 @@ inline void quant_hybrid_load_tile(device const uchar *W, device const uchar *S_
             dst4[3] = quant_decode_u4_u16(pk.w) * sc + bi;
         } else {
             uint G = K >> 6;
-            device const uchar4 *src4 = reinterpret_cast<device const uchar4 *>(W + ulong(row_g) * K + k + chunk * 16);
+            uint4 raw = *reinterpret_cast<device const uint4 *>(W + ulong(row_g) * K + uint(k) + chunk * 16u);
             half sc = half(reinterpret_cast<device const bfloat *>(S_raw)[ulong(row_g) * G + (uint(k) >> 6)]);
             half bi = half(reinterpret_cast<device const bfloat *>(B_raw)[ulong(row_g) * G + (uint(k) >> 6)]);
-            dst4[0] = half4(src4[0]) * sc + bi;
-            dst4[1] = half4(src4[1]) * sc + bi;
-            dst4[2] = half4(src4[2]) * sc + bi;
-            dst4[3] = half4(src4[3]) * sc + bi;
+            dst4[0] = half4(as_type<uchar4>(raw.x)) * sc + bi;
+            dst4[1] = half4(as_type<uchar4>(raw.y)) * sc + bi;
+            dst4[2] = half4(as_type<uchar4>(raw.z)) * sc + bi;
+            dst4[3] = half4(as_type<uchar4>(raw.w)) * sc + bi;
         }
     }
 }
@@ -1946,6 +1946,74 @@ kernel void quant_nax_int8_g64_hyb_16x64(device half *A [[buffer(0)]], device co
                                          uint3 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     threadgroup half W_tg[2][64 * 64];
     quant_nax_hybrid_impl<2, 16>(A, W, S, B, C, p, W_tg, tgid, tid);
+}
+// High-occupancy BM=16, BN=32, BK=64 INT8 Affine g64 NAX (8 KiB double-buffered TG mem,
+// single-pass 16-byte uint4 coalesced loads, 2x TG count for medium-N batched decode).
+inline void quant_hybrid_load_tile_u8_32(device const uchar *W, device const uchar *S_raw, device const uchar *B_raw,
+                                         threadgroup half *W_tg, int n0, int k, uint N, uint K, uint tid) {
+    constexpr int BK = 64;
+    uint r_local = tid >> 2;  // 0..31
+    uint chunk   = tid & 3u;  // 0..3 (16 contiguous bytes)
+    uint row_g = min(uint(n0) + r_local, N - 1u);
+    uint G = K >> 6;
+    uint4 raw = *reinterpret_cast<device const uint4 *>(W + ulong(row_g) * K + uint(k) + chunk * 16u);
+    half sc = half(reinterpret_cast<device const bfloat *>(S_raw)[ulong(row_g) * G + (uint(k) >> 6)]);
+    half bi = half(reinterpret_cast<device const bfloat *>(B_raw)[ulong(row_g) * G + (uint(k) >> 6)]);
+    threadgroup half4 *dst4 = reinterpret_cast<threadgroup half4 *>(W_tg + r_local * BK + chunk * 16u);
+    dst4[0] = half4(as_type<uchar4>(raw.x)) * sc + bi;
+    dst4[1] = half4(as_type<uchar4>(raw.y)) * sc + bi;
+    dst4[2] = half4(as_type<uchar4>(raw.z)) * sc + bi;
+    dst4[3] = half4(as_type<uchar4>(raw.w)) * sc + bi;
+}
+kernel void quant_nax_int8_g64_hyb_16x32(device half *A [[buffer(0)]], device const uchar *W [[buffer(1)]],
+                                         device const uchar *S [[buffer(2)]], device const uchar *B [[buffer(3)]],
+                                         device float *C [[buffer(4)]], constant QuantMatParams &p [[buffer(5)]],
+                                         uint3 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    constexpr int BM = 16, BN = 32, BK = 64;
+    threadgroup half W_tg[2][BN * BK];
+    int m0 = int(tgid.y) * BM, n0 = int(tgid.x) * BN;
+    int m_rem = min(BM, int(p.M) - m0), n_rem = min(BN, int(p.N) - n0);
+    if (m_rem <= 0 || n_rem <= 0) return;
+    int K = int(p.K), N = int(p.N);
+    int splits = max(1, int(p.splits));
+    int k_chunk = K / splits;
+    int k0 = int(tgid.z) * k_chunk;
+    int k_end = k0 + k_chunk;
+
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        BM, BN, BK, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
+    auto tA_proto = tensor<device half, dextents<int, 2>, tensor_inline>(A, dextents<int, 2>(BK, m_rem), array<int, 2>{1, K});
+    auto tW0 = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(W_tg[0], dextents<int, 2>(BK, BN));
+    auto tW1 = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(W_tg[1], dextents<int, 2>(BK, BN));
+    auto cT = op.template get_destination_cooperative_tensor<decltype(tA_proto), decltype(tW0), float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) cT[i] = 0.0f;
+    }
+
+    quant_hybrid_load_tile_u8_32(W, S, B, W_tg[0], n0, k0, p.N, p.K, tid);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int buf = 0;
+    for (int k = k0; k < k_end; k += BK) {
+        auto tA = tensor<device half, dextents<int, 2>, tensor_inline>(
+            A + ulong(m0) * K + k, dextents<int, 2>(BK, m_rem), array<int, 2>{1, K});
+        if (buf == 0) op.run(tA, tW0, cT);
+        else          op.run(tA, tW1, cT);
+        int next_k = k + BK;
+        if (next_k < k_end) {
+            quant_hybrid_load_tile_u8_32(W, S, B, W_tg[buf ^ 1], n0, next_k, p.N, p.K, tid);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            buf ^= 1;
+        }
+    }
+
+    device float *dst = C + ulong(tgid.z) * p.M * N;
+    auto tC = tensor<device float, dextents<int, 2>, tensor_inline>(
+        dst + ulong(m0) * N + n0, dextents<int, 2>(n_rem, m_rem), array<int, 2>{1, N});
+    cT.store(tC);
 }
 kernel void quant_nax_int8_g64_hyb_64x64(device half *A [[buffer(0)]], device const uchar *W [[buffer(1)]],
                                          device const uchar *S [[buffer(2)]], device const uchar *B [[buffer(3)]],
