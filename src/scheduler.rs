@@ -1218,6 +1218,21 @@ impl<'a> Scheduler<'a> {
             }
             if batch_mtp {
                 if !mtp_pending.is_empty() {
+                    // Synchronize batch MTP step count: a lone sequence requesting step 3 forces
+                    // emlx_mistral5_mtp_chain_batch to run an entire extra MTP layer + Q2 lm_head
+                    // step (+1.2ms) plus extra target verify work (+1.4ms) for ~0.25 expected tokens.
+                    // Only pay the extra step when at least half the batch justifies it.
+                    if mtp_pending.len() >= 2 {
+                        let max_req = mtp_pending.iter().map(|(_, _, _, c)| *c).max().unwrap_or(0);
+                        if max_req >= 3 {
+                            let want_high = mtp_pending.iter().filter(|(_, _, _, c)| *c >= max_req).count();
+                            if want_high * 2 < mtp_pending.len() {
+                                for item in &mut mtp_pending {
+                                    item.3 = item.3.min(max_req - 1);
+                                }
+                            }
+                        }
+                    }
                     let mut taken: Vec<(usize, u64, Decoder, u32, usize)> = Vec::with_capacity(mtp_pending.len());
                     for (slot, handle, anchor, eff_cap) in mtp_pending {
                         let dec = self.sequences.get_mut(&handle)
