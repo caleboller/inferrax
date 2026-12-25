@@ -222,18 +222,66 @@ impl QuantFormat {
             ));
         }
         let (data_bytes, scales_bytes, biases_bytes) = match self {
-            Self::Fp16 | Self::Bf16 => (rows * cols * 2, 0, 0),
-            Self::Int8Affine => (rows * cols, rows * (cols / 64) * 2, rows * (cols / 64) * 2),
-            Self::Int8Row | Self::NvFp8 => (rows * cols, rows * 4, 0),
-            Self::MxInt8 | Self::MxFp8 => (rows * cols, rows * (cols / 32), 0),
-            Self::Int4Affine => (rows * (cols / 2), rows * (cols / 64) * 2, rows * (cols / 64) * 2),
-            Self::MxInt4 | Self::MxFp4 => (rows * (cols / 2), rows * (cols / 32), 0),
-            Self::NvFp4 => (rows * (cols / 2), rows * (cols / 16), 0),
-            Self::Int4Row => (rows * (cols / 2), rows * 4, 0),
+            Self::Fp16 | Self::Bf16 => (
+                rows.checked_mul(cols)
+                    .and_then(|n| n.checked_mul(2))
+                    .ok_or("quantized matrix byte size overflow")?,
+                0,
+                0,
+            ),
+            Self::Int8Affine => (
+                rows.checked_mul(cols).ok_or("quantized matrix byte size overflow")?,
+                rows.checked_mul(cols / 64)
+                    .and_then(|n| n.checked_mul(2))
+                    .ok_or("quantized scales byte size overflow")?,
+                rows.checked_mul(cols / 64)
+                    .and_then(|n| n.checked_mul(2))
+                    .ok_or("quantized biases byte size overflow")?,
+            ),
+            Self::Int8Row | Self::NvFp8 => (
+                rows.checked_mul(cols).ok_or("quantized matrix byte size overflow")?,
+                rows.checked_mul(4).ok_or("quantized scales byte size overflow")?,
+                0,
+            ),
+            Self::MxInt8 | Self::MxFp8 => (
+                rows.checked_mul(cols).ok_or("quantized matrix byte size overflow")?,
+                rows.checked_mul(cols / 32).ok_or("quantized scales byte size overflow")?,
+                0,
+            ),
+            Self::Int4Affine => (
+                rows.checked_mul(cols / 2).ok_or("quantized matrix byte size overflow")?,
+                rows.checked_mul(cols / 64)
+                    .and_then(|n| n.checked_mul(2))
+                    .ok_or("quantized scales byte size overflow")?,
+                rows.checked_mul(cols / 64)
+                    .and_then(|n| n.checked_mul(2))
+                    .ok_or("quantized biases byte size overflow")?,
+            ),
+            Self::MxInt4 | Self::MxFp4 => (
+                rows.checked_mul(cols / 2).ok_or("quantized matrix byte size overflow")?,
+                rows.checked_mul(cols / 32).ok_or("quantized scales byte size overflow")?,
+                0,
+            ),
+            Self::NvFp4 => (
+                rows.checked_mul(cols / 2).ok_or("quantized matrix byte size overflow")?,
+                rows.checked_mul(cols / 16).ok_or("quantized scales byte size overflow")?,
+                0,
+            ),
+            Self::Int4Row => (
+                rows.checked_mul(cols / 2).ok_or("quantized matrix byte size overflow")?,
+                rows.checked_mul(4).ok_or("quantized scales byte size overflow")?,
+                0,
+            ),
         };
-        let scales_offset = align256(data_bytes);
-        let biases_offset = scales_offset + if scales_bytes > 0 { align256(scales_bytes) } else { 0 };
-        let total_bytes = biases_offset + if biases_bytes > 0 { align256(biases_bytes) } else { 0 };
+        let scales_offset = align256_checked(data_bytes)?;
+        let scales_aligned = if scales_bytes > 0 { align256_checked(scales_bytes)? } else { 0 };
+        let biases_offset = scales_offset
+            .checked_add(scales_aligned)
+            .ok_or("quantized layout offset overflow")?;
+        let biases_aligned = if biases_bytes > 0 { align256_checked(biases_bytes)? } else { 0 };
+        let total_bytes = biases_offset
+            .checked_add(biases_aligned)
+            .ok_or("quantized layout total size overflow")?;
         Ok(QuantLayout {
             data_bytes,
             scales_offset,
@@ -246,8 +294,10 @@ impl QuantFormat {
 }
 
 #[inline]
-const fn align256(n: usize) -> usize {
-    (n + 255) & !255
+fn align256_checked(n: usize) -> Result<usize, String> {
+    n.checked_add(255)
+        .map(|v| v & !255)
+        .ok_or_else(|| "quantized layout alignment overflow".into())
 }
 
 // ============================================================================
@@ -653,7 +703,8 @@ impl QuantMatrix {
             }
             QuantFormat::NvFp4 => {
                 let g_amax = weights.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
-                tensor_scale = if g_amax > 0.0 { g_amax / (6.0 * 448.0) } else { 1.0 };
+                let raw_ts = g_amax / (6.0 * 448.0);
+                tensor_scale = if raw_ts > 0.0 && raw_ts.is_finite() { raw_ts } else { 1.0 };
                 let groups = cols / 16;
                 let (data, scales) = bytes.split_at_mut(layout.scales_offset);
                 for r in 0..rows {
@@ -1053,7 +1104,8 @@ impl QuantMatrix {
                 Ok(())
             })?;
             let g_amax = maxes.into_iter().fold(0.0f32, f32::max);
-            if g_amax > 0.0 { g_amax / (6.0 * 448.0) } else { 1.0 }
+            let raw_ts = g_amax / (6.0 * 448.0);
+            if raw_ts > 0.0 && raw_ts.is_finite() { raw_ts } else { 1.0 }
         } else {
             1.0
         };

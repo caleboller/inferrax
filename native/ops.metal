@@ -9181,7 +9181,7 @@ kernel void ops_moe_slot_reduce_conv(device const float *slot_out_f [[buffer(0)]
     conv_state[2u * h + c] = s2;
 }
 
-#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400 && defined(__HAVE_TENSOR__)
 // ============================================================================
 // Metal 4.1 Hardware NAX Dense BF16 GEMM (BM=64 BN=64 BK=32, 8 KB SRAM = 3 TG/core!)
 // Shared across all ops-based architectures (routers, controllers, dense heads/projections).

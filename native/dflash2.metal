@@ -1432,7 +1432,7 @@ kernel void dflash_ctx_kv_write(device const float *ck [[buffer(0)]],
 }
 
 struct DFlashAttnShape {
-    uint block_len, nq, nk, hd, ring_cap, window, total_ctx, causal, out_f16, splits;
+    uint block_len, nq, nk, hd, ring_cap, window, total_ctx, ctx_min_valid, causal, out_f16, splits;
     float eps, theta;
 };
 
@@ -1483,7 +1483,7 @@ kernel void dflash_attn(device const float *q [[buffer(0)]],
     uint kv_dim = s.nk * s.hd;
     uint q_pos = s.total_ctx + b;
     uint min_pos = (q_pos + 1 > s.window) ? (q_pos + 1 - s.window) : 0;
-    uint ctx_lo = min(min_pos, s.total_ctx);
+    uint ctx_lo = min(max(min_pos, s.ctx_min_valid), s.total_ctx);
     uint ctx_count = s.total_ctx - ctx_lo;
     uint blk_count = s.causal ? (b + 1) : s.block_len;
     uint total_keys = ctx_count + blk_count;
@@ -1628,7 +1628,7 @@ kernel void dflash_attn_128(device const float *q [[buffer(0)]],
     uint kv_dim = s.nk * 128u;
     uint q_pos = s.total_ctx + b;
     uint min_pos = (q_pos + 1 > s.window) ? (q_pos + 1 - s.window) : 0;
-    uint ctx_lo = min(min_pos, s.total_ctx);
+    uint ctx_lo = min(max(min_pos, s.ctx_min_valid), s.total_ctx);
     uint ctx_count = s.total_ctx - ctx_lo;
     uint blk_count = s.causal ? (b + 1) : s.block_len;
     uint total_keys = ctx_count + blk_count;
@@ -1744,7 +1744,7 @@ kernel void dflash_attn_128_q4(device const float *q [[buffer(0)]],
     uint kv_dim = s.nk * 128u;
     uint q_pos = s.total_ctx + b;
     uint min_pos = (q_pos + 1 > s.window) ? (q_pos + 1 - s.window) : 0;
-    uint ctx_lo = min(min_pos, s.total_ctx);
+    uint ctx_lo = min(max(min_pos, s.ctx_min_valid), s.total_ctx);
     uint ctx_count = s.total_ctx - ctx_lo;
     uint blk_count = s.causal ? (b + 1) : s.block_len;
     uint total_keys = ctx_count + blk_count;
@@ -1884,13 +1884,13 @@ kernel void dflash_attn_128_blk_split(device const float *q [[buffer(0)]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     uint min_pos0 = (s.total_ctx + 1u > s.window) ? (s.total_ctx + 1u - s.window) : 0u;
-    uint ctx_lo = min(min_pos0, s.total_ctx);
+    uint ctx_lo = min(max(min_pos0, s.ctx_min_valid), s.total_ctx);
     uint ctx_count = s.total_ctx - ctx_lo;
     uint c_chunk = (ctx_count + s.splits - 1u) / s.splits;
     uint c_start = sp * c_chunk;
     uint c_end = min(ctx_count, c_start + c_chunk);
 
-    uint my_min_pos = (s.total_ctx + sg + 1u > s.window) ? (s.total_ctx + sg + 1u - s.window) : 0u;
+    uint my_min_pos = max((s.total_ctx + sg + 1u > s.window) ? (s.total_ctx + sg + 1u - s.window) : 0u, s.ctx_min_valid);
     uint kv_u4_stride = s.nk * 16u;
     device const uint4 *kv_u4 = reinterpret_cast<device const uint4 *>(kv_cache);
     uint t_k = tid >> 4;
@@ -1994,7 +1994,7 @@ kernel void dflash_attn_128_blk_split(device const float *q [[buffer(0)]],
     }
 }
 
-#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400 && defined(__HAVE_TENSOR__)
 // Metal 4.1 NAX 2x-rate split-K draft attention for hd==128, (nq/nk)==4, block_len<=8 (32 queries = exact BM=32!).
 // Direct device-half 64-key NAX Q@K^T + P@V with zero KV SRAM staging (12.5 KB total SRAM -> 2-3 TGs/core).
 kernel void dflash_attn_128_nax_split(device const float *q [[buffer(0)]],
@@ -2058,7 +2058,7 @@ kernel void dflash_attn_128_nax_split(device const float *q [[buffer(0)]],
         uint b = r >> 2;
         my_m[ri] = -INFINITY;
         my_l[ri] = 0.0f;
-        my_min_pos[ri] = (s.total_ctx + b + 1u > s.window) ? (s.total_ctx + b + 1u - s.window) : 0u;
+        my_min_pos[ri] = max((s.total_ctx + b + 1u > s.window) ? (s.total_ctx + b + 1u - s.window) : 0u, s.ctx_min_valid);
     }
 
     constexpr auto desc_qk = mpp::tensor_ops::matmul2d_descriptor(
@@ -2082,7 +2082,7 @@ kernel void dflash_attn_128_nax_split(device const float *q [[buffer(0)]],
     }
 
     uint min_pos0 = (s.total_ctx + 1u > s.window) ? (s.total_ctx + 1u - s.window) : 0u;
-    uint ctx_lo = min(min_pos0, s.total_ctx);
+    uint ctx_lo = min(max(min_pos0, s.ctx_min_valid), s.total_ctx);
     uint ctx_count = s.total_ctx - ctx_lo;
     uint c_chunk = (ctx_count + s.splits - 1u) / s.splits;
     uint c_start = sp * c_chunk;

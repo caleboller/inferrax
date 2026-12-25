@@ -12,8 +12,6 @@ use safetensors::Dtype;
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::ffi::{CStr, c_char};
-use std::fs::File;
-use std::io::BufReader;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -335,15 +333,16 @@ impl VisionConfig {
             return None;
         }
         // Only checkpoints with unquantized float vision tower weights are supported.
-        let (pw_dt, _, _) = c.raw_tensor(&format!("{prefix}.patch_embed.proj.weight")).ok()?;
-        if !matches!(pw_dt, Dtype::F32 | Dtype::F16 | Dtype::BF16) {
-            return None;
-        }
-        if !c.has(&format!("{prefix}.blocks.0.attn.qkv.weight"))
-            || !c.has(&format!("{prefix}.merger.linear_fc2.weight"))
-            || !c.has(&format!("{prefix}.pos_embed.weight"))
-        {
-            return None;
+        for req_name in [
+            format!("{prefix}.patch_embed.proj.weight"),
+            format!("{prefix}.blocks.0.attn.qkv.weight"),
+            format!("{prefix}.merger.linear_fc2.weight"),
+            format!("{prefix}.pos_embed.weight"),
+        ] {
+            let (dt, _, _) = c.raw_tensor(&req_name).ok()?;
+            if !matches!(dt, Dtype::F32 | Dtype::F16 | Dtype::BF16) {
+                return None;
+            }
         }
 
         let vision_start_token_id = c.config.get("vision_start_token_id")
@@ -358,9 +357,10 @@ impl VisionConfig {
         let mut image_mean = [0.5f32; 3];
         let mut image_std = [0.5f32; 3];
 
-        let pre_path = c.dir().join("preprocessor_config.json");
-        if let Ok(file) = File::open(&pre_path) {
-            if let Ok(pre) = serde_json::from_reader::<_, Value>(BufReader::new(file)) {
+        let pre_val = c
+            .asset_bytes("preprocessor_config.json")
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+        if let Some(pre) = pre_val {
                 if let Some(sz) = pre.get("size").and_then(Value::as_object) {
                     if let Some(lo) = sz.get("shortest_edge").and_then(Value::as_u64) {
                         min_pixels = lo as usize;
@@ -383,7 +383,6 @@ impl VisionConfig {
                         }
                     }
                 }
-            }
         }
         if let Ok(env_cap) = std::env::var("EMLX_VISION_MAX_PIXELS") {
             if let Ok(v) = env_cap.parse::<usize>() {

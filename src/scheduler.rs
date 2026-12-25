@@ -524,11 +524,15 @@ impl<'a> Scheduler<'a> {
                             let toks = entry.tokens.clone();
                             let imgs = entry.image_keys.clone();
                             let dflash = self.dflash.and_then(|df| {
-                                df.session().ok().map(|mut s| {
-                                    s.skip_context(toks.len());
-                                    s.push_history(&toks);
-                                    s
-                                })
+                                let cloned = entry.dflash.as_ref().and_then(|src| df.clone_session(src).ok());
+                                let mut s = cloned.or_else(|| {
+                                    df.session().ok().map(|mut fresh| {
+                                        fresh.skip_context(toks.len());
+                                        fresh
+                                    })
+                                })?;
+                                s.push_history(&toks);
+                                Some(s)
                             });
                             let snaps = cloned_dec.snapshot_prompt().into_iter().collect();
                             Some((PrefixEntry { tokens: toks, image_keys: imgs, decoder: cloned_dec, dflash, snapshots: snaps }, false))
@@ -968,6 +972,7 @@ impl<'a> Scheduler<'a> {
                     Ok((mut decoder, chunk_tokens, (ids, count, replayed, captured))) => {
                         let sequence = self.sequences.get_mut(&handle).ok_or("scheduled decoder disappeared")?;
                         let advanced = if verify { ids.len() } else { plan.scheduled[i] as usize };
+                        let mut disable_dflash = false;
                         if let Some(session) = &mut sequence.dflash {
                             session.observe_tokens(&ids);
                             session.push_history(&ids);
@@ -975,8 +980,14 @@ impl<'a> Scheduler<'a> {
                                 session.skip_context(advanced - captured.len());
                             }
                             if !captured.is_empty() {
-                                session.push_context(&captured)?;
+                                if let Err(err) = session.push_context(&captured) {
+                                    eprintln!("warning: disabling DFlash2 for sequence {} after context error: {err}", sequence.id);
+                                    disable_dflash = true;
+                                }
                             }
+                        }
+                        if disable_dflash {
+                            sequence.dflash = None;
                         }
                         if verify {
                             let hits = ids.len().checked_sub(1).filter(|&n| n <= count).ok_or("invalid accepted count")?;
@@ -993,6 +1004,9 @@ impl<'a> Scheduler<'a> {
                                 if replayed == 0 {
                                     if let Some(ms) = target_ms {
                                         session.observe_verify_timing(count, hits, ms);
+                                        if let Some(df) = self.dflash {
+                                            df.record_session_depth(session);
+                                        }
                                     }
                                 }
                                 if std::env::var_os("EMLX_DFLASH_DEBUG").is_some() {
@@ -1019,6 +1033,9 @@ impl<'a> Scheduler<'a> {
                         } else if let (Some(session), Some(ms)) = (&mut sequence.dflash, target_ms) {
                             if plan.scheduled[i] == 1 {
                                 session.observe_verify_timing(0, 0, ms);
+                                if let Some(df) = self.dflash {
+                                    df.record_session_depth(session);
+                                }
                             }
                         }
                         sequence.computed += advanced;
@@ -1092,18 +1109,32 @@ impl<'a> Scheduler<'a> {
                                     let anchor = *ids.last().expect("nonempty ids");
                                     let use_tree = seq_count == 1 && cap >= 2 && decoder.supports_tree_verify();
                                     if use_tree {
-                                        let tree = df.propose_tree(
+                                        match df.propose_tree(
                                             session, self.checkpoint, &self.head, anchor, cap, &self.stop_ids,
-                                        )?;
-                                        if tree.tokens.len() >= 2 {
-                                            drafts.extend(tree.tokens[1..].iter().map(|&id| id as i32));
-                                            sequence.pending_tree = Some(tree);
+                                        ) {
+                                            Ok(tree) => {
+                                                if tree.tokens.len() >= 2 {
+                                                    drafts.extend(tree.tokens[1..].iter().map(|&id| id as i32));
+                                                    sequence.pending_tree = Some(tree);
+                                                }
+                                            }
+                                            Err(err) => {
+                                                eprintln!("warning: skipping DFlash2 tree draft for {}: {err}", sequence.id);
+                                            }
                                         }
                                     } else {
-                                        let proposed: Vec<i32> = df
-                                            .propose(session, self.checkpoint, &self.head, anchor, cap)?
-                                            .into_iter().map(|id| id as i32).collect();
-                                        drafts.extend(proposed.into_iter().take_while(|id| !self.stop_ids.contains(id)));
+                                        match df.propose(session, self.checkpoint, &self.head, anchor, cap) {
+                                            Ok(toks) => {
+                                                drafts.extend(
+                                                    toks.into_iter()
+                                                        .map(|id| id as i32)
+                                                        .take_while(|id| !self.stop_ids.contains(id)),
+                                                );
+                                            }
+                                            Err(err) => {
+                                                eprintln!("warning: skipping DFlash2 linear draft for {}: {err}", sequence.id);
+                                            }
+                                        }
                                     }
                                 } else {
                                     let proposed: Vec<i32> = if self.builtin_mtp {
@@ -1126,8 +1157,13 @@ impl<'a> Scheduler<'a> {
                                         } else {
                                             cap
                                         };
-                                        decoder.propose_mtp(anchor, eff_cap)?
-                                            .into_iter().map(|id| id as i32).collect()
+                                        match decoder.propose_mtp(anchor, eff_cap) {
+                                            Ok(toks) => toks.into_iter().map(|id| id as i32).collect(),
+                                            Err(err) => {
+                                                eprintln!("warning: skipping MTP draft for {}: {err}", sequence.id);
+                                                Vec::new()
+                                            }
+                                        }
                                     } else if sequence.prefix_offset > 0 && !sequence.fed_tokens.is_empty() {
                                         let full: Vec<i32> = sequence.fed_tokens.iter().map(|&t| t as i32).collect();
                                         lookahead::propose(&full, &sampled[start..], cap, self.vocab, self.digits.as_ref())
@@ -1175,6 +1211,9 @@ impl<'a> Scheduler<'a> {
                     let token = u32::try_from(token).map_err(|_| "core committed a negative token")?;
                     events.push(Event { id: sequence.id.clone(), token: Some(token),
                         finished: finished && j + 1 == tokens.len(), error: None });
+                }
+                if finished && tokens.is_empty() {
+                    events.push(Event { id: sequence.id.clone(), token: None, finished: true, error: None });
                 }
                 (sequence.id.clone(), finished)
             };

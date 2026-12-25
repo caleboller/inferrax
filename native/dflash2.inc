@@ -173,7 +173,7 @@ typedef struct {
 } DFlashRopeShape;
 
 typedef struct {
-    uint32_t block_len, nq, nk, hd, ring_cap, window, total_ctx, causal, out_f16, splits;
+    uint32_t block_len, nq, nk, hd, ring_cap, window, total_ctx, ctx_min_valid, causal, out_f16, splits;
     float eps, theta;
 } DFlashAttnShape;
 
@@ -343,6 +343,39 @@ void *emlx_dflash2_state_create(void *linear_handle, void *model_handle, char *e
             return NULL;
         }
         return (__bridge_retained void *)kv;
+    }
+}
+
+void *emlx_dflash2_state_clone(void *linear_handle, void *model_handle, void *src_state_handle, char *error, size_t capacity) {
+    @autoreleasepool {
+        EmlxLinear *linear = (__bridge EmlxLinear *)linear_handle;
+        EmlxDFlash2 *df = (__bridge EmlxDFlash2 *)model_handle;
+        id<MTLBuffer> src = (__bridge id<MTLBuffer>)src_state_handle;
+        if (!src) {
+            report(error, capacity, @"Null DFlash2 state buffer");
+            return NULL;
+        }
+        size_t bytes = src.length;
+        id<MTLBuffer> dst = [linear->queue.device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+        if (!dst) {
+            report(error, capacity, @"Could not allocate cloned DFlash2 KV cache");
+            return NULL;
+        }
+        id<MTLCommandBuffer> cb = [df->queue commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        if (!cb || !blit) {
+            report(error, capacity, @"Could not encode DFlash2 KV blit clone");
+            return NULL;
+        }
+        [blit copyFromBuffer:src sourceOffset:0 toBuffer:dst destinationOffset:0 size:bytes];
+        [blit endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            report(error, capacity, @"DFlash2 KV blit clone failed");
+            return NULL;
+        }
+        return (__bridge_retained void *)dst;
     }
 }
 
@@ -965,6 +998,7 @@ static void df_prof_stage(DfProfCtx *p, id<MTLCommandBuffer> cb, id<MTLComputeCo
 
 bool emlx_dflash2_step(void *linear_handle, void *model_handle, void *state_handle,
                        const float *ctx_raw, uint32_t ctx_base, uint32_t ctx_count,
+                       uint32_t ctx_min_valid,
                        const float *block_embeds, uint32_t block_len,
                        const Projection *lm_head,
                        uint32_t head_prefix, uint32_t head_tail_start,
@@ -1173,13 +1207,15 @@ bool emlx_dflash2_step(void *linear_handle, void *model_handle, void *state_hand
             // Emits half directly when using the quant engine to skip quant_cast_f32_to_f16 + barrier.
             uint32_t attn_out_f16 = dflash_uses_quant_engine(c) ? 1u : 0u;
             {
-                bool has_nax_attn = (linear->has_metal40 && linear->nax_library != nil && (c.nq / c.nk) == 4u);
+                uint32_t clamped_min = MIN(ctx_min_valid, total_ctx);
+                uint32_t eff_ctx = total_ctx - clamped_min;
+                bool has_nax_attn = (linear->has_native_nax && linear->nax_library != nil && (c.nq / c.nk) == 4u);
                 bool use_blk_split = c.hd == 128 && (c.nq / c.nk) % 4 == 0 && block_len <= 8 &&
-                    total_ctx >= (has_nax_attn ? 32u : 128u) &&
+                    eff_ctx >= (has_nax_attn ? 32u : 128u) &&
                     linear->pipelines[DFlashAttn128BlkSplit].maxTotalThreadsPerThreadgroup >= 256;
                 if (use_blk_split) {
                     id<MTLComputePipelineState> nax_attn_pso = nil;
-                    if (linear->has_metal40 && linear->nax_library != nil && (c.nq / c.nk) == 4u) {
+                    if (has_nax_attn) {
                         @synchronized(linear->quant_psos) {
                             nax_attn_pso = linear->quant_psos[@"dflash_attn_128_nax_split"];
                             if (!nax_attn_pso) {
@@ -1191,10 +1227,10 @@ bool emlx_dflash2_step(void *linear_handle, void *model_handle, void *state_hand
                             }
                         }
                     }
-                    uint32_t ctx_vis = MIN(total_ctx, c.window);
+                    uint32_t ctx_vis = MIN(eff_ctx, c.window);
                     uint32_t splits = MIN(16u, (ctx_vis + 127u) / 128u);
                     if (splits < 2u) splits = 2u;
-                    DFlashAttnShape as = {block_len, c.nq, c.nk, c.hd, c.ring_cap, c.window, total_ctx, c.causal, attn_out_f16, splits, c.eps, c.theta};
+                    DFlashAttnShape as = {block_len, c.nq, c.nk, c.hd, c.ring_cap, c.window, total_ctx, clamped_min, c.causal, attn_out_f16, splits, c.eps, c.theta};
                     size_t ml_off = quant_align256((size_t)c.nq * block_len * splits * 128u * sizeof(float));
                     [enc setComputePipelineState:nax_attn_pso ? nax_attn_pso : linear->pipelines[DFlashAttn128BlkSplit]];
                     [enc setBuffer:df->scratch offset:df->s_q atIndex:0];
@@ -1217,7 +1253,7 @@ bool emlx_dflash2_step(void *linear_handle, void *model_handle, void *state_hand
                     [enc dispatchThreadgroups:MTLSizeMake(c.nq, block_len, 1)
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 } else {
-                    DFlashAttnShape as = {block_len, c.nq, c.nk, c.hd, c.ring_cap, c.window, total_ctx, c.causal, attn_out_f16, 1u, c.eps, c.theta};
+                    DFlashAttnShape as = {block_len, c.nq, c.nk, c.hd, c.ring_cap, c.window, total_ctx, clamped_min, c.causal, attn_out_f16, 1u, c.eps, c.theta};
                     bool fast_q4 = c.hd == 128 && (c.nq / c.nk) % 4 == 0 &&
                         linear->pipelines[DFlashAttn128Q4].maxTotalThreadsPerThreadgroup >= 256;
                     bool fast_attn = !fast_q4 && c.hd == 128 && (c.nq / c.nk) % 2 == 0;

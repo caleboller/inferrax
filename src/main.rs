@@ -427,8 +427,9 @@ fn pack(args: PackArgs) -> Result<(), String> {
         ..PackOptions::default()
     };
 
+    let show_prog = st.tty && !ui::is_dumb_term();
     let mut progress = |done: usize, total: usize, name: &str| {
-        if st.tty {
+        if show_prog {
             let ratio = done as f64 / total.max(1) as f64;
             let bar = ui::render_hud_bar(st, ratio, 18, ui::BarTheme::Violet);
             let mut err = io::stderr();
@@ -447,10 +448,11 @@ fn pack(args: PackArgs) -> Result<(), String> {
         &resolved.model_path,
         &args.out,
         &opts,
-        if st.tty { Some(&mut progress) } else { None },
+        if show_prog { Some(&mut progress) } else { None },
     )?;
-    if st.tty {
-        eprintln!("\r\x1b[2K");
+    if show_prog {
+        eprint!("\r\x1b[2K");
+        let _ = io::stderr().flush();
     }
 
     let elapsed = started.elapsed().as_secs_f64();
@@ -588,7 +590,7 @@ fn main() -> ExitCode {
     let cmd = match parse_cli_args(&args) {
         Ok(c) => c,
         Err(err) => {
-            if err.starts_with("Usage:") {
+            if err == USAGE {
                 ui::print_help(true);
             } else {
                 ui::print_error(&err);
@@ -603,7 +605,10 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         CliCommand::Help(Some(sub)) => {
-            ui::print_subcommand_help(&sub);
+            if let Err(err) = ui::print_subcommand_help(&sub) {
+                ui::print_error(&err);
+                return ExitCode::from(2);
+            }
             return ExitCode::SUCCESS;
         }
         CliCommand::Version => {

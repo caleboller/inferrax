@@ -9,7 +9,7 @@
 //!   `inferrax --model erfanzar/Qwen4-rax --harness xerxes --cc 4 --max-model-len 131k --quant mxfp4`
 
 use crate::harness::resolve_harness;
-use crate::hf::validate_repo_id;
+use crate::hf::{validate_repo_id, validate_revision};
 use crate::quant::{ActQuantMode, QuantFormat};
 use crate::server::default_expert_cache_bytes;
 use crate::{KvCacheMode, ServerConfig};
@@ -87,43 +87,54 @@ pub fn parse_byte_size(flag: &str, raw: &str, default_unit_mib: bool) -> Result<
         return Err(format!("invalid {flag} size: '{raw}'"));
     }
     let low = clean.to_ascii_lowercase();
-    let (num_str, mult): (&str, u64) = if let Some(n) = low
+    let (num_str, mult, allow_fraction): (&str, u64, bool) = if let Some(n) = low
         .strip_suffix("tib")
         .or_else(|| low.strip_suffix("tb"))
         .or_else(|| low.strip_suffix('t'))
     {
-        (n, 1u64 << 40)
+        (n, 1u64 << 40, true)
     } else if let Some(n) = low
         .strip_suffix("gib")
         .or_else(|| low.strip_suffix("gb"))
         .or_else(|| low.strip_suffix('g'))
     {
-        (n, 1u64 << 30)
+        (n, 1u64 << 30, true)
     } else if let Some(n) = low
         .strip_suffix("mib")
         .or_else(|| low.strip_suffix("mb"))
         .or_else(|| low.strip_suffix('m'))
     {
-        (n, 1u64 << 20)
+        (n, 1u64 << 20, true)
     } else if let Some(n) = low
         .strip_suffix("kib")
         .or_else(|| low.strip_suffix("kb"))
         .or_else(|| low.strip_suffix('k'))
     {
-        (n, 1u64 << 10)
+        (n, 1u64 << 10, true)
     } else if let Some(n) = low.strip_suffix('b') {
-        (n, 1)
+        (n, 1, false)
     } else {
-        (low.as_str(), if default_unit_mib { 1u64 << 20 } else { 1 })
+        (
+            low.as_str(),
+            if default_unit_mib { 1u64 << 20 } else { 1 },
+            false,
+        )
     };
 
     if num_str.contains('.') {
+        if !allow_fraction {
+            return Err(format!("invalid {flag} size: '{raw}'"));
+        }
         let f: f64 = num_str
             .parse()
             .ok()
             .filter(|v: &f64| v.is_finite() && *v >= 0.0)
             .ok_or_else(|| format!("invalid {flag} size: '{raw}'"))?;
-        Ok((f * mult as f64).round() as u64)
+        let scaled = (f * mult as f64).round();
+        if !scaled.is_finite() || scaled > u64::MAX as f64 {
+            return Err(format!("{flag} size overflows: '{raw}'"));
+        }
+        Ok(scaled as u64)
     } else {
         let n: u64 = num_str
             .parse()
@@ -155,20 +166,53 @@ fn parse_thinking_effort(flag: &str, val: &str) -> Result<String, String> {
     }
 }
 
-/// Expand `--flag=value` tokens into `["--flag", "value"]` while leaving positional args intact.
-fn normalize_equals_args(args: &[String]) -> Vec<String> {
-    let mut out = Vec::with_capacity(args.len());
-    for arg in args {
-        if arg.starts_with("--") {
-            if let Some((k, v)) = arg.split_once('=') {
-                out.push(k.to_owned());
-                out.push(v.to_owned());
-                continue;
-            }
+fn split_flag(tok: &str) -> (&str, Option<&str>) {
+    if tok.starts_with("--") {
+        if let Some((k, v)) = tok.split_once('=') {
+            return (k, Some(v));
         }
-        out.push(arg.clone());
     }
-    out
+    (tok, None)
+}
+
+fn parse_bool_flag(flag: &str, eq_val: Option<&str>) -> Result<bool, String> {
+    match eq_val {
+        None => Ok(true),
+        Some(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => Ok(true),
+            "false" | "0" | "no" | "off" => Ok(false),
+            _ => Err(format!(
+                "invalid boolean value for {flag}: '{v}' (expected true or false)"
+            )),
+        },
+    }
+}
+
+fn take_val<'a>(
+    args: &'a [String],
+    i: &mut usize,
+    flag: &str,
+    eq_val: Option<&'a str>,
+) -> Result<&'a str, String> {
+    if let Some(v) = eq_val {
+        Ok(v)
+    } else {
+        let v = args
+            .get(*i + 1)
+            .ok_or_else(|| format!("{flag} requires a value"))?;
+        *i += 1;
+        Ok(v.as_str())
+    }
+}
+
+fn parse_lookahead(flag: &str, val: &str) -> Result<usize, String> {
+    let n: usize = val
+        .parse()
+        .map_err(|_| format!("invalid {flag}: '{val}' (expected integer 0..=15)"))?;
+    if n > 15 {
+        return Err(format!("{flag} must be between 0 and 15 (got {n})"));
+    }
+    Ok(n)
 }
 
 /// Parsed options for `inferrax serve`, `inferrax launch`, and top-level `inferrax --model ...`.
@@ -179,12 +223,16 @@ pub struct ServeArgs {
     pub harness: String,
     pub host: String,
     pub port: u16,
+    pub port_explicit: bool,
     pub shared_cache_bytes: usize,
+    pub shared_cache_explicit: bool,
     pub expert_cache_bytes: usize,
     pub max_sequences: usize,
     pub max_model_len: Option<usize>,
     pub token_budget: usize,
     pub lookahead: usize,
+    pub lookahead_explicit: bool,
+    pub no_draft: bool,
     pub draft: Option<String>,
     pub draft_format: QuantFormat,
     pub draft_format_explicit: bool,
@@ -215,13 +263,16 @@ impl ServeArgs {
         cfg.host = self.host.clone();
         cfg.port = self.port;
         cfg.shared_cache_bytes = self.shared_cache_bytes;
+        cfg.shared_cache_explicit = self.shared_cache_explicit;
         cfg.expert_cache_bytes = self.expert_cache_bytes;
         cfg.max_sequences = self.max_sequences;
         cfg.max_model_len = self.max_model_len;
         cfg.token_budget = self.token_budget;
-        cfg.lookahead = self.lookahead;
-        cfg.draft_dir = resolved_draft;
+        cfg.lookahead = if self.no_draft { 0 } else { self.lookahead };
+        cfg.lookahead_explicit = self.lookahead_explicit || self.no_draft;
+        cfg.draft_dir = if self.no_draft { None } else { resolved_draft };
         cfg.draft_format = self.draft_format;
+        cfg.draft_format_explicit = self.draft_format_explicit;
         cfg.draft_clip = self.draft_clip;
         cfg.default_thinking = self.default_thinking.clone();
         cfg.prefix_cache_entries = self.prefix_cache_entries;
@@ -237,11 +288,14 @@ impl ServeArgs {
 pub struct ChatArgs {
     pub model: String,
     pub shared_cache_bytes: usize,
+    pub shared_cache_explicit: bool,
     pub expert_cache_bytes: usize,
     pub kv_cache: KvCacheMode,
     pub max_model_len: Option<usize>,
     pub max_tokens: usize,
     pub lookahead: usize,
+    pub lookahead_explicit: bool,
+    pub no_draft: bool,
     pub draft: Option<String>,
     pub draft_format: QuantFormat,
     pub draft_format_explicit: bool,
@@ -372,24 +426,38 @@ pub fn parse_cli_args(raw_args: &[String]) -> Result<CliCommand, String> {
             if raw_args.len() < 2 {
                 return Err(format!("Usage: inferrax {first} <MODEL> ..."));
             }
-            let rest_norm = normalize_equals_args(&raw_args[1..]);
-            if rest_norm.first().map(String::as_str) == Some("--model") {
-                let model = rest_norm
-                    .get(1)
-                    .ok_or("--model requires a value")?
-                    .clone();
-                Ok(CliCommand::LegacyGeneration {
-                    cmd: first.to_owned(),
-                    model,
-                    rest: rest_norm[2..].to_vec(),
-                })
-            } else {
-                Ok(CliCommand::LegacyGeneration {
-                    cmd: first.to_owned(),
-                    model: raw_args[1].clone(),
-                    rest: raw_args[2..].to_vec(),
-                })
+            let slice = &raw_args[1..];
+            let mut model: Option<String> = None;
+            let mut rest: Vec<String> = Vec::with_capacity(slice.len());
+            let mut i = 0;
+            while i < slice.len() {
+                let tok = slice[i].as_str();
+                let (flag, eq_val) = split_flag(tok);
+                if matches!(flag, "--model" | "-m") {
+                    if model.is_some() {
+                        return Err("duplicate --model specification".into());
+                    }
+                    let val = take_val(slice, &mut i, flag, eq_val)?;
+                    model = Some(val.to_owned());
+                    i += 1;
+                    continue;
+                }
+                rest.push(slice[i].clone());
+                i += 1;
             }
+            let (model, rest) = if let Some(m) = model {
+                (m, rest)
+            } else if !rest.is_empty() && !rest[0].starts_with('-') {
+                let m = rest.remove(0);
+                (m, rest)
+            } else {
+                return Err(format!("Usage: inferrax {first} <MODEL> ..."));
+            };
+            Ok(CliCommand::LegacyGeneration {
+                cmd: first.to_owned(),
+                model,
+                rest,
+            })
         }
         other => Err(format!(
             "unknown command '{other}' (run `inferrax --help` for usage)"
@@ -411,30 +479,37 @@ pub fn parse_launch_args(raw: &[String]) -> Result<ServeArgs, String> {
             h.name()
         ));
     }
-    parse_serve_args_with_harness(&raw[1..], h.name().to_owned())
+    parse_serve_args_with_harness(&raw[1..], h.name().to_owned(), true)
 }
 
 pub fn parse_serve_args(raw: &[String]) -> Result<ServeArgs, String> {
-    parse_serve_args_with_harness(raw, "openai".to_owned())
+    parse_serve_args_with_harness(raw, "openai".to_owned(), false)
 }
 
-fn parse_serve_args_with_harness(raw: &[String], initial_harness: String) -> Result<ServeArgs, String> {
-    let (before_sep, harness_args) = match raw.iter().position(|a| a == "--") {
+fn parse_serve_args_with_harness(
+    raw: &[String],
+    initial_harness: String,
+    locked_harness: bool,
+) -> Result<ServeArgs, String> {
+    let (args, harness_args) = match raw.iter().position(|a| a == "--") {
         Some(idx) => (&raw[..idx], raw[idx + 1..].to_vec()),
         None => (raw, Vec::new()),
     };
-    let args = normalize_equals_args(before_sep);
     let mut model: Option<String> = None;
     let mut model_name: Option<String> = None;
     let mut harness = initial_harness;
     let mut host = "127.0.0.1".to_owned();
     let mut port: u16 = 8080;
+    let mut port_explicit = false;
     let mut shared_cache_bytes: usize = 2048 << 20;
+    let mut shared_cache_explicit = false;
     let mut expert_cache_bytes: usize = default_expert_cache_bytes();
     let mut max_sequences: usize = 8;
     let mut max_model_len: Option<usize> = None;
     let mut token_budget: usize = 24576;
     let mut lookahead: usize = 0;
+    let mut lookahead_explicit = false;
+    let mut no_draft = false;
     let mut draft: Option<String> = None;
     let mut draft_format = QuantFormat::MxFp4;
     let mut draft_format_explicit = false;
@@ -460,76 +535,82 @@ fn parse_serve_args_with_harness(raw: &[String], initial_harness: String) -> Res
             i += 1;
             continue;
         }
-        match tok {
-            "--plain" | "--no-tui" => {
-                plain_mode = true;
-                i += 1;
-                continue;
-            }
-            "--config-only" | "--no-launch" => {
-                config_only = true;
-                i += 1;
-                continue;
-            }
-            "--offline" => {
-                offline = true;
-                i += 1;
-                continue;
-            }
-            _ => {}
-        }
-        let val = args
-            .get(i + 1)
-            .ok_or_else(|| format!("{tok} requires a value"))?
-            .as_str();
-        match tok {
+        let (flag, eq_val) = split_flag(tok);
+        match flag {
+            "--plain" | "--no-tui" => plain_mode = parse_bool_flag(flag, eq_val)?,
+            "--config-only" | "--no-launch" => config_only = parse_bool_flag(flag, eq_val)?,
+            "--offline" => offline = parse_bool_flag(flag, eq_val)?,
+            "--no-draft" => no_draft = parse_bool_flag(flag, eq_val)?,
             "--model" | "-m" => {
                 if model.is_some() {
                     return Err("duplicate --model specification".into());
                 }
+                let val = take_val(args, &mut i, flag, eq_val)?;
                 model = Some(val.to_owned());
             }
             "--harness" => {
+                if locked_harness {
+                    return Err(format!(
+                        "cannot combine `inferrax launch {harness}` with `--harness`"
+                    ));
+                }
+                let val = take_val(args, &mut i, flag, eq_val)?;
                 let h = resolve_harness(val)?;
                 harness = h.name().to_owned();
             }
-            "--host" => host = val.to_owned(),
+            "--host" => {
+                host = take_val(args, &mut i, flag, eq_val)?.to_owned();
+            }
             "--port" => {
+                let val = take_val(args, &mut i, flag, eq_val)?;
                 port = val
                     .parse()
                     .map_err(|_| format!("invalid --port value: {val}"))?;
+                port_explicit = true;
             }
-            "--model-name" => model_name = Some(val.to_owned()),
+            "--model-name" => {
+                model_name = Some(take_val(args, &mut i, flag, eq_val)?.to_owned());
+            }
             "--shared-cache-mib" => {
-                let bytes = parse_byte_size(tok, val, true)?;
+                let val = take_val(args, &mut i, flag, eq_val)?;
+                let bytes = parse_byte_size(flag, val, true)?;
                 shared_cache_bytes =
                     usize::try_from(bytes).map_err(|_| "invalid --shared-cache-mib size")?;
+                shared_cache_explicit = true;
             }
             "--expert-cache-mib" | "--expert-cap" => {
-                let bytes = parse_byte_size(tok, val, true)?;
+                let val = take_val(args, &mut i, flag, eq_val)?;
+                let bytes = parse_byte_size(flag, val, true)?;
                 expert_cache_bytes =
-                    usize::try_from(bytes).map_err(|_| format!("invalid {tok} size"))?;
+                    usize::try_from(bytes).map_err(|_| format!("invalid {flag} size"))?;
             }
             "--max-sequences" | "--concurrency" | "--max-concurrency" | "--cc" => {
-                max_sequences = positive(tok, val, 4096)?;
+                let val = take_val(args, &mut i, flag, eq_val)?;
+                max_sequences = positive(flag, val, 4096)?;
             }
             "--max-model-len" => {
-                max_model_len = Some(parse_token_count(tok, val, i32::MAX as usize - 1)?);
+                let val = take_val(args, &mut i, flag, eq_val)?;
+                max_model_len = Some(parse_token_count(flag, val, i32::MAX as usize - 1)?);
             }
             "--token-budget" => {
-                token_budget = parse_token_count(tok, val, i32::MAX as usize)?;
+                let val = take_val(args, &mut i, flag, eq_val)?;
+                token_budget = parse_token_count(flag, val, i32::MAX as usize)?;
             }
             "--lookahead" => {
-                lookahead = val
-                    .parse()
-                    .map_err(|_| format!("invalid --lookahead: {val}"))?;
+                let val = take_val(args, &mut i, flag, eq_val)?;
+                lookahead = parse_lookahead(flag, val)?;
+                lookahead_explicit = true;
             }
-            "--draft" => draft = Some(val.to_owned()),
+            "--draft" => {
+                draft = Some(take_val(args, &mut i, flag, eq_val)?.to_owned());
+            }
             "--draft-format" => {
+                let val = take_val(args, &mut i, flag, eq_val)?;
                 draft_format = QuantFormat::parse(val)?;
                 draft_format_explicit = true;
             }
             "--draft-clip" => {
+                let val = take_val(args, &mut i, flag, eq_val)?;
                 if val.eq_ignore_ascii_case("auto") {
                     draft_clip = None;
                 } else {
@@ -542,26 +623,39 @@ fn parse_serve_args_with_harness(raw: &[String], initial_harness: String) -> Res
                 }
             }
             "--thinking" | "--effort" => {
-                default_thinking = Some(parse_thinking_effort(tok, val)?);
+                let val = take_val(args, &mut i, flag, eq_val)?;
+                default_thinking = Some(parse_thinking_effort(flag, val)?);
             }
             "--prefix-cache-entries" => {
+                let val = take_val(args, &mut i, flag, eq_val)?;
                 prefix_cache_entries = val
                     .parse()
                     .map_err(|_| format!("invalid --prefix-cache-entries: {val}"))?;
             }
-            "--kv-cache" => kv_cache = KvCacheMode::parse(val)?,
+            "--kv-cache" => {
+                let val = take_val(args, &mut i, flag, eq_val)?;
+                kv_cache = KvCacheMode::parse(val)?;
+            }
             "--quant" | "--model-format" => {
+                let val = take_val(args, &mut i, flag, eq_val)?;
                 if val.eq_ignore_ascii_case("native") || val.eq_ignore_ascii_case("auto") {
                     target_quant = None;
                 } else {
                     target_quant = Some(QuantFormat::parse(val)?);
                 }
             }
-            "--act-quant" => act_quant = ActQuantMode::parse(val)?,
-            "--revision" => revision = Some(val.to_owned()),
+            "--act-quant" => {
+                let val = take_val(args, &mut i, flag, eq_val)?;
+                act_quant = ActQuantMode::parse(val)?;
+            }
+            "--revision" => {
+                let val = take_val(args, &mut i, flag, eq_val)?;
+                validate_revision(val)?;
+                revision = Some(val.to_owned());
+            }
             other => return Err(format!("unknown serve option: {other}")),
         }
-        i += 2;
+        i += 1;
     }
 
     let model = model.ok_or_else(|| {
@@ -579,12 +673,16 @@ fn parse_serve_args_with_harness(raw: &[String], initial_harness: String) -> Res
         harness,
         host,
         port,
+        port_explicit,
         shared_cache_bytes,
+        shared_cache_explicit,
         expert_cache_bytes,
         max_sequences,
         max_model_len,
         token_budget,
         lookahead,
+        lookahead_explicit,
+        no_draft,
         draft,
         draft_format,
         draft_format_explicit,
@@ -603,14 +701,17 @@ fn parse_serve_args_with_harness(raw: &[String], initial_harness: String) -> Res
 }
 
 pub fn parse_chat_args(raw: &[String]) -> Result<ChatArgs, String> {
-    let args = normalize_equals_args(raw);
+    let args = raw;
     let mut model: Option<String> = None;
     let mut shared_cache_bytes: usize = 2048 << 20;
+    let mut shared_cache_explicit = false;
     let mut expert_cache_bytes: usize = default_expert_cache_bytes();
     let mut kv_cache = KvCacheMode::Fp16;
     let mut max_model_len: Option<usize> = None;
     let mut max_tokens: usize = 2048;
     let mut lookahead: usize = 0;
+    let mut lookahead_explicit = false;
+    let mut no_draft = false;
     let mut draft: Option<String> = None;
     let mut draft_format = QuantFormat::MxFp4;
     let mut draft_format_explicit = false;
@@ -633,49 +734,53 @@ pub fn parse_chat_args(raw: &[String]) -> Result<ChatArgs, String> {
             i += 1;
             continue;
         }
-        if tok == "--offline" {
-            offline = true;
-            i += 1;
-            continue;
-        }
-        let val = args
-            .get(i + 1)
-            .ok_or_else(|| format!("{tok} requires a value"))?
-            .as_str();
-        match tok {
+        let (flag, eq_val) = split_flag(tok);
+        match flag {
+            "--offline" => offline = parse_bool_flag(flag, eq_val)?,
+            "--no-draft" => no_draft = parse_bool_flag(flag, eq_val)?,
             "--model" | "-m" => {
                 if model.is_some() {
                     return Err("duplicate --model specification".into());
                 }
+                let val = take_val(args, &mut i, flag, eq_val)?;
                 model = Some(val.to_owned());
             }
             "--shared-cache-mib" => {
-                let bytes = parse_byte_size(tok, val, true)?;
+                let val = take_val(args, &mut i, flag, eq_val)?;
+                let bytes = parse_byte_size(flag, val, true)?;
                 shared_cache_bytes =
                     usize::try_from(bytes).map_err(|_| "invalid --shared-cache-mib size")?;
+                shared_cache_explicit = true;
             }
             "--expert-cache-mib" | "--expert-cap" => {
-                let bytes = parse_byte_size(tok, val, true)?;
+                let val = take_val(args, &mut i, flag, eq_val)?;
+                let bytes = parse_byte_size(flag, val, true)?;
                 expert_cache_bytes =
-                    usize::try_from(bytes).map_err(|_| format!("invalid {tok} size"))?;
+                    usize::try_from(bytes).map_err(|_| format!("invalid {flag} size"))?;
             }
             "--max-model-len" => {
-                max_model_len = Some(parse_token_count(tok, val, i32::MAX as usize - 1)?);
+                let val = take_val(args, &mut i, flag, eq_val)?;
+                max_model_len = Some(parse_token_count(flag, val, i32::MAX as usize - 1)?);
             }
             "--max-tokens" => {
-                max_tokens = parse_token_count(tok, val, 65536)?;
+                let val = take_val(args, &mut i, flag, eq_val)?;
+                max_tokens = parse_token_count(flag, val, 65536)?;
             }
             "--lookahead" => {
-                lookahead = val
-                    .parse()
-                    .map_err(|_| format!("invalid --lookahead: {val}"))?;
+                let val = take_val(args, &mut i, flag, eq_val)?;
+                lookahead = parse_lookahead(flag, val)?;
+                lookahead_explicit = true;
             }
-            "--draft" => draft = Some(val.to_owned()),
+            "--draft" => {
+                draft = Some(take_val(args, &mut i, flag, eq_val)?.to_owned());
+            }
             "--draft-format" => {
+                let val = take_val(args, &mut i, flag, eq_val)?;
                 draft_format = QuantFormat::parse(val)?;
                 draft_format_explicit = true;
             }
             "--draft-clip" => {
+                let val = take_val(args, &mut i, flag, eq_val)?;
                 if val.eq_ignore_ascii_case("auto") {
                     draft_clip = None;
                 } else {
@@ -687,21 +792,37 @@ pub fn parse_chat_args(raw: &[String]) -> Result<ChatArgs, String> {
                     draft_clip = Some(v);
                 }
             }
-            "--thinking" | "--effort" => thinking = parse_thinking_effort(tok, val)?,
-            "--system" => system_prompt = Some(val.to_owned()),
-            "--kv-cache" => kv_cache = KvCacheMode::parse(val)?,
+            "--thinking" | "--effort" => {
+                let val = take_val(args, &mut i, flag, eq_val)?;
+                thinking = parse_thinking_effort(flag, val)?;
+            }
+            "--system" => {
+                system_prompt = Some(take_val(args, &mut i, flag, eq_val)?.to_owned());
+            }
+            "--kv-cache" => {
+                let val = take_val(args, &mut i, flag, eq_val)?;
+                kv_cache = KvCacheMode::parse(val)?;
+            }
             "--quant" | "--model-format" => {
+                let val = take_val(args, &mut i, flag, eq_val)?;
                 if val.eq_ignore_ascii_case("native") || val.eq_ignore_ascii_case("auto") {
                     target_quant = None;
                 } else {
                     target_quant = Some(QuantFormat::parse(val)?);
                 }
             }
-            "--act-quant" => act_quant = ActQuantMode::parse(val)?,
-            "--revision" => revision = Some(val.to_owned()),
+            "--act-quant" => {
+                let val = take_val(args, &mut i, flag, eq_val)?;
+                act_quant = ActQuantMode::parse(val)?;
+            }
+            "--revision" => {
+                let val = take_val(args, &mut i, flag, eq_val)?;
+                validate_revision(val)?;
+                revision = Some(val.to_owned());
+            }
             other => return Err(format!("unknown chat option: {other}")),
         }
-        i += 2;
+        i += 1;
     }
 
     let model = model.ok_or_else(|| {
@@ -711,11 +832,14 @@ pub fn parse_chat_args(raw: &[String]) -> Result<ChatArgs, String> {
     Ok(ChatArgs {
         model,
         shared_cache_bytes,
+        shared_cache_explicit,
         expert_cache_bytes,
         kv_cache,
         max_model_len,
         max_tokens,
         lookahead,
+        lookahead_explicit,
+        no_draft,
         draft,
         draft_format,
         draft_format_explicit,
@@ -730,7 +854,7 @@ pub fn parse_chat_args(raw: &[String]) -> Result<ChatArgs, String> {
 }
 
 pub fn parse_pack_args(raw: &[String]) -> Result<PackArgs, String> {
-    let args = normalize_equals_args(raw);
+    let args = raw;
     let mut source: Option<String> = None;
     let mut out: Option<PathBuf> = None;
     let mut quant: Option<QuantFormat> = None;
@@ -753,32 +877,24 @@ pub fn parse_pack_args(raw: &[String]) -> Result<PackArgs, String> {
             }
             return Err(format!("unexpected positional argument: '{tok}'"));
         }
-        match tok {
-            "--quant-lm-head" => {
-                quant_lm_head = true;
-                i += 1;
-                continue;
+        let (flag, eq_val) = split_flag(tok);
+        match flag {
+            "--quant-lm-head" => quant_lm_head = parse_bool_flag(flag, eq_val)?,
+            "--private" => private = parse_bool_flag(flag, eq_val)?,
+            "--offline" => offline = parse_bool_flag(flag, eq_val)?,
+            "--model" | "-m" | "--src" => {
+                if source.is_some() {
+                    return Err("duplicate source/model specification".into());
+                }
+                let val = take_val(args, &mut i, flag, eq_val)?;
+                source = Some(val.to_owned());
             }
-            "--private" => {
-                private = true;
-                i += 1;
-                continue;
+            "--out" | "-o" => {
+                let val = take_val(args, &mut i, flag, eq_val)?;
+                out = Some(PathBuf::from(val));
             }
-            "--offline" => {
-                offline = true;
-                i += 1;
-                continue;
-            }
-            _ => {}
-        }
-        let val = args
-            .get(i + 1)
-            .ok_or_else(|| format!("{tok} requires a value"))?
-            .as_str();
-        match tok {
-            "--model" | "-m" | "--src" => source = Some(val.to_owned()),
-            "--out" | "-o" => out = Some(PathBuf::from(val)),
             "--quant" | "--model-format" => {
+                let val = take_val(args, &mut i, flag, eq_val)?;
                 if val.eq_ignore_ascii_case("native") || val.eq_ignore_ascii_case("auto") {
                     quant = None;
                 } else {
@@ -786,21 +902,29 @@ pub fn parse_pack_args(raw: &[String]) -> Result<PackArgs, String> {
                 }
             }
             "--shard-size" => {
-                let bytes = parse_byte_size(tok, val, false)?;
+                let val = take_val(args, &mut i, flag, eq_val)?;
+                let bytes = parse_byte_size(flag, val, false)?;
                 if bytes < 64 * 1024 {
                     return Err("--shard-size must be at least 64KiB".into());
                 }
                 shard_size_bytes = Some(bytes);
             }
             "--push" => {
+                let val = take_val(args, &mut i, flag, eq_val)?;
                 validate_repo_id(val)?;
                 push_repo = Some(val.to_owned());
             }
-            "--message" => message = Some(val.to_owned()),
-            "--revision" => revision = Some(val.to_owned()),
+            "--message" => {
+                message = Some(take_val(args, &mut i, flag, eq_val)?.to_owned());
+            }
+            "--revision" => {
+                let val = take_val(args, &mut i, flag, eq_val)?;
+                validate_revision(val)?;
+                revision = Some(val.to_owned());
+            }
             other => return Err(format!("unknown pack option: {other}")),
         }
-        i += 2;
+        i += 1;
     }
 
     let source = source.ok_or("Usage: inferrax pack <SRC> --out <DST.rax|DIR> [--quant <FMT>]")?;
@@ -820,7 +944,7 @@ pub fn parse_pack_args(raw: &[String]) -> Result<PackArgs, String> {
 }
 
 pub fn parse_push_args(raw: &[String]) -> Result<PushArgs, String> {
-    let args = normalize_equals_args(raw);
+    let args = raw;
     let mut source: Option<PathBuf> = None;
     let mut repo_id: Option<String> = None;
     let mut private = false;
@@ -847,25 +971,27 @@ pub fn parse_push_args(raw: &[String]) -> Result<PushArgs, String> {
             }
             return Err(format!("unexpected positional argument: '{tok}'"));
         }
-        match tok {
-            "--private" => {
-                private = true;
-                i += 1;
-                continue;
+        let (flag, eq_val) = split_flag(tok);
+        match flag {
+            "--private" => private = parse_bool_flag(flag, eq_val)?,
+            "--quant-lm-head" => quant_lm_head = parse_bool_flag(flag, eq_val)?,
+            "--model" | "-m" | "--src" => {
+                if source.is_some() {
+                    return Err("duplicate source path specification".into());
+                }
+                let val = take_val(args, &mut i, flag, eq_val)?;
+                source = Some(PathBuf::from(val));
             }
-            "--quant-lm-head" => {
-                quant_lm_head = true;
-                i += 1;
-                continue;
+            "--repo" => {
+                if repo_id.is_some() {
+                    return Err("duplicate repository specification".into());
+                }
+                let val = take_val(args, &mut i, flag, eq_val)?;
+                validate_repo_id(val)?;
+                repo_id = Some(val.to_owned());
             }
-            _ => {}
-        }
-        let val = args
-            .get(i + 1)
-            .ok_or_else(|| format!("{tok} requires a value"))?
-            .as_str();
-        match tok {
             "--quant" | "--model-format" => {
+                let val = take_val(args, &mut i, flag, eq_val)?;
                 if val.eq_ignore_ascii_case("native") || val.eq_ignore_ascii_case("auto") {
                     quant = None;
                 } else {
@@ -873,17 +999,24 @@ pub fn parse_push_args(raw: &[String]) -> Result<PushArgs, String> {
                 }
             }
             "--shard-size" => {
-                let bytes = parse_byte_size(tok, val, false)?;
+                let val = take_val(args, &mut i, flag, eq_val)?;
+                let bytes = parse_byte_size(flag, val, false)?;
                 if bytes < 64 * 1024 {
                     return Err("--shard-size must be at least 64KiB".into());
                 }
                 shard_size_bytes = Some(bytes);
             }
-            "--message" => message = Some(val.to_owned()),
-            "--revision" => revision = val.to_owned(),
+            "--message" => {
+                message = Some(take_val(args, &mut i, flag, eq_val)?.to_owned());
+            }
+            "--revision" => {
+                let val = take_val(args, &mut i, flag, eq_val)?;
+                validate_revision(val)?;
+                revision = val.to_owned();
+            }
             other => return Err(format!("unknown push option: {other}")),
         }
-        i += 2;
+        i += 1;
     }
 
     let source = source.ok_or("Usage: inferrax push <LOCAL_DIR_OR_RAX> <ORG/REPO> [options]")?;
@@ -901,7 +1034,7 @@ pub fn parse_push_args(raw: &[String]) -> Result<PushArgs, String> {
 }
 
 pub fn parse_inspect_args(raw: &[String]) -> Result<InspectArgs, String> {
-    let args = normalize_equals_args(raw);
+    let args = raw;
     let mut target: Option<String> = None;
     let mut filter: Option<String> = None;
     let mut verify = false;
@@ -922,30 +1055,28 @@ pub fn parse_inspect_args(raw: &[String]) -> Result<InspectArgs, String> {
             i += 1;
             continue;
         }
-        match tok {
-            "--verify" => {
-                verify = true;
-                i += 1;
-                continue;
+        let (flag, eq_val) = split_flag(tok);
+        match flag {
+            "--verify" => verify = parse_bool_flag(flag, eq_val)?,
+            "--offline" => offline = parse_bool_flag(flag, eq_val)?,
+            "--model" | "-m" => {
+                if target.is_some() {
+                    return Err("duplicate target/model specification".into());
+                }
+                let val = take_val(args, &mut i, flag, eq_val)?;
+                target = Some(val.to_owned());
             }
-            "--offline" => {
-                offline = true;
-                i += 1;
-                continue;
+            "--filter" => {
+                filter = Some(take_val(args, &mut i, flag, eq_val)?.to_owned());
             }
-            _ => {}
-        }
-        let val = args
-            .get(i + 1)
-            .ok_or_else(|| format!("{tok} requires a value"))?
-            .as_str();
-        match tok {
-            "--model" | "-m" => target = Some(val.to_owned()),
-            "--filter" => filter = Some(val.to_owned()),
-            "--revision" => revision = Some(val.to_owned()),
+            "--revision" => {
+                let val = take_val(args, &mut i, flag, eq_val)?;
+                validate_revision(val)?;
+                revision = Some(val.to_owned());
+            }
             other => return Err(format!("unknown inspect option: {other}")),
         }
-        i += 2;
+        i += 1;
     }
 
     let target = target.ok_or("Usage: inferrax inspect <DIR|FILE.rax|ORG/REPO> [FILTER] [--verify]")?;

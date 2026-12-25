@@ -105,6 +105,13 @@ unsafe extern "C" {
         error: *mut c_char,
         capacity: usize,
     ) -> *mut c_void;
+    fn emlx_dflash2_state_clone(
+        linear: *mut c_void,
+        model: *mut c_void,
+        src_state: *mut c_void,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> *mut c_void;
     fn emlx_dflash2_state_destroy(state: *mut c_void);
     fn emlx_dflash2_ingest(
         linear: *mut c_void,
@@ -123,6 +130,7 @@ unsafe extern "C" {
         ctx_raw: *const f32,
         ctx_base: u32,
         ctx_count: u32,
+        ctx_min_valid: u32,
         block_embeds: *const f32,
         block_len: u32,
         lm_head: *const NativeProjection,
@@ -438,6 +446,7 @@ pub struct DFlash2 {
     ingest_tokens: Cell<usize>,
     drafted_tokens: Cell<usize>,
     total_ms: Cell<f64>,
+    learned_depth: Cell<Option<DepthModel>>,
 }
 
 /// Online model-agnostic renewal-reward estimator for speculative depth / tree-size control.
@@ -461,6 +470,7 @@ struct DepthModel {
     ema_toks: f32,
     ema_ms: f32,
     last_draft_ms: f32,
+    rounds: u32,
 }
 
 impl DepthModel {
@@ -498,6 +508,7 @@ impl DepthModel {
             ema_toks: if smooth_curve { 4.2 } else { 3.3 },
             ema_ms: init_draft + v0 + v1 * 7.0,
             last_draft_ms: init_draft,
+            rounds: 0,
         }
     }
 
@@ -546,19 +557,19 @@ impl DepthModel {
     }
 
     fn observe_verify(&mut self, verified: usize, accepted: usize, verify_ms: f32) {
-        if !verify_ms.is_finite() || verify_ms <= 0.1 || verify_ms > 140.0 {
+        if !verify_ms.is_finite() || verify_ms <= 0.1 || verify_ms > 2000.0 {
             return;
         }
         let expected = self.verify_cost_ms(verified);
         let warmup = self.s_w < 6.0 || (verified < self.seen_v.len() && self.seen_v[verified] < 2.0);
         // Reject extreme cold-cache-miss or background-contention spikes without dropping
-        // legitimate high-context or high-depth MoE verify latencies.
+        // legitimate high-context or slower-GPU (M1-M4) MoE verify latencies.
         let cap = if self.smooth_curve {
-            if warmup { (expected * 3.0).max(95.0) } else { (expected * 2.2).max(40.0) }
+            if warmup { (expected * 4.0).max(240.0) } else { (expected * 2.5).max(80.0) }
         } else if warmup {
-            (expected * 2.5).max(48.0)
+            (expected * 3.5).max(160.0)
         } else {
-            (expected * 1.9).max(24.0)
+            (expected * 2.2).max(48.0)
         };
         if verify_ms <= cap {
             let fit_max = if self.smooth_curve { 15 } else { 7 };
@@ -575,8 +586,8 @@ impl DepthModel {
                     let v0 = (self.s_j2 * self.s_y - self.s_j * self.s_jy) / det;
                     let v1 = (self.s_w * self.s_jy - self.s_j * self.s_y) / det;
                     if v0.is_finite() && v1.is_finite() {
-                        self.v0_ms = v0.clamp(0.5, 40.0);
-                        self.v1_ms = v1.clamp(0.02, 5.0);
+                        self.v0_ms = v0.clamp(0.5, 250.0);
+                        self.v1_ms = v1.clamp(0.02, 25.0);
                     }
                 }
             }
@@ -592,8 +603,15 @@ impl DepthModel {
             }
             let toks = 1.0 + accepted as f32;
             let round_ms = self.last_draft_ms + verify_ms;
-            self.ema_toks = 0.88 * self.ema_toks + 0.12 * toks;
-            self.ema_ms = 0.88 * self.ema_ms + 0.12 * round_ms;
+            self.rounds = self.rounds.saturating_add(1);
+            // Converge quickly on short outputs (64 tokens = ~12-16 rounds), then smooth at 0.12.
+            let alpha = if self.rounds <= 6 {
+                (1.0 / (self.rounds as f32 + 1.0)).max(0.12)
+            } else {
+                0.12
+            };
+            self.ema_toks = (1.0 - alpha) * self.ema_toks + alpha * toks;
+            self.ema_ms = (1.0 - alpha) * self.ema_ms + alpha * round_ms;
         }
     }
 
@@ -606,6 +624,7 @@ impl DepthModel {
 pub struct Session {
     state: NonNull<c_void>,
     fed: usize,
+    valid_from: usize,
     pending: Vec<f32>,
     concat_dim: usize,
     window: usize,
@@ -1217,6 +1236,7 @@ impl DFlash2 {
             ingest_tokens: Cell::new(0),
             drafted_tokens: Cell::new(0),
             total_ms: Cell::new(0.0),
+            learned_depth: Cell::new(None),
         })
     }
 
@@ -1324,10 +1344,22 @@ impl DFlash2 {
         let hidden = self.cfg.hidden as usize;
         let k = self.cfg.selector_top_k as usize;
         let rank = self.cfg.selector_rank as usize;
-        let depth_model = DepthModel::new(self.cfg.weight_bits, self.is_inkling_target);
+        let depth_model = match self.learned_depth.get() {
+            Some(mut m) => {
+                // Keep learned hardware verify curve warm across requests, while resetting
+                // short-term acceptance rate rounds so each prompt adapts fast.
+                m.rounds = 0;
+                for v in &mut m.seen_v {
+                    *v = (*v * 0.5).min(4.0);
+                }
+                m
+            }
+            None => DepthModel::new(self.cfg.weight_bits, self.is_inkling_target),
+        };
         Ok(Session {
             state,
             fed: 0,
+            valid_from: 0,
             pending: Vec::new(),
             concat_dim: self.target_layer_ids.len() * hidden,
             window: self.cfg.window as usize,
@@ -1346,6 +1378,54 @@ impl DFlash2 {
             topk_ids: vec![0u32; max_d * k],
             topk_vals: vec![0.0f32; max_d * k],
             ph: vec![0.0f32; rank],
+            suffix: SuffixIndex::new(),
+        })
+    }
+
+    /// Persist a session's learned target verify latency curve onto the draft model
+    /// so subsequent requests skip cold hardware calibration.
+    pub fn record_session_depth(&self, session: &Session) {
+        if session.depth_model.rounds > 0 {
+            self.learned_depth.set(Some(session.depth_model));
+        }
+    }
+
+    /// Deep-clone an existing session's Metal KV ring buffer and metadata for concurrent
+    /// prefix-cache hits without losing warm DFlash2 KV context.
+    pub fn clone_session(&self, src: &Session) -> Result<Session, String> {
+        let mut error = [0_u8; 4096];
+        let ptr = unsafe {
+            emlx_dflash2_state_clone(
+                self.linear_ptr,
+                self.handle.as_ptr(),
+                src.state.as_ptr(),
+                error.as_mut_ptr().cast(),
+                error.len(),
+            )
+        };
+        let state = NonNull::new(ptr).ok_or_else(|| metal_error(&error))?;
+        Ok(Session {
+            state,
+            fed: src.fed,
+            valid_from: src.valid_from,
+            pending: src.pending.clone(),
+            concat_dim: src.concat_dim,
+            window: src.window,
+            sharp: src.sharp,
+            est_draft_ms: src.est_draft_ms,
+            depth_model: src.depth_model,
+            ema_chosen: src.ema_chosen,
+            full_accept_streak: 0,
+            last_probs: [0.0; 16],
+            last_is_suffix: [false; 16],
+            last_proposed: 0,
+            seen_max_regular: src.seen_max_regular,
+            tail_start: src.tail_start,
+            block_embeds: Vec::with_capacity(src.block_embeds.capacity()),
+            out_proj: vec![0.0f32; src.out_proj.len()],
+            topk_ids: vec![0u32; src.topk_ids.len()],
+            topk_vals: vec![0.0f32; src.topk_vals.len()],
+            ph: vec![0.0f32; src.ph.len()],
             suffix: SuffixIndex::new(),
         })
     }
@@ -1400,6 +1480,7 @@ impl DFlash2 {
                     if ctx_count > 0 { ctx_buf.as_ptr() } else { ptr::null() },
                     pos,
                     ctx_count as u32,
+                    0,
                     blk_buf.as_ptr(),
                     block_len as u32,
                     head_ptr,
@@ -1577,6 +1658,7 @@ impl DFlash2 {
                 tail_ptr,
                 session.fed as u32,
                 remaining as u32,
+                session.valid_from as u32,
                 session.block_embeds.as_ptr(),
                 block_len as u32,
                 &native_head,
@@ -1816,6 +1898,7 @@ impl DFlash2 {
                 tail_ptr,
                 session.fed as u32,
                 remaining as u32,
+                session.valid_from as u32,
                 session.block_embeds.as_ptr(),
                 block_len as u32,
                 &native_head,
@@ -2406,9 +2489,30 @@ fn apply_rms_norm(x: &mut [f32], weight: &[f32], eps: f32) {
 fn choose_optimal_depth(probs: &[f32], min_drafts: usize, sharp: f32, draft_ms: f32, model: &DepthModel) -> usize {
     // Exact Dinkelbach renewal-reward criterion for maximizing long-run tok/s:
     //   argmax_{j in min_drafts..=n} [ (1 + sum_{i=1..j} prod_{t<i} p_t^sharp) - R * (draft_ms + v0 + v1 * j) ]
-    // Marginal token j is kept iff its cumulative acceptance probability exceeds R * v1.
-    let rate = model.rate_tok_per_ms();
+    // Cap opportunity-cost rate at the current round's achievable peak tok/ms so brief
+    // lower-confidence stretches don't collapse linear drafting to 0 under a stale high EMA.
     let min_step = 0.25 * model.v1_ms;
+    let mut best_inst_rate = 0.0f32;
+    {
+        let mut cum_i = 1.0f32;
+        let mut exp_i = 1.0f32;
+        let mut cv_i = 0.0f32;
+        for j in 0..=probs.len() {
+            let base = model.verify_cost_ms(j);
+            cv_i = if j == 0 { base } else { base.max(cv_i + min_step) };
+            if j > 0 {
+                cum_i *= probs[j - 1].clamp(1e-6, 1.0).powf(sharp);
+                exp_i += cum_i;
+            }
+            if j >= min_drafts {
+                let r = exp_i / (draft_ms + cv_i).max(0.5);
+                if r > best_inst_rate {
+                    best_inst_rate = r;
+                }
+            }
+        }
+    }
+    let rate = model.rate_tok_per_ms().min(best_inst_rate);
     let mut best_j = min_drafts.min(probs.len());
     let mut best_val = f32::NEG_INFINITY;
     let mut cum = 1.0f32;
@@ -2511,6 +2615,7 @@ impl Session {
             let drop_rows = pending_rows - keep_ctx;
             self.pending.drain(..drop_rows * self.concat_dim);
             self.fed += drop_rows;
+            self.valid_from = self.fed;
         }
         Ok(())
     }
@@ -2522,7 +2627,10 @@ impl Session {
     /// Advance the logical context counter for prompt prefix positions dropped
     /// before DFlash2's sliding window during fast long-context prefill.
     pub fn skip_context(&mut self, rows: usize) {
-        self.fed += rows;
+        if rows > 0 {
+            self.fed += rows;
+            self.valid_from = self.fed;
+        }
     }
 
     /// Calibrate confidence sharpness online from actual target acceptance (linear chain).
@@ -3172,7 +3280,7 @@ mod tests {
         let ok = unsafe {
             emlx_dflash2_step(
                 draft.linear_ptr, draft.handle.as_ptr(), sess.state.as_ptr(),
-                sess.pending.as_ptr(), 0, 2, blk.as_ptr(), 5,
+                sess.pending.as_ptr(), 0, 2, 0, blk.as_ptr(), 5,
                 ptr::null(), 0, 0,
                 out_hidden.as_mut_ptr(), out_proj.as_mut_ptr(),
                 topk_ids.as_mut_ptr(), topk_vals.as_mut_ptr(),
@@ -3184,7 +3292,7 @@ mod tests {
         let ok2 = unsafe {
             emlx_dflash2_step(
                 draft.linear_ptr, draft.handle.as_ptr(), sess.state.as_ptr(),
-                ptr::null(), 2, 0, blk.as_ptr(), 5,
+                ptr::null(), 2, 0, 0, blk.as_ptr(), 5,
                 &native_head, 1024, 1792,
                 ptr::null_mut(), out_proj.as_mut_ptr(),
                 topk_ids.as_mut_ptr(), topk_vals.as_mut_ptr(),
@@ -3230,7 +3338,7 @@ mod tests {
         let ok_q8 = unsafe {
             emlx_dflash2_step(
                 draft_q8.linear_ptr, draft_q8.handle.as_ptr(), sess_q8.state.as_ptr(),
-                sess_q8.pending.as_ptr(), 0, 2, blk.as_ptr(), 5,
+                sess_q8.pending.as_ptr(), 0, 2, 0, blk.as_ptr(), 5,
                 ptr::null(), 0, 0,
                 out_hidden_q8.as_mut_ptr(), out_proj_q8.as_mut_ptr(),
                 topk_ids_q8.as_mut_ptr(), topk_vals_q8.as_mut_ptr(),
@@ -3266,7 +3374,7 @@ mod tests {
         let ok_q4 = unsafe {
             emlx_dflash2_step(
                 draft_q4.linear_ptr, draft_q4.handle.as_ptr(), sess_q4.state.as_ptr(),
-                sess_q4.pending.as_ptr(), 0, 2, blk.as_ptr(), 5,
+                sess_q4.pending.as_ptr(), 0, 2, 0, blk.as_ptr(), 5,
                 ptr::null(), 0, 0,
                 out_hidden_q4.as_mut_ptr(), out_proj_q4.as_mut_ptr(),
                 topk_ids_q4.as_mut_ptr(), topk_vals_q4.as_mut_ptr(),
@@ -3332,7 +3440,7 @@ mod tests {
         let ok_q4_ref = unsafe {
             emlx_dflash2_step(
                 draft_q4_oracle.linear_ptr, draft_q4_oracle.handle.as_ptr(), sess_q4_oracle.state.as_ptr(),
-                sess_q4_oracle.pending.as_ptr(), 0, 2, blk.as_ptr(), 5,
+                sess_q4_oracle.pending.as_ptr(), 0, 2, 0, blk.as_ptr(), 5,
                 ptr::null(), 0, 0,
                 out_hidden_q4_ref.as_mut_ptr(), out_proj_q4_ref.as_mut_ptr(),
                 topk_ids_q4.as_mut_ptr(), topk_vals_q4.as_mut_ptr(),
@@ -3380,7 +3488,7 @@ mod tests {
             let ok_q = unsafe {
                 emlx_dflash2_step(
                     df_q.linear_ptr, df_q.handle.as_ptr(), s_q.state.as_ptr(),
-                    s_q.pending.as_ptr(), 0, 2, blk.as_ptr(), 5,
+                    s_q.pending.as_ptr(), 0, 2, 0, blk.as_ptr(), 5,
                     ptr::null(), 0, 0,
                     h_q.as_mut_ptr(), p_q.as_mut_ptr(),
                     topk_ids_q4.as_mut_ptr(), topk_vals_q4.as_mut_ptr(),

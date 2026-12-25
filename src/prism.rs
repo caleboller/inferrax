@@ -34,6 +34,12 @@ impl Prism {
         Self::from_metadata(&config, &metadata)
     }
 
+    pub(crate) fn load_from_bytes(config: &Value, hadamard_bytes: &[u8]) -> Result<Self, String> {
+        let metadata: Value = serde_json::from_slice(hadamard_bytes)
+            .map_err(|e| format!("hadamard.json: {e}"))?;
+        Self::from_metadata(config, &metadata)
+    }
+
     fn from_metadata(config: &Value, metadata: &Value) -> Result<Self, String> {
         expect(config, "schema_version", 2)?;
         expect(config, "model_type", "prism_hadamard_qwen35")?;

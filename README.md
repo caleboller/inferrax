@@ -7,7 +7,7 @@
 
 # Inferrax
 
-Native Rust and Metal inference engine and OpenAI/Anthropic server for Apple Silicon. Reads MLX SafeTensors checkpoints directly via read-only `mmap` with no Python, MLX runtime, or `llama.cpp` dependency, and runs 95B-A7B MoE checkpoints in ~23 GiB of unified memory with zero macOS swap.
+Native Rust and Metal inference engine and OpenAI/Anthropic server for Apple Silicon. Reads MLX SafeTensors, pre-packed `.rax` checkpoints, and Hugging Face repos directly with no Python, MLX runtime, or `llama.cpp` dependency, and runs 95B-A7B MoE checkpoints in ~23 GiB of unified memory with zero macOS swap.
 
 <p align="center">
   <picture>
@@ -25,31 +25,46 @@ Native Rust and Metal inference engine and OpenAI/Anthropic server for Apple Sil
 ```bash
 cargo build --release --locked
 
-# Download any supported MLX checkpoint (Hugging Face cache snapshot symlinks work directly)
-hf download mlx-community/Qwen3.5-9B-MLX-bf16
+# Direct Hugging Face pull + unified serve + Ollama-style agent launcher
+./target/release/inferrax --model erfanzar/Qwen4-rax --harness xerxes --cc 4 --max-model-len 131k --quant mxfp4
+./target/release/inferrax launch claude   --model lmstudio-community/Qwen4-35B-A3B-MLX-4bit --max-model-len 131k --kv-cache int8
+./target/release/inferrax launch codex    --model lmstudio-community/Qwen4-35B-A3B-MLX-4bit --max-model-len 131k --kv-cache int8
+./target/release/inferrax launch hermes   --model lmstudio-community/Inkling-2-Mini-MLX-4bit --max-model-len 131k
+./target/release/inferrax launch opencode --model ./local-model -- --continue
+
+# Pack any local dir or HF repo into a zero-requant .rax checkpoint (single file or sharded) and push to HF Hub
+./target/release/inferrax pack  /path/to/model --out ./model-mxfp4.rax --quant mxfp4
+./target/release/inferrax inspect ./model-mxfp4.rax --verify
+./target/release/inferrax push  ./model-mxfp4.rax your-org/model-rax --private
 
 # Run a 95B-A7B MoE (46.55 GiB on disk) in ~23 GiB RAM on a 32-36 GiB Mac
-./target/release/inferrax serve /path/to/Mistral-Large-5-95B-A7B \
-  --quant mxfp4 --expert-cache-mib 19456 --max-model-len 131072 --cc 4 --port 8085
+./target/release/inferrax serve --model /path/to/Mistral-Large-5-95B-A7B \
+  --quant mxfp4 --expert-cap 19g --max-model-len 131k --cc 4 --port 8085
 
 # Serve Qwen4-35B-A3B with MXFP4 DFlash2 speculative decoding + INT8 KV cache (up to 321 tok/s)
-./target/release/inferrax serve /path/to/lmstudio-community/Qwen4-35B-A3B-MLX-4bit \
+./target/release/inferrax serve --model /path/to/lmstudio-community/Qwen4-35B-A3B-MLX-4bit \
   --draft /path/to/RadixArk/Qwen4-35B-A3B-Dflash2 --draft-format mxfp4 --kv-cache int8 --cc 4 --port 8080
 
 # Serve Inkling-2-Mini with branching-tree DFlash2 (up to 207 tok/s, 100% bit-exact parity)
 # or native 8-token DSpark/MTP (0.43 s cold boot, up to 148 tok/s via --draft /path/to/mtp.safetensors)
-./target/release/inferrax serve /path/to/lmstudio-community/Inkling-2-Mini-MLX-4bit \
-  --draft /path/to/incoai/Inkling-2-Mini-DFlash2 --draft-format mxfp8 --expert-cache-mib 16384 --port 8080
+./target/release/inferrax serve --model /path/to/lmstudio-community/Inkling-2-Mini-MLX-4bit \
+  --draft /path/to/incoai/Inkling-2-Mini-DFlash2 --draft-format mxfp8 --expert-cap 16g --port 8080
 
 # Serve a dense BF16 checkpoint quantized on load to int8-row or nvfp4
-./target/release/inferrax serve /path/to/Qwen3.5-9B-MLX-bf16 --quant nvfp4 --port 8080
+./target/release/inferrax serve --model mlx-community/Qwen3.5-9B-MLX-bf16 --quant nvfp4 --port 8080
 ```
 
-Point any OpenAI client or Claude Code at the server:
+Or connect any client manually to a running server (`--config-only` writes the harness config without spawning the CLI):
 
 ```bash
-ANTHROPIC_BASE_URL=http://127.0.0.1:8085 ANTHROPIC_API_KEY=local claude
+ANTHROPIC_BASE_URL=http://127.0.0.1:8085 ANTHROPIC_AUTH_TOKEN=inferrax ANTHROPIC_API_KEY="" claude --model Qwen4-35B-A3B
 ```
+
+### `.rax` checkpoints, Hugging Face Hub & agent harnesses
+
+- **`.rax` pre-packed format (`pack` / `convert` / `inspect --verify`)**: stores 256-byte-aligned pre-quantized tensors (`mxfp4`, `mxfp8`, `nvfp4`, `int4`, `int8`, `bf16`, `fp16`) alongside embedded `config.json`, `tokenizer.json`, `preprocessor_config.json`, and `hadamard.json` with SHA-256 header/payload/tensor checksums. Vision towers (`visual.*`), routers, norms, and `lm_head` (under 4-bit) automatically stay native precision unless `--quant-lm-head` is passed.
+- **Native Hugging Face Hub read/write (`--model org/repo[@rev][:subpath]`, `push`)**: pure-Rust TLS client (no Python `huggingface_hub` dependency) with HF-standard `~/.cache/huggingface/hub` reuse, HTTP `Range` resume, `--offline` mode, cross-origin auth-header stripping, and LFS/multipart `push` (`HF_TOKEN` or `~/.cache/huggingface/token`).
+- **Ollama-style agent launchers (`launch <harness>` or `--harness <name>`)**: supports **`xerxes`**, **`hermes`**, **`claude`**, **`codex`**, and **`opencode`**. Fast-fails if the CLI binary isn't installed, picks an ephemeral auto-port to avoid collisions, merges each agent's native config non-destructively (JSONC-safe for OpenCode, comment/doc-marker-safe for Hermes YAML), serves in the background, forwards `-- <args...>` verbatim, and shuts down cleanly with a session debrief on exit.
 
 ### Vision input (Qwen4 and Qwen3.5 VLMs)
 
@@ -92,17 +107,20 @@ With `--quant mxfp4 --expert-cache-mib 19456`, total peak `phys_footprint` stays
 
 ## CLI and telemetry HUD
 
-`inferrax serve` includes an OpenAI + Anthropic HTTP/SSE server (`/v1/chat/completions`, `/v1/completions`, `/v1/messages`, `/v1/messages/count_tokens`, `/v1/models`, `/health`), streaming thinking and tool-call parsers, rolling multi-checkpoint prefix caching, and a live Braille telemetry HUD (`--plain` for scrolling logs):
+`inferrax serve` includes an OpenAI + Anthropic HTTP/SSE server (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`, `/v1/messages`, `/v1/messages/count_tokens`, `/v1/models`, `/v1/harness`, `/props`, `/health`), streaming thinking and tool-call parsers (Qwen4/Qwen3.5 XML, Inkling-2 native, Mistral JSON), rolling multi-checkpoint prefix caching, and a live Braille telemetry HUD (`--plain` for scrolling logs):
 
 <p align="center">
   <img src="docs/hud-dark.gif" alt="Animated preview of inferrax serve live terminal telemetry deck showing throughput waveform, unified memory chart, subsystem gauges, and live streaming requests." width="820">
 </p>
 
 ```bash
-./target/release/inferrax chat /path/to/model --thinking high       # Interactive chat + /stats HUD
-./target/release/inferrax inspect /path/to/model                    # Checkpoint scanner + dtype footprint
-./target/release/inferrax generate /path/to/model "Hello" 32        # Direct greedy generation
-./target/release/inferrax bench                                     # Verified resident Metal MoE microbenchmark
+./target/release/inferrax launch xerxes --model org/repo --max-model-len 131k   # Serve + launch agent CLI
+./target/release/inferrax pack   ./model --out ./model-mxfp4.rax --quant mxfp4  # Pack pre-quantized .rax
+./target/release/inferrax push   ./model-mxfp4.rax org/model-rax --private      # Publish to HF Hub (LFS)
+./target/release/inferrax inspect ./model-mxfp4.rax --verify                    # Scan + SHA-256 verify
+./target/release/inferrax chat   --model /path/to/model --thinking high         # Interactive chat + /stats HUD
+./target/release/inferrax generate /path/to/model "Hello" 32                    # Direct greedy generation
+./target/release/inferrax bench                                                 # Verified resident Metal MoE microbenchmark
 ```
 
 ---
@@ -243,14 +261,17 @@ Measured with [`examples/quant_kld.rs`](examples/quant_kld.rs) over 261 full-voc
 - `src/experts.rs`, `src/checkpoint.rs` - read-only mmap SafeTensors loader (following HF cache symlinks), on-load requantization, and bounded SLRU GPU slab pool.
 - `src/scheduler.rs`, `vendor/surgecore/` - eSurge continuous batching, rolling multi-checkpoint prefix cache with multimodal hashing, and speculative verification.
 - `src/dflash2.rs`, `native/dflash2.{metal,inc}` - Rust/Metal DFlash2 draft model runtime with adaptive Dinkelbach depth sizing.
-- `src/server.rs`, `src/ui.rs` - OpenAI/Anthropic HTTP/SSE server, tool/thinking parsers, and live terminal telemetry deck.
+- `src/rax.rs` - zero-requant `.rax` single-file and sharded pre-packed checkpoint format with 256-byte Metal alignment, embedded configs/tokenizer/vision assets, and SHA-256 integrity verification.
+- `src/hf.rs` - pure-Rust Hugging Face Hub client for direct model pull (`Range` resume, HF cache reuse, `--offline`) and LFS/multipart `push`.
+- `src/harness.rs`, `src/cli.rs` - pluggable Ollama-style agent CLI launcher layer (`xerxes`, `hermes`, `claude`, `codex`, `opencode`) and unified ergonomic CLI parser (`131k`, `16g`, `--cc`, `--harness`, `--no-draft`).
+- `src/server.rs`, `src/ui.rs` - OpenAI (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`) + Anthropic (`/v1/messages`) HTTP/SSE server, tool/thinking parsers, and live terminal telemetry deck.
 - `src/mistral5.rs`, `src/qwen4.rs`, `src/qwen35.rs`, `src/decoder.rs` - model execution graphs.
 
 ## Build & test
 
 ```bash
-cargo test --release --locked -p surgecore        # Scheduler core tests
-cargo test --release --locked                     # Full Rust + Metal GPU test suite (252 + 52 surgecore tests)
+cargo test --release --locked -p surgecore        # Scheduler core tests (52 tests)
+cargo test --release --locked                     # Full Rust + Metal GPU test suite (265 + 52 surgecore = 317 tests)
 ```
 
 ## License

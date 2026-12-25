@@ -2,10 +2,16 @@
 //! Model execution stays in the library.
 
 use inferrax::{
-    ActQuantMode, Checkpoint, DFlash2, QuantFormat, Server, greedy_token,
-    cli::{ChatArgs, ServeArgs},
-    harness::{HarnessLaunchContext, resolve_harness, spawn_harness},
-    hf::{HfOptions, ModelSpec, ResolvedModel, parse_model_spec, resolve_hf_repo, resolve_model_spec},
+    ActQuantMode, Checkpoint, DFlash2, KvCacheMode, QuantFormat, Server, greedy_token,
+    cli::{ChatArgs, ServeArgs, parse_byte_size, parse_token_count},
+    harness::{
+        HarnessLaunchContext, forward_signal_to_active_child, preflight_executable,
+        resolve_harness, spawn_harness,
+    },
+    hf::{
+        HfOptions, ModelSpec, ResolvedModel, parse_model_spec, resolve_hf_repo,
+        resolve_model_spec, validate_revision,
+    },
     rax,
     scheduler::{Scheduler, SchedulerOptions},
     server::{ChatDelta, ChatFormatter, ChatTurn},
@@ -22,17 +28,33 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tokenizers::Tokenizer;
 
-// Minimal async-signal-safe SIGINT handler so `inferrax serve` interrupts any
-// in-flight prefill and exits cleanly on first Ctrl-C, and forces immediate
-// POSIX `_exit(130)` on a second Ctrl-C so it can never hang.
+// Minimal async-signal-safe SIGINT/SIGTERM handlers so `inferrax serve` interrupts any
+// in-flight prefill, restores the terminal alternate screen if active, and exits cleanly
+// on first signal, or forces immediate POSIX `_exit` on a second signal so it can never hang.
 static SIGINT_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static TUI_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-extern "C" fn handle_sigint(_sig: i32) {
+const SIGINT: i32 = 2;
+const SIGTERM: i32 = 15;
+
+fn restore_tui_async_safe() {
+    if TUI_ACTIVE.swap(false, Ordering::Relaxed) {
+        const SEQ: &[u8] = b"\x1b[?25h\x1b[?1049l";
+        // SAFETY: `write(2)` is async-signal-safe per POSIX.
+        unsafe {
+            let _ = write(2, SEQ.as_ptr().cast(), SEQ.len());
+        }
+    }
+}
+
+extern "C" fn handle_stop_signal(sig: i32) {
     let n = SIGINT_COUNT.fetch_add(1, Ordering::Relaxed);
     inferrax::request_interrupt();
     if n >= 1 {
+        restore_tui_async_safe();
+        let code = if sig == SIGTERM { 143 } else { 130 };
         // SAFETY: `_exit` is async-signal-safe per POSIX.
-        unsafe { _exit(130); }
+        unsafe { _exit(code); }
     }
 }
 
@@ -42,18 +64,25 @@ extern "C" fn handle_sigint(_sig: i32) {
 // the background `inferrax` server.
 extern "C" fn pass_sigint_to_child(_sig: i32) {}
 
+// Forward SIGTERM cleanly to the active child harness and interrupt the background server.
+extern "C" fn handle_launcher_sigterm(_sig: i32) {
+    forward_signal_to_active_child(SIGTERM);
+    inferrax::request_interrupt();
+}
+
 unsafe extern "C" {
     fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    fn write(fd: i32, buf: *const std::ffi::c_void, count: usize) -> isize;
     fn _exit(status: i32) -> !;
 }
 
 fn install_sigint_bridge(shutdown: Arc<AtomicBool>) -> thread::JoinHandle<()> {
-    const SIGINT: i32 = 2;
     SIGINT_COUNT.store(0, Ordering::Relaxed);
     inferrax::clear_interrupt();
-    // SAFETY: `handle_sigint` only performs lock-free atomic ops and async-signal-safe `_exit`.
+    // SAFETY: `handle_stop_signal` only performs lock-free atomic ops and async-signal-safe syscalls.
     unsafe {
-        signal(SIGINT, handle_sigint);
+        signal(SIGINT, handle_stop_signal);
+        signal(SIGTERM, handle_stop_signal);
     }
     thread::spawn(move || {
         while !shutdown.load(Ordering::Relaxed) {
@@ -126,23 +155,61 @@ fn positive(name: &str, value: &str, max: usize) -> Result<usize, String> {
 }
 
 pub(super) fn run(cmd: &str, model_spec: &str, raw_args: &[String]) -> Result<(), String> {
-    let args_vec: Vec<&str> = raw_args.iter().map(String::as_str).collect();
-    let mut args = args_vec.as_slice();
     let is_batch = matches!(cmd, "batch" | "bench-batch");
     let (mut expert, mut shared, mut lookahead) = (None, None, None);
-    let (mut draft_dir, mut draft_fmt, mut draft_clip): (
-        Option<&str>,
+    let (mut draft_spec, mut draft_fmt, mut draft_clip): (
+        Option<String>,
         Option<QuantFormat>,
         Option<Option<f32>>,
     ) = (None, None, None);
     let mut target_quant: Option<Option<QuantFormat>> = None;
     let mut act_quant: Option<ActQuantMode> = None;
-    while let [rest @ .., flag, n] = args {
-        match *flag {
+    let mut kv_cache: Option<KvCacheMode> = None;
+    let mut max_model_len: Option<usize> = None;
+    let mut revision: Option<String> = None;
+    let mut offline = false;
+    let mut no_draft = false;
+    let mut positional: Vec<&str> = Vec::new();
+
+    let mut i = 0;
+    while i < raw_args.len() {
+        let tok = raw_args[i].as_str();
+        if !tok.starts_with('-') {
+            positional.push(tok);
+            i += 1;
+            continue;
+        }
+        let (flag, eq_val) = if tok.starts_with("--") {
+            match tok.split_once('=') {
+                Some((k, v)) => (k, Some(v)),
+                None => (tok, None),
+            }
+        } else {
+            (tok, None)
+        };
+        let next_val = |idx: &mut usize| -> Result<&str, String> {
+            if let Some(v) = eq_val {
+                Ok(v)
+            } else {
+                let v = raw_args
+                    .get(*idx + 1)
+                    .ok_or_else(|| format!("{flag} requires a value"))?;
+                *idx += 1;
+                Ok(v.as_str())
+            }
+        };
+        match flag {
+            "--offline" => {
+                offline = eq_val.map_or(true, |v| !matches!(v.to_ascii_lowercase().as_str(), "false" | "0" | "no" | "off"));
+            }
+            "--no-draft" => {
+                no_draft = eq_val.map_or(true, |v| !matches!(v.to_ascii_lowercase().as_str(), "false" | "0" | "no" | "off"));
+            }
             "--quant" | "--model-format" => {
                 if target_quant.is_some() {
                     return Err(format!("duplicate {flag}"));
                 }
+                let n = next_val(&mut i)?;
                 if n.eq_ignore_ascii_case("native") || n.eq_ignore_ascii_case("auto") {
                     target_quant = Some(None);
                 } else {
@@ -153,57 +220,76 @@ pub(super) fn run(cmd: &str, model_spec: &str, raw_args: &[String]) -> Result<()
                 if act_quant.is_some() {
                     return Err(format!("duplicate {flag}"));
                 }
-                act_quant = Some(ActQuantMode::parse(n)?);
+                act_quant = Some(ActQuantMode::parse(next_val(&mut i)?)?);
             }
-            "--expert-cache-mib" => {
+            "--kv-cache" => {
+                if kv_cache.is_some() {
+                    return Err(format!("duplicate {flag}"));
+                }
+                kv_cache = Some(KvCacheMode::parse(next_val(&mut i)?)?);
+            }
+            "--max-model-len" => {
+                if max_model_len.is_some() {
+                    return Err(format!("duplicate {flag}"));
+                }
+                max_model_len = Some(parse_token_count(flag, next_val(&mut i)?, i32::MAX as usize - 1)?);
+            }
+            "--revision" => {
+                if revision.is_some() {
+                    return Err(format!("duplicate {flag}"));
+                }
+                let r = next_val(&mut i)?;
+                validate_revision(r)?;
+                revision = Some(r.to_owned());
+            }
+            "--expert-cache-mib" | "--expert-cap" => {
                 if expert.is_some() {
                     return Err(format!("duplicate {flag}"));
                 }
-                let v = n
-                    .parse::<usize>()
-                    .map_err(|_| format!("invalid {flag} value: {n}"))?;
+                let bytes = parse_byte_size(flag, next_val(&mut i)?, true)?;
                 expert = Some(
-                    v.checked_mul(1 << 20)
-                        .ok_or_else(|| format!("invalid {flag} size in MiB"))?,
+                    usize::try_from(bytes).map_err(|_| format!("invalid {flag} size"))?,
                 );
             }
             "--shared-cache-mib" => {
                 if shared.is_some() {
                     return Err(format!("duplicate {flag}"));
                 }
-                let v = n
-                    .parse::<usize>()
-                    .map_err(|_| format!("invalid {flag} value: {n}"))?;
+                let bytes = parse_byte_size(flag, next_val(&mut i)?, true)?;
                 shared = Some(
-                    v.checked_mul(1 << 20)
-                        .ok_or_else(|| format!("invalid {flag} size in MiB"))?,
+                    usize::try_from(bytes).map_err(|_| format!("invalid {flag} size"))?,
                 );
             }
             "--lookahead" => {
                 if lookahead.is_some() {
                     return Err(format!("duplicate {flag}"));
                 }
-                lookahead = Some(
-                    n.parse::<usize>()
-                        .map_err(|_| format!("invalid {flag} value: {n}"))?,
-                );
+                let n = next_val(&mut i)?;
+                let v = n
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid {flag} value: {n}"))?;
+                if v > 15 {
+                    return Err(format!("{flag} must be between 0 and 15 (got {v})"));
+                }
+                lookahead = Some(v);
             }
             "--draft" => {
-                if draft_dir.is_some() {
+                if draft_spec.is_some() {
                     return Err(format!("duplicate {flag}"));
                 }
-                draft_dir = Some(*n);
+                draft_spec = Some(next_val(&mut i)?.to_owned());
             }
             "--draft-format" => {
                 if draft_fmt.is_some() {
                     return Err(format!("duplicate {flag}"));
                 }
-                draft_fmt = Some(QuantFormat::parse(n)?);
+                draft_fmt = Some(QuantFormat::parse(next_val(&mut i)?)?);
             }
             "--draft-clip" if is_batch => {
                 if draft_clip.is_some() {
                     return Err(format!("duplicate {flag}"));
                 }
+                let n = next_val(&mut i)?;
                 if n.eq_ignore_ascii_case("auto") {
                     draft_clip = Some(None);
                 } else {
@@ -215,18 +301,29 @@ pub(super) fn run(cmd: &str, model_spec: &str, raw_args: &[String]) -> Result<()
                     draft_clip = Some(Some(v));
                 }
             }
-            _ => break,
+            other => return Err(format!("unknown {cmd} option: {other}")),
         }
-        args = rest;
+        i += 1;
     }
+    let args = positional.as_slice();
     let start = Instant::now();
     let resolved = resolve_cli_model(
         model_spec,
-        None,
-        false,
+        revision.as_deref(),
+        offline,
         target_quant.flatten(),
     )?;
     let dir = resolved.model_path.as_path();
+    let mut resolved_draft = if no_draft {
+        None
+    } else if let Some(dspec) = &draft_spec {
+        Some(resolve_cli_model(dspec, None, offline, draft_fmt)?.model_path)
+    } else {
+        resolved.companion_draft.clone()
+    };
+    if no_draft {
+        lookahead = Some(0);
+    }
     // SAFETY: all generation commands require completed, immutable checkpoints.
     let mut model = unsafe { Checkpoint::open(dir) }?;
     let (rec_shared, rec_expert) = inferrax::server::recommended_cache_budgets(&model);
@@ -238,33 +335,38 @@ pub(super) fn run(cmd: &str, model_spec: &str, raw_args: &[String]) -> Result<()
     if let Some(aq) = act_quant {
         model.set_act_quant(aq);
     }
+    if let Some(kv) = kv_cache {
+        model.set_kv_cache(kv);
+    }
     model.set_expert_cache_bytes(cache_bytes)?;
     model.set_shared_cache_bytes(shared_bytes);
     if matches!(cmd, "bench-decode" | "bench-batch") {
         let _ = model.prewarm_experts();
     }
-    if let Some(dpath) = draft_dir {
-        if model.is_inkling2_mtp_target() && !Checkpoint::is_dflash2_dir(Path::new(dpath)) {
+    if let Some(dpath) = resolved_draft.as_deref() {
+        if model.is_inkling2_mtp_target() && !Checkpoint::is_dflash2_dir(dpath) {
             let fmt = draft_fmt.unwrap_or(QuantFormat::MxFp8);
-            model.set_mtp_path(Path::new(dpath), fmt)?;
-            draft_dir = None;
+            model.set_mtp_path(dpath, fmt)?;
+            resolved_draft = None;
         }
     }
     if is_batch {
         let [count, slots, budget, prompts @ ..] = args else {
-            return Err(super::USAGE.into());
+            return Err(format!(
+                "Usage: inferrax {cmd} <MODEL> <NEW_TOKENS> <CC> <TOKEN_BUDGET> <PROMPT...>"
+            ));
         };
         if prompts.is_empty() {
             return Err("batch requires at least one prompt".into());
         }
         let count = positive("NEW_TOKENS", count, 65536)?;
         let slots = positive("MAX_SEQUENCES", slots, 4096)?;
-        let budget = positive("TOKEN_BUDGET", budget, i32::MAX as usize)?;
+        let budget = parse_token_count("TOKEN_BUDGET", budget, i32::MAX as usize)?;
         let t = tokenizer(dir)?;
-        if let Some(dpath) = draft_dir {
+        if let Some(dpath) = resolved_draft.as_deref() {
             let fmt = draft_fmt.unwrap_or(QuantFormat::MxFp4);
             // SAFETY: immutable DFlash2 draft checkpoint directory.
-            let mut draft = unsafe { DFlash2::open_with_format(Path::new(dpath), &model, fmt) }?;
+            let mut draft = unsafe { DFlash2::open_with_format(dpath, &model, fmt) }?;
             let draft_limit = draft.max_tree_drafts();
             let max_drafts = lookahead
                 .unwrap_or(draft_limit)
@@ -273,20 +375,47 @@ pub(super) fn run(cmd: &str, model_spec: &str, raw_args: &[String]) -> Result<()
                 None => draft.set_throughput_sizing(true, 0),
                 Some(c) => draft.set_adaptive_clip(c, 0),
             }
-            let scheduler = Scheduler::with_dflash2(&model, &draft, slots, budget, max_drafts)?;
+            let scheduler = Scheduler::with_options(
+                &model,
+                Some(&draft),
+                SchedulerOptions {
+                    max_sequences: slots,
+                    token_budget: budget,
+                    lookahead: max_drafts,
+                    max_model_len,
+                    prefix_cache_entries: 0,
+                },
+            )?;
             let measure = (cmd == "bench-batch").then_some((&model, max_drafts));
             return batch(scheduler, &t, prompts, count, measure);
         }
         let window = lookahead.unwrap_or_else(|| model.default_mtp_lookahead());
-        let mut scheduler = Scheduler::with_lookahead(&model, slots, budget, window)?;
+        let mut scheduler = Scheduler::with_options(
+            &model,
+            None,
+            SchedulerOptions {
+                max_sequences: slots,
+                token_budget: budget,
+                lookahead: window,
+                max_model_len,
+                prefix_cache_entries: 0,
+            },
+        )?;
         if window > 0 && !model.has_builtin_mtp() {
             scheduler.set_draft_tokenizer(&t);
         }
         let measure = (cmd == "bench-batch").then_some((&model, window));
         return batch(scheduler, &t, prompts, count, measure);
     }
+    if resolved_draft.is_some() {
+        return Err(format!(
+            "`inferrax {cmd}` does not run external DFlash2 drafters; use `inferrax chat`, `inferrax serve`, or `inferrax batch` with `--draft`"
+        ));
+    }
     let [prompt, count] = args else {
-        return Err(super::USAGE.into());
+        return Err(format!(
+            "Usage: inferrax {cmd} <MODEL> <PROMPT|IDS> <NEW_TOKENS>"
+        ));
     };
     let count = positive("NEW_TOKENS", count, 65536)?;
     let t = (cmd != "decode").then(|| tokenizer(dir)).transpose()?;
@@ -521,13 +650,23 @@ pub(super) fn serve(args: ServeArgs) -> Result<(), String> {
     let st = ui::Style::stderr();
     eprint!("{}", ui::banner(st));
 
+    let selected_harness = resolve_harness(&args.harness)?;
+    let launch_child = selected_harness.is_launcher() && !args.config_only;
+
+    // Fast-fail if the requested agent CLI binary is not installed BEFORE downloading weights.
+    if launch_child {
+        preflight_executable(selected_harness.as_ref(), None)?;
+    }
+
     let resolved = resolve_cli_model(
         &args.model,
         args.revision.as_deref(),
         args.offline,
         args.target_quant,
     )?;
-    let resolved_draft = if let Some(draft_spec) = &args.draft {
+    let resolved_draft = if args.no_draft {
+        None
+    } else if let Some(draft_spec) = &args.draft {
         let rd = resolve_cli_model(draft_spec, None, args.offline, Some(args.draft_format))?;
         Some(rd.model_path)
     } else {
@@ -539,24 +678,27 @@ pub(super) fn serve(args: ServeArgs) -> Result<(), String> {
         resolved.display_name.clone(),
         resolved_draft,
     );
+    // In launcher mode, pick an ephemeral port unless the user explicitly passed `--port`
+    // so multiple agent sessions can run side-by-side without port 8080 collisions.
+    if launch_child && !args.port_explicit {
+        cfg.port = 0;
+    }
     let plain_mode = args.plain_mode;
     let config_only = args.config_only;
     let harness_args = args.harness_args.clone();
     let draft_format_explicit = args.draft_format_explicit;
 
-    let selected_harness = resolve_harness(&cfg.harness)?;
-    let launch_child = selected_harness.is_launcher() && !config_only;
-
     if cfg.draft_dir.is_some() && !draft_format_explicit {
         // Inkling-2 DSpark prefers MXFP8 by default unless the caller chose another format.
         if let Some(p) = &cfg.draft_dir {
-            let is_mtp = p.is_file() || p.join("mtp.safetensors").is_file();
+            let is_mtp = !Checkpoint::is_dflash2_dir(p)
+                && (p.is_file() || p.join("mtp.safetensors").is_file());
             if is_mtp {
                 cfg.draft_format = QuantFormat::MxFp8;
             }
         }
     }
-    let use_tui = st.tty && st.color && !plain_mode && !launch_child;
+    let use_tui = st.tty && st.color && !ui::is_dumb_term() && !plain_mode && !launch_child;
     cfg.log_requests = !use_tui && !launch_child;
     let load_label = if cfg.draft_dir.is_some() {
         format!(
@@ -577,7 +719,7 @@ pub(super) fn serve(args: ServeArgs) -> Result<(), String> {
             s
         }
         Err(e) => {
-            spinner.finish_err(&e);
+            spinner.finish_clear();
             return Err(e);
         }
     };
@@ -626,11 +768,12 @@ pub(super) fn serve(args: ServeArgs) -> Result<(), String> {
             })
             .map_err(|e| format!("failed to spawn background server thread: {e}"))?;
 
-        const SIGINT: i32 = 2;
-        // SAFETY: `pass_sigint_to_child` is a no-op async-signal-safe handler; `execve` resets
-        // it to SIG_DFL inside the spawned child harness so Ctrl-C works natively there.
+        // SAFETY: `pass_sigint_to_child` and `handle_launcher_sigterm` only perform lock-free
+        // atomic ops / async-signal-safe `kill(2)`; `execve` resets caught handlers back to
+        // SIG_DFL inside the spawned child harness so Ctrl-C works natively there.
         unsafe {
             signal(SIGINT, pass_sigint_to_child);
+            signal(SIGTERM, handle_launcher_sigterm);
         }
 
         eprintln!(
@@ -644,10 +787,17 @@ pub(super) fn serve(args: ServeArgs) -> Result<(), String> {
 
         let spawn_res = spawn_harness(harness.as_ref(), &launch_ctx);
 
+        // Restore normal stop signal handling and interrupt any in-flight prefill before join.
+        unsafe {
+            signal(SIGINT, handle_stop_signal);
+            signal(SIGTERM, handle_stop_signal);
+        }
+        inferrax::request_interrupt();
         shutdown.store(true, Ordering::Relaxed);
         let (server, srv_res) = bg
             .join()
             .map_err(|_| "background server thread panicked".to_owned())?;
+        inferrax::clear_interrupt();
 
         let (plan, exit_status) = match spawn_res {
             Ok(pair) => pair,
@@ -695,10 +845,10 @@ pub(super) fn serve(args: ServeArgs) -> Result<(), String> {
         #[cfg(unix)]
         let interrupted_by_sigint = {
             use std::os::unix::process::ExitStatusExt;
-            exit_status.signal() == Some(2)
+            exit_status.signal() == Some(2) || exit_status.code() == Some(130)
         };
         #[cfg(not(unix))]
-        let interrupted_by_sigint = false;
+        let interrupted_by_sigint = exit_status.code() == Some(130);
         if !exit_status.success() && !interrupted_by_sigint {
             return Err(format!("harness '{harness_name}' exited with {exit_status}"));
         }
@@ -772,6 +922,7 @@ pub(super) fn serve(args: ServeArgs) -> Result<(), String> {
         let telemetry = server.telemetry();
         let tui_stop = Arc::clone(&shutdown);
         let mut guard = ui::TuiGuard::enter();
+        TUI_ACTIVE.store(true, Ordering::Relaxed);
         let ui_thread = std::thread::Builder::new()
             .name("inferrax-hud".into())
             .spawn(move || -> (Vec<f64>, f64) {
@@ -803,6 +954,7 @@ pub(super) fn serve(args: ServeArgs) -> Result<(), String> {
                 final_peak_tps = pk;
             }
         }
+        TUI_ACTIVE.store(false, Ordering::Relaxed);
         guard.leave();
         r
     } else {
@@ -858,7 +1010,7 @@ pub(super) fn serve(args: ServeArgs) -> Result<(), String> {
             format!(
                 "{}  {}",
                 st.muted("           "),
-                st.muted("/v1/chat/completions  •  /v1/completions  •  /v1/models  •  /v1/harness")
+                st.muted("/v1/chat/completions  •  /v1/responses  •  /v1/completions  •  /v1/models  •  /v1/harness")
             ),
             format!(
                 "{}  {}",
@@ -875,7 +1027,8 @@ pub(super) fn serve(args: ServeArgs) -> Result<(), String> {
                 "{}  {}",
                 st.muted("Claude Code:"),
                 st.dim(&format!(
-                    "ANTHROPIC_BASE_URL=http://{addr} ANTHROPIC_API_KEY=local"
+                    "ANTHROPIC_BASE_URL=http://{addr} ANTHROPIC_AUTH_TOKEN=inferrax ANTHROPIC_API_KEY=\"\" claude --model {}",
+                    cfg.model_name
                 ))
             ),
         ];
@@ -975,7 +1128,9 @@ pub(super) fn chat(args: ChatArgs) -> Result<(), String> {
         args.target_quant,
     )?;
     let dir = resolved.model_path.as_path();
-    let draft_dir = if let Some(dspec) = &args.draft {
+    let draft_dir = if args.no_draft {
+        None
+    } else if let Some(dspec) = &args.draft {
         let rd = resolve_cli_model(dspec, None, args.offline, Some(args.draft_format))?;
         Some(rd.model_path)
     } else {
@@ -983,11 +1138,13 @@ pub(super) fn chat(args: ChatArgs) -> Result<(), String> {
     };
 
     let shared_bytes = args.shared_cache_bytes;
+    let shared_explicit = args.shared_cache_explicit;
     let expert_bytes = args.expert_cache_bytes;
     let kv_cache = args.kv_cache;
     let max_model_len = args.max_model_len;
     let max_tokens = args.max_tokens;
-    let lookahead = args.lookahead;
+    let lookahead = if args.no_draft { 0 } else { args.lookahead };
+    let lookahead_explicit = args.lookahead_explicit || args.no_draft;
     let draft_format = args.draft_format;
     let draft_format_explicit = args.draft_format_explicit;
     let draft_clip = args.draft_clip;
@@ -996,85 +1153,108 @@ pub(super) fn chat(args: ChatArgs) -> Result<(), String> {
     let target_quant = args.target_quant;
     let act_quant = args.act_quant;
     let model_name = resolved.display_name;
-    let spinner = ui::Spinner::start(if draft_dir.is_some() {
-        format!("Loading {model_name} + DFlash2 ({})...", draft_format.name())
-    } else {
-        format!("Loading {model_name}...")
-    });
-
-    // SAFETY: local immutable checkpoint directories.
-    let mut model = unsafe { Checkpoint::open(dir) }?;
-    model.set_target_quant(target_quant);
-    model.set_act_quant(act_quant);
-    let model_type = model
-        .text()
-        .get("model_type")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_owned();
-    let (rec_shared, _) = inferrax::server::recommended_cache_budgets(&model);
-    let effective_shared = if shared_bytes == (2048 << 20) {
-        rec_shared
-    } else {
-        shared_bytes
-    };
-    model.set_shared_cache_bytes(effective_shared);
-    model.set_expert_cache_bytes(expert_bytes)?;
-    model.set_kv_cache(kv_cache);
-    let _ = model.prewarm_experts();
-    let formatter = ChatFormatter::load(dir, &model_type, model.eos_ids().to_vec())?;
-    let draft = if let Some(dpath) = &draft_dir {
-        if model.is_inkling2_mtp_target() && !Checkpoint::is_dflash2_dir(dpath) {
+    let spin_label = match &draft_dir {
+        Some(p) if !Checkpoint::is_dflash2_dir(p) && (p.is_file() || p.join("mtp.safetensors").is_file()) => {
             let fmt = if draft_format_explicit { draft_format } else { QuantFormat::MxFp8 };
-            model.set_mtp_path(dpath, fmt)?;
-            None
+            format!("Loading {model_name} + DSpark ({})...", fmt.name())
+        }
+        Some(_) => format!("Loading {model_name} + DFlash2 ({})...", draft_format.name()),
+        None => format!("Loading {model_name}..."),
+    };
+    let spinner = ui::Spinner::start(spin_label);
+
+    let init_res: Result<(Checkpoint, ChatFormatter, Option<DFlash2>, Option<usize>), String> = (|| {
+        // SAFETY: local immutable checkpoint directories.
+        let mut model = unsafe { Checkpoint::open(dir) }?;
+        model.set_target_quant(target_quant);
+        model.set_act_quant(act_quant);
+        let model_type = model
+            .text()
+            .get("model_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_owned();
+        let (rec_shared, _) = inferrax::server::recommended_cache_budgets(&model);
+        let effective_shared = if shared_explicit {
+            shared_bytes
         } else {
-            let mut d = unsafe { DFlash2::open_with_format(dpath, &model, draft_format) }?;
-            d.set_use_selector(true);
-            match draft_clip {
-                None => d.set_throughput_sizing(true, 0),
-                Some(c) => d.set_adaptive_clip(c, 0),
+            rec_shared
+        };
+        model.set_shared_cache_bytes(effective_shared);
+        model.set_expert_cache_bytes(expert_bytes)?;
+        model.set_kv_cache(kv_cache);
+        if model_type == "mistral_large5" {
+            model.preflight_expert_slab()?;
+        }
+        let _ = model.prewarm_experts();
+        let formatter = ChatFormatter::load(dir, &model_type, model.eos_ids().to_vec())?;
+        let draft = if let Some(dpath) = &draft_dir {
+            if model.is_inkling2_mtp_target() && !Checkpoint::is_dflash2_dir(dpath) {
+                let fmt = if draft_format_explicit { draft_format } else { QuantFormat::MxFp8 };
+                model.set_mtp_path(dpath, fmt)?;
+                None
+            } else {
+                let mut d = unsafe { DFlash2::open_with_format(dpath, &model, draft_format) }?;
+                d.set_use_selector(true);
+                match draft_clip {
+                    None => d.set_throughput_sizing(true, 0),
+                    Some(c) => d.set_adaptive_clip(c, 0),
+                }
+                Some(d)
             }
-            Some(d)
+        } else {
+            None
+        };
+
+        let effective_len = match max_model_len {
+            Some(n) => Some(n),
+            None if model_type == "qwen4_moe_text" || model_type == "mistral_large5" => {
+                let model_max = model
+                    .text()
+                    .get("max_position_embeddings")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(32768) as usize;
+                Some(32768.min(model_max))
+            }
+            None => None,
+        };
+        Ok((model, formatter, draft, effective_len))
+    })();
+
+    let (model, formatter, draft, effective_len) = match init_res {
+        Ok(tuple) => tuple,
+        Err(e) => {
+            spinner.finish_clear();
+            return Err(e);
         }
-    } else {
-        None
     };
 
-    let effective_len = match max_model_len {
-        Some(n) => Some(n),
-        None if model_type == "qwen4_moe_text" || model_type == "mistral_large5" => {
-            let model_max = model
-                .text()
-                .get("max_position_embeddings")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(32768) as usize;
-            Some(32768.min(model_max))
-        }
-        None => None,
-    };
-
-    let mut sched = match &draft {
+    let (active_lookahead, sched_res): (usize, Result<Scheduler<'_>, String>) = match &draft {
         Some(df) => {
             let max_d = if lookahead > 0 {
-                lookahead.min(df.max_drafts())
+                lookahead.min(df.max_tree_drafts())
             } else {
-                5.min(df.max_drafts())
+                df.max_tree_drafts()
             };
-            Scheduler::with_options(
-                &model,
-                Some(df),
-                SchedulerOptions {
-                    max_sequences: 1,
-                    token_budget: 24576,
-                    lookahead: max_d,
-                    max_model_len: effective_len,
-                    prefix_cache_entries: 4,
-                },
-            )?
+            (
+                max_d,
+                Scheduler::with_options(
+                    &model,
+                    Some(df),
+                    SchedulerOptions {
+                        max_sequences: 1,
+                        token_budget: 24576,
+                        lookahead: max_d,
+                        max_model_len: effective_len,
+                        prefix_cache_entries: 4,
+                    },
+                ),
+            )
         }
         None => {
-            let mut eff_la = if lookahead > 0 {
+            let mut eff_la = if lookahead_explicit {
+                lookahead
+            } else if lookahead > 0 {
                 lookahead
             } else {
                 model.default_mtp_lookahead()
@@ -1086,34 +1266,51 @@ pub(super) fn chat(args: ChatArgs) -> Result<(), String> {
                 max_model_len: effective_len,
                 prefix_cache_entries: 4,
             };
-            let mut s = match Scheduler::with_options(&model, None, opts(eff_la)) {
-                Err(error) if lookahead == 0 && eff_la > 0 && error.contains("lookahead requires resident") => {
+            let s_res = match Scheduler::with_options(&model, None, opts(eff_la)) {
+                Err(error)
+                    if !lookahead_explicit
+                        && eff_la > 0
+                        && error.contains("lookahead requires resident") =>
+                {
                     eprintln!("inferrax: speculative decoding unavailable for this checkpoint ({error}); continuing without it");
                     eff_la = 0;
-                    Scheduler::with_options(&model, None, opts(0))?
+                    Scheduler::with_options(&model, None, opts(0))
                 }
-                other => other?,
+                other => other,
             };
-            if eff_la > 0 && !model.has_builtin_mtp() {
-                s.set_draft_tokenizer(formatter.tokenizer());
-            }
-            s
+            (
+                eff_la,
+                s_res.map(|mut s| {
+                    if eff_la > 0 && !model.has_builtin_mtp() {
+                        s.set_draft_tokenizer(formatter.tokenizer());
+                    }
+                    s
+                }),
+            )
+        }
+    };
+    let mut sched = match sched_res {
+        Ok(s) => s,
+        Err(e) => {
+            spinner.finish_clear();
+            return Err(e);
         }
     };
     spinner.finish_ok(&format!("Ready — {}", st.white_bold(&model_name)));
 
     let spec_str = if draft.is_some() {
         st.badge_green(&format!("DFLASH2 {}", draft_format.name().to_uppercase()))
-    } else if model.has_builtin_mtp() {
-        let d = if lookahead > 0 { lookahead } else { model.default_mtp_lookahead() };
+    } else if active_lookahead > 0 && model.has_builtin_mtp() {
         if model.has_inkling2_mtp() {
             st.badge_green(&format!(
-                "DSPARK {} depth={d}",
+                "DSPARK {} depth={active_lookahead}",
                 model.dspark_format().name().to_uppercase()
             ))
         } else {
-            st.badge_green(&format!("MTP depth={d}"))
+            st.badge_green(&format!("MTP depth={active_lookahead}"))
         }
+    } else if active_lookahead > 0 {
+        st.amber(&format!("lookahead={active_lookahead}"))
     } else {
         st.muted("off")
     };
@@ -1192,11 +1389,19 @@ pub(super) fn chat(args: ChatArgs) -> Result<(), String> {
                 }
                 "think" => {
                     if let Some(lvl) = parts.next() {
-                        if matches!(lvl, "off" | "low" | "high" | "xhigh") {
-                            thinking = lvl.to_owned();
+                        let norm = match lvl.to_ascii_lowercase().as_str() {
+                            "off" | "none" => Some("off"),
+                            "low" | "minimal" => Some("low"),
+                            "medium" => Some("medium"),
+                            "high" => Some("high"),
+                            "xhigh" | "max" => Some("xhigh"),
+                            _ => None,
+                        };
+                        if let Some(canonical) = norm {
+                            thinking = canonical.to_owned();
                             eprintln!("  {} Reasoning effort → {}", st.green("✓"), st.amber_bold(&thinking));
                         } else {
-                            eprintln!("  {} Expected one of: off, low, high, xhigh", st.amber("!"));
+                            eprintln!("  {} Expected one of: off, low, medium, high, xhigh", st.amber("!"));
                         }
                     } else {
                         eprintln!("  Current reasoning effort: {}", st.amber_bold(&thinking));
@@ -1287,7 +1492,7 @@ pub(super) fn chat(args: ChatArgs) -> Result<(), String> {
                     eprintln!(
                         "  {} {}  •  {}  •  {}  •  {}",
                         st.muted("Commands:"),
-                        st.cyan("/think off|low|high|xhigh"),
+                        st.cyan("/think off|low|medium|high|xhigh"),
                         st.cyan("/stats"),
                         st.cyan("/clear"),
                         st.cyan("/exit")
@@ -1337,8 +1542,14 @@ pub(super) fn chat(args: ChatArgs) -> Result<(), String> {
                             let _ = write!(out, "  {} ", out_st.indigo("│"));
                         }
                         think_acc.push_str(&s);
-                        let formatted = s.replace('\n', &format!("\n  {} ", out_st.indigo("│")));
-                        let _ = write!(out, "{}", out_st.wrap("2;3;38;5;141", &formatted));
+                        for (seg_idx, seg) in s.split('\n').enumerate() {
+                            if seg_idx > 0 {
+                                let _ = write!(out, "\n  {} ", out_st.indigo("│"));
+                            }
+                            if !seg.is_empty() {
+                                let _ = write!(out, "{}", out_st.wrap("2;3;38;5;141", seg));
+                            }
+                        }
                         let _ = out.flush();
                     }
                     ChatDelta::Text(s) => {

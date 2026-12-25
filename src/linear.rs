@@ -294,6 +294,12 @@ impl NativeProjection {
 
     pub(crate) fn matrix(m: &crate::checkpoint::Matrix<'_>) -> Result<Self, String> {
         if let Some((fmt, tensor_scale)) = m.quant {
+            let Some(packed) = m.packed else {
+                return Err(format!(
+                    "pre-packed {} projection requires an uploaded Metal buffer",
+                    fmt.name()
+                ));
+            };
             let weight_stride = (m.width * fmt.nominal_bits() as usize) / 8;
             return Ok(Self {
                 layout: Layout {
@@ -314,8 +320,8 @@ impl NativeProjection {
                 scales: ptr::null(),
                 biases: ptr::null(),
                 output: ptr::null_mut(),
-                packed: m.packed.map_or(ptr::null_mut(), |p| p.handle.as_ptr()),
-                packed_offset: m.packed.map_or(0, |p| p.offset),
+                packed: packed.handle.as_ptr(),
+                packed_offset: packed.offset,
             });
         }
         let mut layout = Layout::checked(m.width, m.rows, m.dtype, m.data.len(), m.affine)?;

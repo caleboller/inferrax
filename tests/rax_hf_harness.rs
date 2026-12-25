@@ -1285,13 +1285,64 @@ fn harness_registry_and_ollama_style_launcher_configs() {
     assert!(c_plan.env_set.contains(&("ANTHROPIC_AUTH_TOKEN".into(), "inferrax".into())));
     assert!(c_plan.env_set.contains(&("ANTHROPIC_API_KEY".into(), String::new())));
 
-    // 5. CodexHarness: inline `-c` provider config pointing at /v1 chat wire API.
+    // 5. CodexHarness: inline `-c` provider config pointing at /v1 responses wire API + env_key.
     let codex_plan = CodexHarness.build_launch_plan(&xerxes_ctx).unwrap();
     assert_eq!(codex_plan.program, "codex");
     assert!(codex_plan.args.contains(&"model_provider=\"inferrax\"".into()));
     assert!(codex_plan.args.contains(&"model_providers.inferrax.base_url=\"http://127.0.0.1:8080/v1\"".into()));
-    assert!(codex_plan.args.contains(&"model_providers.inferrax.wire_api=\"chat\"".into()));
+    assert!(codex_plan.args.contains(&"model_providers.inferrax.env_key=\"OPENAI_API_KEY\"".into()));
+    assert!(codex_plan.args.contains(&"model_providers.inferrax.wire_api=\"responses\"".into()));
     assert!(codex_plan.args.ends_with(&["-m".into(), "erfanzar/Qwen4-rax".into(), "--resume".into()]));
+
+    // 5b. OpenCodeHarness: supports JSONC comments + refuses to clobber malformed JSON + does not inject OPENAI_*.
+    let oc_plan = OpenCodeHarness.build_launch_plan(&oc_ctx).unwrap();
+    assert!(!oc_plan.env_set.iter().any(|(k, _)| k == "OPENAI_BASE_URL" || k == "OPENAI_API_KEY"));
+    let oc_jsonc_home = tmp.path().join("opencode-jsonc");
+    fs::create_dir_all(&oc_jsonc_home).unwrap();
+    fs::write(
+        oc_jsonc_home.join("opencode.jsonc"),
+        "{\n  // user comment\n  \"provider\": {\n    /* block comment */\n    \"keep\": { \"name\": \"Keep\", },\n  },\n}\n",
+    )
+    .unwrap();
+    let mut oc_jsonc_ctx = xerxes_ctx.clone();
+    oc_jsonc_ctx.config_home_override = Some(oc_jsonc_home.clone());
+    let oc_jsonc_written = OpenCodeHarness.configure(&oc_jsonc_ctx).unwrap().unwrap();
+    assert_eq!(oc_jsonc_written, oc_jsonc_home.join("opencode.jsonc"));
+    let oc_jsonc_doc: Value = serde_json::from_str(&fs::read_to_string(&oc_jsonc_written).unwrap()).unwrap();
+    assert_eq!(oc_jsonc_doc["provider"]["keep"]["name"], "Keep");
+    assert_eq!(oc_jsonc_doc["provider"]["inferrax"]["name"], "inferrax");
+
+    let oc_bad_home = tmp.path().join("opencode-bad");
+    fs::create_dir_all(&oc_bad_home).unwrap();
+    fs::write(oc_bad_home.join("opencode.json"), "{ invalid json").unwrap();
+    let mut oc_bad_ctx = xerxes_ctx.clone();
+    oc_bad_ctx.config_home_override = Some(oc_bad_home.clone());
+    assert!(OpenCodeHarness.configure(&oc_bad_ctx).is_err());
+    assert_eq!(fs::read_to_string(oc_bad_home.join("opencode.json")).unwrap(), "{ invalid json");
+
+    // 5c. YAML upsert handles `...` doc end, column-0 sequences, trailing comments, and newlines.
+    let tricky_yaml = "memory:\n  enabled: true\nmodel:\n- legacy_item_a\n- legacy_item_b\n# comment before skills\nskills:\n  auto_load: true\n...\n";
+    let merged_yaml = inferrax::harness::upsert_yaml_top_section(
+        tricky_yaml,
+        "model",
+        "model:\n  default: \"m\"\n",
+    );
+    assert!(merged_yaml.contains("# comment before skills\nskills:\n  auto_load: true"), "yaml={merged_yaml}");
+    assert!(!merged_yaml.contains("legacy_item_a"), "yaml={merged_yaml}");
+    assert!(merged_yaml.trim_end().ends_with("..."), "yaml={merged_yaml}");
+
+    // 5d. Path traversal rejection on `--revision` and HF `@rev` specs, plus unknown trailing flags.
+    assert!(parse_hf_repo_spec("erfanzar/Qwen4-rax@../../etc/passwd").is_err());
+    assert!(parse_cli_args(&["serve".into(), "--model".into(), "m".into(), "--revision".into(), "../bad".into()]).is_err());
+    let bogus_err = parse_cli_args(&["serve".into(), "--model".into(), "m".into(), "--bogus".into()]).unwrap_err();
+    assert!(bogus_err.contains("unknown serve option: --bogus"), "err={bogus_err}");
+    let bool_cmd = parse_cli_args(&["serve".into(), "--model".into(), "m".into(), "--plain=false".into(), "--no-draft=true".into()]).unwrap();
+    if let CliCommand::Serve(sa) = bool_cmd {
+        assert!(!sa.plain_mode);
+        assert!(sa.no_draft);
+    } else {
+        panic!("expected Serve");
+    }
 
     // 6. Lightweight message & tool-call hygiene (without mutating user/tool payloads).
     let mut msgs = vec![HarnessMessage {
@@ -1441,6 +1492,42 @@ fn serves_standalone_rax_checkpoint_with_xerxes_harness() {
     assert!(body.contains("prompt_tokens_details"));
     assert!(body.contains("data: [DONE]"));
 
+    // 2b. OpenAI Responses API (`/v1/responses`) for Codex CLI (both non-stream & SSE streaming!).
+    let resp_req = json!({
+        "model": "erfanzar/Qwen4-rax",
+        "instructions": "Be concise.",
+        "input": [{"role": "user", "content": [{"type": "input_text", "text": "hello"}]}],
+        "max_output_tokens": 3,
+        "stream": false
+    })
+    .to_string();
+    let (st, _, body) = http_call(addr, "POST", "/v1/responses", Some(&resp_req));
+    assert_eq!(st, 200, "body={body}");
+    let rv: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(rv["object"], "response");
+    assert_eq!(rv["status"], "incomplete");
+    assert_eq!(rv["incomplete_details"]["reason"], "max_output_tokens");
+    assert_eq!(rv["usage"]["output_tokens"], 3);
+
+    let resp_stream_req = json!({
+        "model": "erfanzar/Qwen4-rax",
+        "input": "hello",
+        "max_output_tokens": 3,
+        "stream": true
+    })
+    .to_string();
+    let (st, hdr, body) = http_call(addr, "POST", "/v1/responses", Some(&resp_stream_req));
+    assert_eq!(st, 200, "body={body}");
+    assert!(hdr.contains("text/event-stream"));
+    assert!(body.contains("event: response.created"), "body={body}");
+    assert!(body.contains("event: response.completed"), "body={body}");
+
+    // 2c. Full org/repo model ID on `GET /v1/models/<org>/<repo>`.
+    let (st, _, body) = http_call(addr, "GET", "/v1/models/erfanzar/Qwen4-rax", None);
+    assert_eq!(st, 200, "body={body}");
+    let card: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(card["id"], "erfanzar/Qwen4-rax");
+
     // 3. End-to-end launcher spawn against the live server using an isolated temp `XERXES_HOME`
     //    and a stub executable script (never touches the user's real `~/.xerxes`).
     let mock_home = tmp.path().join("mock-xerxes-home");
@@ -1484,4 +1571,222 @@ fn serves_standalone_rax_checkpoint_with_xerxes_harness() {
 
     shutdown.store(true, Ordering::Relaxed);
     handle.join().unwrap();
+}
+
+#[test]
+fn rax_pack_preserves_vision_float_dtype_and_preprocessor_asset() {
+    let tmp = TempDir::new("rax-vision-keep");
+    let st_dir = tmp.path().join("src");
+    write_tiny_safetensors_checkpoint(&st_dir);
+
+    // Add a preprocessor_config.json + a 64x64 vision weight tensor into model.safetensors.
+    let preproc = json!({"image_processor_type": "Qwen2VLImageProcessor", "patch_size": 14});
+    fs::write(st_dir.join("preprocessor_config.json"), preproc.to_string()).unwrap();
+
+    let orig = fs::read(st_dir.join("model.safetensors")).unwrap();
+    let hdr_len = u64::from_le_bytes(orig[..8].try_into().unwrap()) as usize;
+    let mut hdr: Value = serde_json::from_slice(&orig[8..8 + hdr_len]).unwrap();
+    let mut data = orig[8 + hdr_len..].to_vec();
+    let start = data.len();
+    let vis_vals: Vec<f32> = (0..64 * 64).map(|i| (i as f32) * 0.001).collect();
+    data.extend(vis_vals.iter().flat_map(|x| x.to_le_bytes()));
+    hdr["model.visual.blocks.0.attn.qkv.weight"] = json!({
+        "dtype": "F32",
+        "shape": [64, 64],
+        "data_offsets": [start, data.len()]
+    });
+    let mut hdr_str = hdr.to_string();
+    while !hdr_str.len().is_multiple_of(8) {
+        hdr_str.push(' ');
+    }
+    let mut rebuilt = (hdr_str.len() as u64).to_le_bytes().to_vec();
+    rebuilt.extend_from_slice(hdr_str.as_bytes());
+    rebuilt.extend(data);
+    fs::write(st_dir.join("model.safetensors"), rebuilt).unwrap();
+
+    let out_rax = tmp.path().join("vision-mxfp4.rax");
+    pack_checkpoint(
+        &st_dir,
+        &out_rax,
+        &PackOptions {
+            quant: Some(QuantFormat::MxFp4),
+            min_rows: 16,
+            min_cols: 64,
+            ..PackOptions::default()
+        },
+        None,
+    )
+    .unwrap();
+
+    let reader = unsafe { RaxReader::open(&out_rax) }.unwrap();
+    reader.verify().unwrap();
+    let vis_entry = reader
+        .tensors()
+        .find(|t| t.name == "model.visual.blocks.0.attn.qkv.weight")
+        .expect("vision tensor present");
+    assert!(
+        matches!(vis_entry.storage, RaxTensorStorage::Raw { .. }),
+        "vision weights must stay raw float, got {:?}",
+        vis_entry.storage
+    );
+    let preproc_bytes = reader
+        .asset_bytes("preprocessor_config.json")
+        .unwrap()
+        .expect("preprocessor_config.json embedded in standalone .rax");
+    let preproc_parsed: Value = serde_json::from_slice(&preproc_bytes).unwrap();
+    assert_eq!(preproc_parsed["patch_size"], 14);
+}
+
+#[test]
+fn hf_push_xet_fallback_and_1based_lfs_multipart_upload() {
+    let tmp = TempDir::new("hf-multipart-xet");
+    let payload_dir = tmp.path().join("upload");
+    fs::create_dir_all(&payload_dir).unwrap();
+    let payload: Vec<u8> = (0..250u32).map(|i| ((i * 37 + 11) % 251) as u8).collect();
+    fs::write(payload_dir.join("weights.rax"), &payload).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    #[derive(Default)]
+    struct MpState {
+        parts: HashMap<String, Vec<u8>>,
+        completion: Option<Value>,
+        commit: Option<String>,
+    }
+    let state = Arc::new(Mutex::new(MpState::default()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let st_c = Arc::clone(&state);
+    let stop_c = Arc::clone(&stop);
+
+    let handle = thread::spawn(move || {
+        while !stop_c.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("").to_owned();
+                    let path = parts.next().unwrap_or("").to_owned();
+                    let mut content_len = 0usize;
+                    loop {
+                        let mut h = String::new();
+                        if reader.read_line(&mut h).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let t = h.trim_end_matches(['\r', '\n']);
+                        if t.is_empty() {
+                            break;
+                        }
+                        if let Some((k, v)) = t.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    let mut body = vec![0u8; content_len];
+                    if content_len > 0 {
+                        let _ = reader.read_exact(&mut body);
+                    }
+                    let send = |s: &mut TcpStream, hdrs: &[(&str, &str)], data: &[u8]| {
+                        let mut resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n",
+                            data.len()
+                        );
+                        for (k, v) in hdrs {
+                            resp.push_str(&format!("{k}: {v}\r\n"));
+                        }
+                        resp.push_str("\r\n");
+                        let _ = s.write_all(resp.as_bytes());
+                        let _ = s.write_all(data);
+                        let _ = s.flush();
+                    };
+
+                    if method == "POST" && path == "/api/repos/create" {
+                        send(&mut stream, &[("Content-Type", "application/json")], b"{}");
+                    } else if method == "POST" && path.contains("/preupload/") {
+                        // Return "xet" uploadMode: client must route via LFS, never inline base64!
+                        let resp = json!({
+                            "files": [{"path": "weights.rax", "uploadMode": "xet", "shouldIgnore": false}]
+                        })
+                        .to_string();
+                        send(&mut stream, &[("Content-Type", "application/json")], resp.as_bytes());
+                    } else if method == "POST" && path.ends_with("/info/lfs/objects/batch") {
+                        let v: Value = serde_json::from_slice(&body).unwrap();
+                        let oid = v["objects"][0]["oid"].as_str().unwrap();
+                        let size = v["objects"][0]["size"].as_u64().unwrap();
+                        let resp = json!({
+                            "transfer": "multipart",
+                            "objects": [{
+                                "oid": oid,
+                                "size": size,
+                                "actions": {
+                                    "upload": {
+                                        "href": format!("http://{addr}/mp-complete/{oid}"),
+                                        "header": {
+                                            "chunk_size": "100",
+                                            "1": format!("http://{addr}/mp-part/1"),
+                                            "2": format!("http://{addr}/mp-part/2"),
+                                            "3": format!("http://{addr}/mp-part/3")
+                                        }
+                                    }
+                                }
+                            }]
+                        })
+                        .to_string();
+                        send(
+                            &mut stream,
+                            &[("Content-Type", "application/vnd.git-lfs+json")],
+                            resp.as_bytes(),
+                        );
+                    } else if method == "PUT" && path.starts_with("/mp-part/") {
+                        let key = path["/mp-part/".len()..].to_owned();
+                        let etag = format!("\"etag-{key}\"");
+                        st_c.lock().unwrap().parts.insert(key, body);
+                        send(&mut stream, &[("ETag", &etag)], b"");
+                    } else if method == "POST" && path.starts_with("/mp-complete/") {
+                        st_c.lock().unwrap().completion = serde_json::from_slice(&body).ok();
+                        send(&mut stream, &[], b"");
+                    } else if method == "POST" && path.contains("/commit/") {
+                        st_c.lock().unwrap().commit = Some(String::from_utf8_lossy(&body).into_owned());
+                        let resp = json!({"commitOid": "mp999"}).to_string();
+                        send(&mut stream, &[("Content-Type", "application/json")], resp.as_bytes());
+                    }
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let mut push_opts = PushOptions::new("testorg/mp-xet");
+    push_opts.endpoint = Some(format!("http://{addr}"));
+    push_opts.token = Some("hf_mp_token".into());
+    push_opts.show_progress = false;
+
+    let report = push_to_hub(&payload_dir, &push_opts).unwrap();
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+
+    assert_eq!(report.lfs_files, 1);
+    assert_eq!(report.regular_files, 0);
+    let st = state.lock().unwrap();
+    assert_eq!(st.parts.get("1").map(Vec::as_slice), Some(&payload[0..100]));
+    assert_eq!(st.parts.get("2").map(Vec::as_slice), Some(&payload[100..200]));
+    assert_eq!(st.parts.get("3").map(Vec::as_slice), Some(&payload[200..250]));
+    let comp = st.completion.as_ref().expect("completion payload");
+    let parts_arr = comp["parts"].as_array().unwrap();
+    assert_eq!(parts_arr.len(), 3);
+    assert_eq!(parts_arr[0]["partNumber"], 1);
+    assert_eq!(parts_arr[0]["etag"], "etag-1");
+    assert_eq!(parts_arr[1]["partNumber"], 2);
+    assert_eq!(parts_arr[2]["partNumber"], 3);
+    assert!(st.commit.as_deref().unwrap().contains("\"key\":\"lfsFile\""));
 }

@@ -3250,10 +3250,18 @@ impl Inkling2 {
                                 local
                             }));
                         }
+                        let mut join_err = None;
                         for jh in handles {
-                            parts.push(jh.join().unwrap());
+                            match jh.join() {
+                                Ok(part) => parts.push(part),
+                                Err(_) => join_err = Some("inkling2 tap gather thread panicked".to_owned()),
+                            }
                         }
-                    });
+                        if let Some(err) = join_err {
+                            return Err(err);
+                        }
+                        Ok::<(), String>(())
+                    })?;
                     captured.reserve(n_rows);
                     for mut p in parts {
                         captured.append(&mut p);

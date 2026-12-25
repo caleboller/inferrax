@@ -113,7 +113,9 @@ pub struct Checkpoint {
     prism: Option<Prism>,
     gpu: OnceCell<Linear>,
     is_rax: bool,
+    is_standalone_file: bool,
     rax_default_quant: Option<String>,
+    rax_assets: HashMap<String, Vec<u8>>,
 }
 
 fn json(path: &Path) -> Result<Value, String> {
@@ -297,7 +299,7 @@ impl Checkpoint {
             shared_budget: 0, shared_used: Cell::new(0),
             shared_id: NEXT_SHARED_ID.fetch_add(1, Ordering::Relaxed), shared_generation: 0,
             kv_cache: KvCacheMode::Fp32, target_quant: None, quant_lm_head: false, act_quant: ActQuantMode::Auto,
-            is_rax: false, rax_default_quant: None })
+            is_rax: false, is_standalone_file: false, rax_default_quant: None, rax_assets: HashMap::new() })
     }
 
     unsafe fn open_rax(path: &Path) -> Result<Self, String> {
@@ -347,12 +349,19 @@ impl Checkpoint {
         if entries.is_empty() {
             return Err("empty .rax checkpoint".into());
         }
-        let prism = (config["model_type"] == "prism_hadamard_qwen35")
-            .then(|| Prism::load(&dir))
-            .transpose()?;
-        let auto_mtp = config
-            .get("mtp_config")
-            .is_some_and(Value::is_object)
+        let prism = if config["model_type"] == "prism_hadamard_qwen35" {
+            if let Some(hbytes) = parts.assets.get("hadamard.json") {
+                Some(Prism::load_from_bytes(&config, hbytes)?)
+            } else if !parts.is_standalone_file {
+                Some(Prism::load(&dir)?)
+            } else {
+                return Err("Prism .rax checkpoint missing embedded hadamard.json asset".into());
+            }
+        } else {
+            None
+        };
+        let auto_mtp = (!parts.is_standalone_file
+            && config.get("mtp_config").is_some_and(Value::is_object))
             .then(|| crate::dspark::resolve_mtp_file(&dir))
             .flatten();
         Ok(Self {
@@ -383,7 +392,9 @@ impl Checkpoint {
             quant_lm_head: false,
             act_quant: ActQuantMode::Auto,
             is_rax: true,
+            is_standalone_file: parts.is_standalone_file,
             rax_default_quant: parts.default_quant,
+            rax_assets: parts.assets,
         })
     }
 
@@ -469,19 +480,34 @@ impl Checkpoint {
     /// Reset the immutable projection and auxiliary cache. Tensors are admitted in
     /// first-use order, separately from routed experts. Zero disables it.
     pub fn set_shared_cache_bytes(&mut self, bytes: usize) {
-        if self.shared_used.get() != 0 {
-            for entry in &mut self.entries {
-                entry.packed.take();
-                entry.quant_meta.take();
-                entry.decoded.take();
-            }
-            self.aux_buffers.borrow_mut().clear();
+        for entry in &mut self.entries {
+            entry.packed.take();
+            entry.quant_meta.take();
+            entry.decoded.take();
         }
+        self.aux_buffers.borrow_mut().clear();
         *self.qwen4_template.borrow_mut() = None;
         *self.dspark_model.borrow_mut() = None;
         self.shared_budget = bytes;
         self.shared_used.set(0);
         self.shared_generation = self.shared_generation.wrapping_add(1);
+    }
+
+    /// Read a small metadata asset (e.g. `preprocessor_config.json`, `hadamard.json`) from
+    /// embedded `.rax` assets first, or from `self.dir` for directory checkpoints.
+    pub(crate) fn asset_bytes(&self, name: &str) -> Option<Cow<'_, [u8]>> {
+        if let Some(bytes) = self.rax_assets.get(name) {
+            return Some(Cow::Borrowed(bytes.as_slice()));
+        }
+        if !self.is_standalone_file {
+            let p = self.dir.join(name);
+            if p.is_file() {
+                if let Ok(bytes) = std::fs::read(&p) {
+                    return Some(Cow::Owned(bytes));
+                }
+            }
+        }
+        None
     }
 
     pub(crate) fn shared_identity(&self) -> (u64, u64) {
@@ -670,10 +696,6 @@ impl Checkpoint {
         Ok(&self.entry(name)?.shape)
     }
 
-    pub(crate) fn dir(&self) -> &Path {
-        &self.dir
-    }
-
     pub(crate) fn raw_tensor(&self, name: &str) -> Result<(Dtype, &[usize], &[u8]), String> {
         let t = self.entry(name)?;
         Ok((t.dtype, &t.shape, self.data(t)))
@@ -702,7 +724,7 @@ impl Checkpoint {
         let weights = floats(entry.dtype, self.data(entry)).map_err(|e| format!("{name}: {e}"))?;
         let bytes = std::mem::size_of_val(weights.as_slice());
         let used = self.shared_used.get();
-        if bytes > self.shared_budget - used || bytes == 0 { return Ok(Cow::Owned(weights)); }
+        if bytes > self.shared_budget.saturating_sub(used) || bytes == 0 { return Ok(Cow::Owned(weights)); }
         let stored = entry.decoded.get_or_init(|| weights.into_boxed_slice());
         self.shared_used.set(used + bytes);
         Ok(Cow::Borrowed(stored))
@@ -1234,8 +1256,22 @@ impl Checkpoint {
         // 0) Pre-packed `.rax` QuantMatrix payload: direct zero-requant Metal buffer upload.
         if let Some(rq) = entry.rax_quant {
             if entry.packed.get().is_none() {
+                let is_lm_head = base.ends_with(".lm_head") || base == "lm_head";
+                let override_allowed = self.target_quant.filter(|&tq| {
+                    let is_4bit = matches!(
+                        tq,
+                        QuantFormat::Int4Affine
+                            | QuantFormat::MxInt4
+                            | QuantFormat::MxFp4
+                            | QuantFormat::NvFp4
+                            | QuantFormat::Int4Row
+                    );
+                    tq != rq.format
+                        && !(is_lm_head && is_4bit && !self.quant_lm_head)
+                        && rq.cols.is_multiple_of(tq.cols_alignment())
+                });
                 let (fmt, tensor_scale, owned_bytes);
-                let upload_slice: &[u8] = if let Some(override_fmt) = self.target_quant.filter(|&tq| tq != rq.format) {
+                let upload_slice: &[u8] = if let Some(override_fmt) = override_allowed {
                     let qm = QuantMatrix::from_packed_bytes(
                         rq.format,
                         rq.rows,
@@ -1258,9 +1294,13 @@ impl Checkpoint {
                     let bytes = buffer.bytes;
                     entry.packed.set(buffer).map_err(|_| "duplicate .rax projection")?;
                     let _ = entry.quant_meta.set((fmt, tensor_scale));
-                    if self.shared_budget > 0 {
-                        self.shared_used.set(self.shared_used.get().saturating_add(bytes));
-                    }
+                    self.shared_used.set(self.shared_used.get().saturating_add(bytes));
+                } else {
+                    return Err(format!(
+                        "{base}: failed to upload pre-packed {} tensor ({} bytes) to Metal",
+                        fmt.name(),
+                        upload_slice.len()
+                    ));
                 }
             }
             matrix.packed = entry.packed.get();
@@ -1305,7 +1345,8 @@ impl Checkpoint {
                 }
                 None => None,
             };
-            let is_tiny_router_or_gate = base.contains(".mtp.")
+            let is_tiny_router_or_gate = base.starts_with("mtp.")
+                || base.contains(".mtp.")
                 || base.ends_with(".eagle_linear")
                 || base.ends_with(".gate")
                 || base.ends_with(".shared_expert_gate")
@@ -2354,9 +2395,19 @@ impl Checkpoint {
         Ok(Some((self.values(name)?, eps)))
     }
 
-    /// Returns true if `path` is a DFlash2 draft checkpoint directory (`config.json` with
-    /// `dflash_config` + `model.safetensors`), distinguishing it from standalone `mtp.safetensors`.
+    /// Returns true if `path` is a DFlash2 draft checkpoint (`config.json` with
+    /// `dflash_config` + `model.safetensors`, or a `.rax` checkpoint declaring `dflash_config`),
+    /// distinguishing it from standalone `mtp.safetensors`.
     pub fn is_dflash2_dir(path: &Path) -> bool {
+        if crate::rax::is_rax_path(path) {
+            if let Ok(reader) = unsafe { crate::rax::RaxReader::open(path) } {
+                return reader
+                    .config()
+                    .get("dflash_config")
+                    .is_some_and(Value::is_object);
+            }
+            return false;
+        }
         if !path.is_dir() || !path.join("model.safetensors").is_file() {
             return false;
         }

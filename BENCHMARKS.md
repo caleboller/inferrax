@@ -328,7 +328,7 @@ python3 benchmarks/compare.py llama \
 | Capability | `inferrax` | `mlx-rs` (`OminiX-MLX`) | Apple MLX (`mlx-lm` / `omlx`) | `llama.cpp` (Metal) |
 | --- | --- | --- | --- | --- |
 | Runtime language / deps | Rust + native Metal (no Python/MLX) | Rust bindings over `mlx-c` / Metal | Python + C++ / Metal | C++ / Metal |
-| Checkpoint format | MLX SafeTensors (read-only mmap, HF symlinks) | MLX SafeTensors | MLX SafeTensors | GGUF |
+| Checkpoint format | MLX SafeTensors + pre-packed `.rax` + direct HF Hub pull/push | MLX SafeTensors | MLX SafeTensors | GGUF |
 | Bounded selective MoE GPU cache | **Yes (SLRU slab pool + overlapped I/O)** | SSD PLE offload only (full experts in RAM) | No (full model loaded) | No (mmap / OS paging) |
 | Mistral 5 (`mistral_large5`) | **Yes (bounded routed experts + DSA + MTP)** | No | Yes (`omlx`, full load) | No |
 | Native VLM image input | **Yes (Qwen4 / Qwen3.5 float ViT + 3D MRoPE)** | Yes (`qwen4-vision`) | Yes (`mlx-vlm`) | Yes (`mmproj`) |
@@ -336,4 +336,4 @@ python3 benchmarks/compare.py llama \
 | On-load weight requantization | **Yes (`int8-row`, `mxfp8`, `nvfp4`, `mxfp4`, etc.)** | Offline conversion | Offline conversion | Offline conversion |
 | Built-in speculation | **DFlash2 (MXFP4 tree) + native DSpark/MTP** | Qwen4 1-layer MTP | Draft model / oMLX MTP | Draft model |
 | Concurrent prefix sharing | **GPU blit-clone + cold coalescing + multimodal hash** | Single-stream CLI example | Exact prefix KV cache | Slot prompt cache |
-| OpenAI + Anthropic HTTP/SSE + HUD | **Built-in (`inferrax serve`)** | Separate apps | Separate servers (`omlx` / LM Studio) | Built-in `llama-server` |
+| APIs, HUD & agent launchers | **OpenAI (`/v1/chat/completions`, `/v1/responses`) + Anthropic + HUD + `launch` (`xerxes`, `hermes`, `claude`, `codex`, `opencode`)** | Separate apps | Separate servers (`omlx` / LM Studio) | Built-in `llama-server` |

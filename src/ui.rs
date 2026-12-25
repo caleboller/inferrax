@@ -153,6 +153,13 @@ impl Style {
     }
 }
 
+/// Returns `true` when `TERM` is explicitly `dumb` (ANSI cursor-control escape codes unsafe).
+pub fn is_dumb_term() -> bool {
+    env::var("TERM")
+        .map(|t| t.eq_ignore_ascii_case("dumb"))
+        .unwrap_or(false)
+}
+
 fn should_color(is_tty: bool) -> bool {
     if env::var_os("NO_COLOR").is_some() {
         return false;
@@ -167,7 +174,7 @@ fn should_color(is_tty: bool) -> bool {
             return false;
         }
     }
-    is_tty && env::var("TERM").map(|t| t != "dumb").unwrap_or(true)
+    is_tty && !is_dumb_term()
 }
 
 fn detect_truecolor() -> bool {
@@ -225,7 +232,7 @@ pub fn term_size() -> (usize, usize) {
         for fd in [2, 1, 0] {
             // SAFETY: `ws` is a valid `WinSize` struct for `TIOCGWINSZ`.
             let rc = unsafe { ioctl(fd, TIOCGWINSZ as std::ffi::c_ulong, &mut ws as *mut WinSize) };
-            if rc == 0 && ws.ws_col >= 40 && ws.ws_row >= 12 {
+            if rc == 0 && ws.ws_col > 0 && ws.ws_row > 0 {
                 return (ws.ws_col as usize, ws.ws_row as usize);
             }
         }
@@ -233,17 +240,48 @@ pub fn term_size() -> (usize, usize) {
     let cols = env::var("COLUMNS")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
-        .filter(|&c| c >= 40)
+        .filter(|&c| c > 0)
         .unwrap_or(116);
     let rows = env::var("LINES")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
-        .filter(|&r| r >= 12)
+        .filter(|&r| r > 0)
         .unwrap_or(34);
     (cols, rows)
 }
 
-/// Visual character count ignoring ANSI escape sequences.
+fn char_display_width(c: char) -> usize {
+    let u = c as u32;
+    // Zero-width variation selectors & joiners.
+    if matches!(u, 0x200B..=0x200D | 0xFE00..=0xFE0F) {
+        return 0;
+    }
+    // Common East Asian Wide / full-width / double-cell emoji ranges (including `⚡` U+26A1).
+    if matches!(
+        u,
+        0x1100..=0x115F
+            | 0x2329..=0x232A
+            | 0x26A1
+            | 0x2705
+            | 0x274C
+            | 0x2E80..=0x303E
+            | 0x3041..=0x33FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF01..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1FAFF
+    ) {
+        return 2;
+    }
+    1
+}
+
+/// Visual column width ignoring ANSI escape sequences and accounting for wide glyphs.
 pub fn visible_len(s: &str) -> usize {
     let mut len = 0usize;
     let mut chars = s.chars().peekable();
@@ -256,13 +294,13 @@ pub fn visible_len(s: &str) -> usize {
                 }
             }
         } else {
-            len += 1;
+            len += char_display_width(c);
         }
     }
     len
 }
 
-/// Truncate an ANSI-colored string to at most `max_cols` visible characters,
+/// Truncate an ANSI-colored string to at most `max_cols` visible columns,
 /// preserving ANSI sequences cleanly and closing with reset when truncated.
 pub fn truncate_ansi(s: &str, max_cols: usize) -> String {
     if visible_len(s) <= max_cols {
@@ -290,12 +328,13 @@ pub fn truncate_ansi(s: &str, max_cols: usize) -> String {
                 }
             }
         } else {
-            if vis >= limit {
+            let cw = char_display_width(c);
+            if vis + cw > limit {
                 out.push('…');
                 break;
             }
             out.push(c);
-            vis += 1;
+            vis += cw;
         }
     }
     if has_ansi {
@@ -785,13 +824,64 @@ pub struct Spinner {
     label: String,
 }
 
+fn hardware_chip_badge() -> &'static str {
+    static BADGE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    BADGE.get_or_init(|| {
+        #[cfg(target_os = "macos")]
+        {
+            unsafe extern "C" {
+                fn sysctlbyname(
+                    name: *const std::ffi::c_char,
+                    oldp: *mut std::ffi::c_void,
+                    oldlenp: *mut usize,
+                    newp: *const std::ffi::c_void,
+                    newlen: usize,
+                ) -> std::ffi::c_int;
+            }
+            let mut buf = [0u8; 128];
+            let mut len = buf.len();
+            let key = b"machdep.cpu.brand_string\0";
+            // SAFETY: valid NUL-terminated sysctl key and writable output buffer.
+            let rc = unsafe {
+                sysctlbyname(
+                    key.as_ptr().cast(),
+                    buf.as_mut_ptr().cast(),
+                    &mut len,
+                    std::ptr::null(),
+                    0,
+                )
+            };
+            if rc == 0 && len > 0 {
+                let end = buf[..len.min(buf.len())]
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(len.min(buf.len()));
+                if let Ok(s) = std::str::from_utf8(&buf[..end]) {
+                    let clean = s.trim();
+                    if !clean.is_empty() {
+                        let short = clean
+                            .strip_prefix("Apple ")
+                            .or_else(|| clean.strip_prefix("APPLE "))
+                            .unwrap_or(clean)
+                            .to_ascii_uppercase()
+                            .replace(' ', "-");
+                        return format!("{short} // UNIFIED");
+                    }
+                }
+            }
+        }
+        "APPLE-SILICON // UNIFIED".to_owned()
+    })
+}
+
 impl Spinner {
     pub fn start(label: impl Into<String>) -> Self {
         let label = label.into();
         let st = Style::stderr();
         let stop = Arc::new(AtomicBool::new(false));
         let started = Instant::now();
-        let handle = if st.tty {
+        let animate = st.tty && !is_dumb_term();
+        let handle = if animate {
             let stop_c = Arc::clone(&stop);
             let lbl = label.clone();
             Some(thread::spawn(move || {
@@ -849,7 +939,7 @@ impl Spinner {
         }
         let secs = self.started.elapsed().as_secs_f32();
         let mut err = io::stderr();
-        if self.st.tty {
+        if self.st.tty && !is_dumb_term() {
             let _ = writeln!(
                 err,
                 "\r\x1b[2K  {} {} {}",
@@ -862,13 +952,26 @@ impl Spinner {
         }
     }
 
+    /// Stop the spinner and clear its progress line cleanly without printing a duplicate error.
+    pub fn finish_clear(mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        if self.st.tty && !is_dumb_term() {
+            let mut err = io::stderr();
+            let _ = write!(err, "\r\x1b[2K");
+            let _ = err.flush();
+        }
+    }
+
     pub fn finish_err(mut self, msg: &str) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
         let mut err = io::stderr();
-        if self.st.tty {
+        if self.st.tty && !is_dumb_term() {
             let _ = writeln!(
                 err,
                 "\r\x1b[2K  {} {}: {}",
@@ -920,10 +1023,13 @@ pub fn fmt_uptime(secs: u64) -> String {
     format!("{h:02}:{m:02}:{s:02}")
 }
 
-/// Format a byte count into human-friendly MiB / GiB.
+/// Format a byte count into human-friendly B / KiB / MiB / GiB.
 pub fn fmt_bytes(bytes: usize) -> String {
-    if bytes == 0 {
-        return "0 B".into();
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    if bytes < 1024 * 1024 {
+        return format!("{:.1} KiB", bytes as f64 / 1024.0);
     }
     let gib = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
     if gib >= 1.0 {
@@ -1101,9 +1207,11 @@ impl DashboardState {
         self.last_sample_at = now;
 
         // Instantaneous decode tok/s across engine; also capture bursty request tok/s
-        // when a short request completes inside one tick.
+        // when a short request completes inside one tick. Use monotonic `total_requests`
+        // rather than `recent.len()`, which caps at 32 entries.
+        let completed_changed = s.total_requests != self.last_completed_count;
         let mut inst_tps = d_tok as f64 / dt;
-        if inst_tps < 0.1 && s.recent.len() as u64 != self.last_completed_count {
+        if inst_tps < 0.1 && completed_changed {
             if let Some(last) = s.recent.last() {
                 if last.tok_s > inst_tps {
                     inst_tps = last.tok_s;
@@ -1125,8 +1233,8 @@ impl DashboardState {
         self.mem_gib_history.push_back(mem_gib);
 
         // Sync TTFT history from completed requests
-        if s.recent.len() as u64 != self.last_completed_count {
-            self.last_completed_count = s.recent.len() as u64;
+        if completed_changed {
+            self.last_completed_count = s.total_requests;
             self.ttft_ms_history.clear();
             for r in &s.recent {
                 if let Some(ttft) = r.ttft_ms {
@@ -1145,7 +1253,67 @@ impl DashboardState {
         cols: usize,
         rows: usize,
     ) -> String {
-        let w = cols.clamp(76, 168);
+        let cols = cols.max(20);
+        let rows = rows.max(4);
+        let cur_tps = self.tps_history.back().copied().unwrap_or(0.0);
+        let uptime = fmt_uptime(self.started.elapsed().as_secs());
+
+        // Ultra-compact fallback when terminal pane is very narrow or short.
+        if cols < 56 || rows < 14 {
+            let mem_cur_gib = s.phys_footprint_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+            let mut compact = vec![
+                truncate_ansi(
+                    &format!(
+                        "{} {}  {}  http://{}",
+                        st.cyan_bold("INFERRAX"),
+                        st.magenta_bold(&format!("v{VERSION}")),
+                        st.green_bold("LIVE"),
+                        meta.addr
+                    ),
+                    cols,
+                ),
+                truncate_ansi(
+                    &format!(
+                        "{}  ctx:{}  kv:{}  spec:{}",
+                        st.white_bold(&meta.model_name),
+                        fmt_num(meta.max_model_len),
+                        meta.kv_fmt,
+                        meta.spec_label
+                    ),
+                    cols,
+                ),
+                truncate_ansi(
+                    &format!(
+                        "{:.1} tok/s (pk {:.1})  mem:{:.1}G  req:{}  act:{}  up:{}",
+                        cur_tps,
+                        self.peak_tps,
+                        mem_cur_gib,
+                        s.total_requests,
+                        s.active_requests,
+                        uptime
+                    ),
+                    cols,
+                ),
+                truncate_ansi(
+                    &st.muted("Ctrl-C: stop & print debrief (widen pane for full HUD)"),
+                    cols,
+                ),
+            ];
+            compact.truncate(rows);
+            let mut frame = String::with_capacity(compact.len() * (cols + 16));
+            frame.push_str("\x1b[H");
+            for (idx, line) in compact.iter().enumerate() {
+                frame.push_str(line);
+                frame.push_str("\x1b[K");
+                if idx + 1 < compact.len() {
+                    frame.push('\n');
+                }
+            }
+            frame.push_str("\x1b[J");
+            return frame;
+        }
+
+        let w = cols.clamp(56, 168);
         let wide = w >= 104;
         let pulse = match self.tick % 4 {
             0 => st.green_bold("◈ LIVE"),
@@ -1153,14 +1321,12 @@ impl DashboardState {
             2 => st.green_bold("◈ LIVE"),
             _ => st.magenta_bold("⟁ LIVE"),
         };
-        let cur_tps = self.tps_history.back().copied().unwrap_or(0.0);
         let active_tps: Vec<f64> = self.tps_history.iter().copied().filter(|&v| v > 0.5).collect();
         let avg_tps = if active_tps.is_empty() {
             0.0
         } else {
             active_tps.iter().sum::<f64>() / active_tps.len() as f64
         };
-        let uptime = fmt_uptime(self.started.elapsed().as_secs());
 
         let mut lines_out: Vec<String> = Vec::with_capacity(rows);
 
@@ -1226,7 +1392,8 @@ impl DashboardState {
         );
         lines_out.extend(hdr_panel);
 
-        // 2) DUAL HIGH-RES 2x4 BRAILLE OSCILLOSCOPE CHARTS
+        // 2) DUAL HIGH-RES 2x4 BRAILLE OSCILLOSCOPE CHARTS (omitted on very short panes)
+        let show_charts = rows >= 20;
         let chart_h = if rows >= 36 { 5 } else if rows >= 28 { 4 } else { 3 };
         let tps_vec: Vec<f64> = self.tps_history.iter().copied().collect();
         let mem_vec: Vec<f64> = self.mem_gib_history.iter().copied().collect();
@@ -1248,7 +1415,7 @@ impl DashboardState {
             st.amber(&format!("{mem_pk_gib:.1}G")),
         );
 
-        if wide {
+        if show_charts && wide {
             let left_w = w / 2;
             let right_w = w - left_w - 1;
             let mut left_body = render_braille_chart(
@@ -1303,7 +1470,7 @@ impl DashboardState {
                 right_w,
             );
             lines_out.extend(join_panels_lr(&left_panel, &right_panel));
-        } else {
+        } else if show_charts {
             let mut body = render_braille_chart(
                 st,
                 &tps_vec,
@@ -1430,7 +1597,7 @@ impl DashboardState {
         lines_out.extend(render_hud_panel(
             st,
             &st.indigo_bold("SUBSYSTEM TELEMETRY"),
-            &st.muted("M5-MAX // UNIFIED"),
+            &st.muted(hardware_chip_badge()),
             &gauge_lines,
             w,
         ));
@@ -1441,8 +1608,9 @@ impl DashboardState {
         let chrome_rows = 2usize; // top + bottom border of stream panel
         let avail_stream = rows
             .saturating_sub(lines_out.len() + footer_rows + chrome_rows)
-            .clamp(3, 18);
+            .min(18);
 
+        if avail_stream > 0 {
         let mut stream_lines: Vec<String> = Vec::with_capacity(avail_stream);
         let spin_glyph = ["◢", "◣", "◤", "◥"][self.tick % 4];
         for req in &s.in_flight {
@@ -1544,15 +1712,18 @@ impl DashboardState {
                 st.muted("Awaiting neural links on"),
                 st.white_bold(&format!("http://{}/v1  •  http://{}/v1/messages", meta.addr, meta.addr)),
             ));
-            stream_lines.push(format!(
-                "{}  {}",
-                st.indigo("▸"),
-                st.dim(&format!(
-                    "Claude Code: ANTHROPIC_BASE_URL=http://{} ANTHROPIC_API_KEY=local",
-                    meta.addr
-                )),
-            ));
+            if avail_stream >= 2 {
+                stream_lines.push(format!(
+                    "{}  {}",
+                    st.indigo("▸"),
+                    st.dim(&format!(
+                        "Claude Code: ANTHROPIC_BASE_URL=http://{} ANTHROPIC_AUTH_TOKEN=inferrax ANTHROPIC_API_KEY=\"\" claude --model {}",
+                        meta.addr, meta.model_name
+                    )),
+                ));
+            }
         }
+        stream_lines.truncate(avail_stream);
         while stream_lines.len() < avail_stream {
             stream_lines.push(String::new());
         }
@@ -1573,6 +1744,7 @@ impl DashboardState {
             &stream_lines,
             w,
         ));
+        }
 
         // 5) FOOTER BAR
         let footer = format!(
@@ -1585,7 +1757,10 @@ impl DashboardState {
             st.border("│"),
             st.muted("Ctrl-C: detach & print session debrief"),
         );
-        lines_out.push(truncate_ansi(&footer, w));
+        if lines_out.len() < rows {
+            lines_out.push(truncate_ansi(&footer, w));
+        }
+        lines_out.truncate(rows);
 
         let mut frame = String::with_capacity(lines_out.len() * (w + 32));
         frame.push_str("\x1b[H");
@@ -1700,8 +1875,8 @@ pub fn print_help(to_stderr: bool) {
     }
 }
 
-/// Print subcommand-specific help.
-pub fn print_subcommand_help(cmd: &str) {
+/// Print subcommand-specific help. Returns `Err` for unknown subcommands.
+pub fn print_subcommand_help(cmd: &str) -> Result<(), String> {
     let st = Style::stdout();
     let mut s = String::new();
     s.push_str(&banner(st));
@@ -1729,7 +1904,7 @@ pub fn print_subcommand_help(cmd: &str) {
             s.push_str(&flag("--config-only, --no-launch", "Write harness config & keep server in foreground without spawning CLI"));
             s.push_str(&flag("-- <ARGS...>", "Forward trailing arguments verbatim to the launched harness CLI"));
             s.push_str(&flag("--host <HOST>", "Bind address (default: 127.0.0.1)"));
-            s.push_str(&flag("--port <PORT>", "Listen port (default: 8080)"));
+            s.push_str(&flag("--port <PORT>", "Listen port (default: 8080; ephemeral auto-port in launcher mode)"));
             s.push_str(&flag("--model-name <NAME>", "Advertised model ID (default: repo or directory name)"));
             s.push_str(&flag("--quant, --model-format <FMT>", "Target weight format: native, nvfp4, mxfp4, int4-row, int8-row, mxfp8, nvfp8, int4, int8, fp16, bf16"));
             s.push_str(&flag("--act-quant <MODE>", "Activation quant: auto (default), int8, fp8, mxfp4, off"));
@@ -1742,9 +1917,10 @@ pub fn print_subcommand_help(cmd: &str) {
             s.push('\n');
             s.push_str(&format!("  {} {}\n", st.magenta_bold("◢"), st.indigo_bold("SPECULATION & CACHES")));
             s.push_str(&flag("--draft <PATH|REPO>", "DFlash2 draft dir/repo or Inkling-2 mtp.safetensors"));
+            s.push_str(&flag("--no-draft", "Disable built-in MTP/DSpark and companion draft auto-detection"));
             s.push_str(&flag("--draft-format <FMT>", "Draft quant: mxfp4 (DFlash2) / mxfp8 (DSpark), int4, int8, bf16"));
             s.push_str(&flag("--draft-clip <auto|0..1>", "Adaptive Dinkelbach depth (auto) or fixed probability clip"));
-            s.push_str(&flag("--lookahead <N>", "Max draft window (0..15)"));
+            s.push_str(&flag("--lookahead <N>", "Max draft window (0..15; 0 disables built-in MTP)"));
             s.push_str(&flag("--shared-cache-mib <MIB|SIZE>", "Shared GPU weight cache budget (default: auto)"));
             s.push_str(&flag("--expert-cap, --expert-cache-mib", "Bounded MoE expert cache budget (e.g. 16g or 8192)"));
             s.push_str(&flag("--kv-cache <fp16|int8|fp32>", "GQA KV cache precision (default: fp16; int8 halves KV RAM/BW)"));
@@ -1752,7 +1928,7 @@ pub fn print_subcommand_help(cmd: &str) {
             s.push_str(&flag("--effort, --thinking <LEVEL>", "Default reasoning effort: off, low, medium, high, xhigh"));
             s.push('\n');
             s.push_str(&format!("  {} {}\n", st.magenta_bold("◢"), st.indigo_bold("ENDPOINTS")));
-            s.push_str("    OpenAI:     POST /v1/chat/completions • POST /v1/completions • GET /v1/models\n");
+            s.push_str("    OpenAI:     POST /v1/chat/completions • POST /v1/responses • POST /v1/completions • GET /v1/models\n");
             s.push_str("    Anthropic:  POST /v1/messages • POST /v1/messages/count_tokens\n");
             s.push_str("    Harness:    GET /v1/harness • GET /api/v0/models • GET /props • GET /health\n\n");
         }
@@ -1810,35 +1986,94 @@ pub fn print_subcommand_help(cmd: &str) {
                 "  {} {} {}\n\n",
                 st.white_bold("Usage:"),
                 st.cyan_bold("inferrax chat"),
-                st.muted("<MODEL_DIR> [options]")
+                st.muted("--model <PATH|FILE.rax|ORG/REPO> [options]")
             ));
             s.push_str(&format!("  {} {}\n", st.magenta_bold("◢"), st.indigo_bold("OPTIONS")));
-            s.push_str(&flag("--draft <PATH>", "DFlash2 draft dir or Inkling-2 mtp.safetensors for 2x+ streaming"));
+            s.push_str(&flag("--model, -m <SPEC>", "Local dir, .rax file, or HF repo (positional also accepted)"));
+            s.push_str(&flag("--draft <PATH|REPO>", "DFlash2 draft dir/repo or Inkling-2 mtp.safetensors for 2x+ streaming"));
+            s.push_str(&flag("--no-draft", "Disable built-in MTP/DSpark and companion draft auto-detection"));
+            s.push_str(&flag("--lookahead <N>", "Max draft window (0..15; 0 disables built-in MTP)"));
             s.push_str(&flag("--quant, --model-format <FMT>", "Target weight format: native, nvfp4, mxfp4, int4-row, int8-row, mxfp8, nvfp8, int4, int8, fp16, bf16"));
             s.push_str(&flag("--act-quant <MODE>", "Activation quant: auto (default), int8, fp8, mxfp4, off"));
             s.push_str(&flag("--draft-format <FMT>", "Draft quant: mxfp4 (DFlash2) / mxfp8 (DSpark), int4, int8, bf16"));
             s.push_str(&flag("--draft-clip <auto|0..1>", "Adaptive depth control (default: auto)"));
-            s.push_str(&flag("--thinking <LEVEL>", "Initial reasoning effort: off, low, high, xhigh (default: high)"));
+            s.push_str(&flag("--thinking, --effort <LEVEL>", "Initial reasoning effort: off, low, medium, high, xhigh (default: high)"));
             s.push_str(&flag("--system <PROMPT>", "Optional system instruction"));
-            s.push_str(&flag("--max-model-len <N>", "Max context length (default: 32768 for Qwen4/Mistral5)"));
+            s.push_str(&flag("--max-model-len <N|32k|131k>", "Max context length (default: 32768 for Qwen4/Mistral5)"));
             s.push_str(&flag("--max-tokens <N>", "Max generated tokens per turn (default: 2048)"));
-            s.push_str(&flag("--shared-cache-mib <MIB>", "Shared GPU weight cache (default: auto)"));
-            s.push_str(&flag("--expert-cache-mib <MIB>", "MoE expert cache budget (default: auto)"));
+            s.push_str(&flag("--shared-cache-mib <MIB|SIZE>", "Shared GPU weight cache (default: auto)"));
+            s.push_str(&flag("--expert-cap, --expert-cache-mib", "MoE expert cache budget (e.g. 16g or 8192)"));
             s.push_str(&flag("--kv-cache <fp16|int8|fp32>", "GQA KV cache precision (default: fp16; int8 halves KV RAM/BW)"));
+            s.push_str(&flag("--revision <REV>", "Hugging Face branch, tag, or commit SHA override"));
+            s.push_str(&flag("--offline", "Use local Hugging Face cache only without network calls"));
             s.push('\n');
             s.push_str(&format!("  {} {}\n", st.magenta_bold("◢"), st.indigo_bold("SLASH COMMANDS IN CHAT")));
-            s.push_str(&flag("/think <off|low|high|xhigh>", "Switch reasoning mode on the fly"));
+            s.push_str(&flag("/think <off|low|medium|high|xhigh>", "Switch reasoning mode on the fly"));
             s.push_str(&flag("/clear", "Reset conversation history"));
             s.push_str(&flag("/stats", "Show live Braille throughput chart & cache/spec gauges"));
             s.push_str(&flag("/exit, /quit", "Exit chat session"));
             s.push('\n');
         }
-        _ => {
-            print_help(false);
-            return;
+        "generate" | "decode" | "bench-decode" => {
+            s.push_str(&format!(
+                "  {} {} {}\n\n",
+                st.white_bold("Usage:"),
+                st.cyan_bold(&format!("inferrax {cmd}")),
+                st.muted("<MODEL|ORG/REPO> <PROMPT|IDS> <NEW_TOKENS> [options]")
+            ));
+            s.push_str(&format!("  {} {}\n", st.magenta_bold("◢"), st.indigo_bold("OPTIONS")));
+            s.push_str(&flag("--quant, --model-format <FMT>", "Target weight format (mxfp4, nvfp4, int4, int8, bf16, fp16, native)"));
+            s.push_str(&flag("--act-quant <MODE>", "Activation quant: auto (default), int8, fp8, mxfp4, off"));
+            s.push_str(&flag("--kv-cache <fp16|int8|fp32>", "GQA KV cache precision (default: fp16)"));
+            s.push_str(&flag("--expert-cap, --expert-cache-mib", "MoE expert cache budget (e.g. 16g or 8192)"));
+            s.push_str(&flag("--shared-cache-mib <MIB|SIZE>", "Shared GPU weight cache budget"));
+            s.push_str(&flag("--draft <PATH>", "Inkling-2 mtp.safetensors (for DFlash2 use `chat`, `serve`, or `batch`)"));
+            s.push_str(&flag("--no-draft", "Disable built-in MTP/DSpark speculation"));
+            s.push_str(&flag("--lookahead <N>", "Built-in MTP depth (0 disables)"));
+            s.push_str(&flag("--revision <REV>", "Hugging Face branch, tag, or commit SHA override"));
+            s.push_str(&flag("--offline", "Use local Hugging Face cache only"));
+            s.push('\n');
+        }
+        "batch" | "bench-batch" => {
+            s.push_str(&format!(
+                "  {} {} {}\n\n",
+                st.white_bold("Usage:"),
+                st.cyan_bold(&format!("inferrax {cmd}")),
+                st.muted("<MODEL|ORG/REPO> <NEW_TOKENS> <CC> <TOKEN_BUDGET> <PROMPT...> [options]")
+            ));
+            s.push_str(&format!("  {} {}\n", st.magenta_bold("◢"), st.indigo_bold("OPTIONS")));
+            s.push_str(&flag("--draft <PATH|REPO>", "DFlash2 draft dir/repo or Inkling-2 mtp.safetensors"));
+            s.push_str(&flag("--no-draft", "Disable companion/built-in speculative drafting"));
+            s.push_str(&flag("--draft-format <FMT>", "Draft quant: mxfp4, mxfp8, int4, int8, bf16"));
+            s.push_str(&flag("--draft-clip <auto|0..1>", "Adaptive throughput depth (auto) or fixed probability clip"));
+            s.push_str(&flag("--lookahead <N>", "Max draft window"));
+            s.push_str(&flag("--quant, --model-format <FMT>", "Target weight format"));
+            s.push_str(&flag("--kv-cache <fp16|int8|fp32>", "GQA KV cache precision"));
+            s.push_str(&flag("--expert-cap, --expert-cache-mib", "MoE expert cache budget"));
+            s.push_str(&flag("--shared-cache-mib <MIB|SIZE>", "Shared GPU weight cache budget"));
+            s.push_str(&flag("--max-model-len <N|32k|131k>", "Max sequence context length"));
+            s.push_str(&flag("--revision <REV>", "Hugging Face revision override"));
+            s.push_str(&flag("--offline", "Use local Hugging Face cache only"));
+            s.push('\n');
+        }
+        "bench" => {
+            s.push_str(&format!(
+                "  {} {} {}\n\n",
+                st.white_bold("Usage:"),
+                st.cyan_bold("inferrax bench"),
+                st.muted("[--small]")
+            ));
+            s.push_str(&flag("--small", "Run smaller 320x288 resident Metal MoE microbenchmark"));
+            s.push('\n');
+        }
+        other => {
+            return Err(format!(
+                "unknown help topic '{other}' (run `inferrax --help` for all commands)"
+            ));
         }
     }
     print!("{s}");
+    Ok(())
 }
 
 /// Live one-line server access log entry (used in `--plain` / non-TTY mode).

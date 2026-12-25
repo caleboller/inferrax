@@ -14,7 +14,35 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicI32, AtomicU64, Ordering},
+};
+
+static ACTIVE_CHILD_PID: AtomicI32 = AtomicI32::new(0);
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+/// Forward a POSIX signal (such as `SIGTERM`) to the currently running launcher child process.
+/// Async-signal-safe (only performs an atomic load and `kill(2)`).
+pub fn forward_signal_to_active_child(sig: i32) {
+    #[cfg(unix)]
+    {
+        let pid = ACTIVE_CHILD_PID.load(Ordering::Relaxed);
+        if pid > 0 {
+            // SAFETY: `kill(2)` is async-signal-safe per POSIX.
+            unsafe {
+                let _ = kill(pid, sig);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = sig;
+}
 
 /// Wire protocol family used by an agent harness.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -436,11 +464,25 @@ impl Harness for XerxesHarness {
     fn configure(&self, ctx: &HarnessLaunchContext) -> Result<Option<PathBuf>, String> {
         let path = Self::profiles_path(ctx);
         let mut doc: Value = if path.is_file() {
-            fs::read_to_string(&path)
-                .ok()
-                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                .filter(Value::is_object)
-                .unwrap_or_else(|| json!({"active": null, "profiles": {}}))
+            let raw = fs::read_to_string(&path)
+                .map_err(|e| format!("reading existing {}: {e}", path.display()))?;
+            if raw.trim().is_empty() {
+                json!({"active": null, "profiles": {}})
+            } else {
+                let parsed: Value = serde_json::from_str(&raw).map_err(|e| {
+                    format!(
+                        "refusing to overwrite invalid JSON in {}: {e} (fix or back up the file first)",
+                        path.display()
+                    )
+                })?;
+                if !parsed.is_object() {
+                    return Err(format!(
+                        "refusing to overwrite {}: expected top-level JSON object",
+                        path.display()
+                    ));
+                }
+                parsed
+            }
         } else {
             json!({"active": null, "profiles": {}})
         };
@@ -590,7 +632,8 @@ impl Harness for HermesHarness {
     fn configure(&self, ctx: &HarnessLaunchContext) -> Result<Option<PathBuf>, String> {
         let path = Self::config_path(ctx);
         let existing = if path.is_file() {
-            fs::read_to_string(&path).unwrap_or_default()
+            fs::read_to_string(&path)
+                .map_err(|e| format!("reading existing {}: {e}", path.display()))?
         } else {
             String::new()
         };
@@ -682,8 +725,15 @@ impl Harness for ClaudeHarness {
                 ("ANTHROPIC_BASE_URL".into(), ctx.base_url_root()),
                 ("ANTHROPIC_AUTH_TOKEN".into(), "inferrax".into()),
                 ("ANTHROPIC_API_KEY".into(), String::new()),
+                ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(), "1".into()),
+                ("ANTHROPIC_DEFAULT_HAIKU_MODEL".into(), ctx.model_name.clone()),
+                ("ANTHROPIC_DEFAULT_SONNET_MODEL".into(), ctx.model_name.clone()),
+                ("ANTHROPIC_DEFAULT_OPUS_MODEL".into(), ctx.model_name.clone()),
             ],
-            env_remove: Vec::new(),
+            env_remove: vec![
+                "CLAUDE_CODE_USE_BEDROCK".into(),
+                "CLAUDE_CODE_USE_VERTEX".into(),
+            ],
             config_path: None,
             install_hint: self.install_hint().map(ToOwned::to_owned),
         })
@@ -698,7 +748,7 @@ impl Harness for ClaudeHarness {
 
 /// Launcher harness for **Codex CLI** (`codex`, matching `ollama launch codex`).
 ///
-/// Injects an inline `inferrax` OpenAI-compatible Chat Completions provider via `-c` overrides
+/// Injects an inline `inferrax` OpenAI Responses API provider via `-c` overrides
 /// without mutating `~/.codex/config.toml` and spawns `codex`.
 #[derive(Clone, Debug, Default)]
 pub struct CodexHarness;
@@ -713,7 +763,7 @@ impl Harness for CodexHarness {
     }
 
     fn description(&self) -> &'static str {
-        "Launch OpenAI Codex CLI wired to inferrax's local OpenAI endpoint"
+        "Launch OpenAI Codex CLI wired to inferrax's local /v1/responses endpoint"
     }
 
     fn is_launcher(&self) -> bool {
@@ -742,7 +792,9 @@ impl Harness for CodexHarness {
             "-c".into(),
             format!("model_providers.inferrax.base_url=\"{base_v1}\""),
             "-c".into(),
-            "model_providers.inferrax.wire_api=\"chat\"".into(),
+            "model_providers.inferrax.env_key=\"OPENAI_API_KEY\"".into(),
+            "-c".into(),
+            "model_providers.inferrax.wire_api=\"responses\"".into(),
             "-m".into(),
             ctx.model_name.clone(),
         ];
@@ -762,7 +814,7 @@ impl Harness for CodexHarness {
 
     fn connection_hint(&self, addr: &str, model_name: &str) -> Option<String> {
         Some(format!(
-            "OPENAI_BASE_URL=http://{addr}/v1 OPENAI_API_KEY=inferrax codex -c model_provider=\\\"inferrax\\\" -c model_providers.inferrax.base_url=\\\"http://{addr}/v1\\\" -c model_providers.inferrax.wire_api=\\\"chat\\\" -m {model_name}"
+            "OPENAI_BASE_URL=http://{addr}/v1 OPENAI_API_KEY=inferrax codex -c 'model_provider=\"inferrax\"' -c 'model_providers.inferrax.name=\"inferrax\"' -c 'model_providers.inferrax.base_url=\"http://{addr}/v1\"' -c 'model_providers.inferrax.env_key=\"OPENAI_API_KEY\"' -c 'model_providers.inferrax.wire_api=\"responses\"' -m {model_name}"
         ))
     }
 }
@@ -770,26 +822,32 @@ impl Harness for CodexHarness {
 /// Launcher harness for **OpenCode** (`opencode`, matching `ollama launch opencode`).
 ///
 /// Merges an `"inferrax"` `@ai-sdk/openai-compatible` provider entry into
-/// `$XDG_CONFIG_HOME/opencode/opencode.json` (default `~/.config/opencode/opencode.json`)
-/// with the exact model context limit and spawns `opencode`.
+/// `$XDG_CONFIG_HOME/opencode/opencode.json` (or existing `opencode.jsonc`, default
+/// `~/.config/opencode/opencode.json`) with the exact model context limit and spawns `opencode`.
 #[derive(Clone, Debug, Default)]
 pub struct OpenCodeHarness;
 
 impl OpenCodeHarness {
     pub fn config_path(ctx: &HarnessLaunchContext) -> PathBuf {
-        if let Some(root) = &ctx.config_home_override {
-            return root.join("opencode.json");
-        }
-        if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
+        let dir = if let Some(root) = &ctx.config_home_override {
+            root.clone()
+        } else if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
             let t = xdg.trim();
             if !t.is_empty() {
-                return expand_tilde_path(t).join("opencode").join("opencode.json");
+                expand_tilde_path(t).join("opencode")
+            } else {
+                user_home_dir().join(".config").join("opencode")
             }
+        } else {
+            user_home_dir().join(".config").join("opencode")
+        };
+        let json_path = dir.join("opencode.json");
+        let jsonc_path = dir.join("opencode.jsonc");
+        if !json_path.is_file() && jsonc_path.is_file() {
+            jsonc_path
+        } else {
+            json_path
         }
-        user_home_dir()
-            .join(".config")
-            .join("opencode")
-            .join("opencode.json")
     }
 }
 
@@ -821,11 +879,26 @@ impl Harness for OpenCodeHarness {
     fn configure(&self, ctx: &HarnessLaunchContext) -> Result<Option<PathBuf>, String> {
         let path = Self::config_path(ctx);
         let mut doc: Value = if path.is_file() {
-            fs::read_to_string(&path)
-                .ok()
-                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                .filter(Value::is_object)
-                .unwrap_or_else(|| json!({}))
+            let raw = fs::read_to_string(&path)
+                .map_err(|e| format!("reading existing {}: {e}", path.display()))?;
+            let stripped = strip_jsonc(&raw);
+            if stripped.trim().is_empty() {
+                json!({})
+            } else {
+                let parsed: Value = serde_json::from_str(&stripped).map_err(|e| {
+                    format!(
+                        "refusing to overwrite invalid JSON/JSONC in {}: {e} (fix or back up the file first)",
+                        path.display()
+                    )
+                })?;
+                if !parsed.is_object() {
+                    return Err(format!(
+                        "refusing to overwrite {}: expected top-level JSON object",
+                        path.display()
+                    ));
+                }
+                parsed
+            }
         } else {
             json!({})
         };
@@ -875,19 +948,17 @@ impl Harness for OpenCodeHarness {
     }
 
     fn build_launch_plan(&self, ctx: &HarnessLaunchContext) -> Result<HarnessLaunchPlan, String> {
-        let mut env_set = vec![
-            ("OPENAI_BASE_URL".into(), ctx.base_url_v1()),
-            ("OPENAI_API_KEY".into(), "inferrax".into()),
-        ];
-        if let Some(root) = &ctx.config_home_override {
-            env_set.push(("OPENCODE_CONFIG".into(), root.join("opencode.json").display().to_string()));
+        let cfg_path = Self::config_path(ctx);
+        let mut env_set = Vec::new();
+        if ctx.config_home_override.is_some() {
+            env_set.push(("OPENCODE_CONFIG".into(), cfg_path.display().to_string()));
         }
         Ok(HarnessLaunchPlan {
             program: "opencode".into(),
             args: ctx.passthrough_args.clone(),
             env_set,
             env_remove: Vec::new(),
-            config_path: Some(Self::config_path(ctx)),
+            config_path: Some(cfg_path),
             install_hint: self.install_hint().map(ToOwned::to_owned),
         })
     }
@@ -987,8 +1058,10 @@ pub fn resolve_executable(program: &str) -> Option<PathBuf> {
     let home = user_home_dir();
     for extra in [
         home.join(".local").join("bin"),
+        home.join(".opencode").join("bin"),
         home.join(".bun").join("bin"),
         home.join(".cargo").join("bin"),
+        home.join(".npm-global").join("bin"),
         PathBuf::from("/opt/homebrew/bin"),
         PathBuf::from("/usr/local/bin"),
     ] {
@@ -1005,54 +1078,65 @@ pub fn resolve_executable(program: &str) -> Option<PathBuf> {
     None
 }
 
-/// Configure and spawn a launcher [`Harness`] attached to the caller's terminal (`stdin`/`stdout`/`stderr`).
-pub fn spawn_harness(
+/// Pre-flight check resolving a launcher harness's executable before downloading weights or
+/// writing any configuration files.
+pub fn preflight_executable(
     harness: &dyn Harness,
-    ctx: &HarnessLaunchContext,
-) -> Result<(HarnessLaunchPlan, ExitStatus), String> {
-    let written_cfg = harness.configure(ctx)?;
-    let mut plan = harness.build_launch_plan(ctx)?;
-    if written_cfg.is_some() {
-        plan.config_path = written_cfg;
-    }
-
-    let resolved_bin = if let Some(override_bin) = &ctx.binary_override {
+    binary_override: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let program = harness
+        .binary_name()
+        .ok_or_else(|| format!("harness '{}' is a server-only mode and cannot be launched", harness.name()))?;
+    if let Some(override_bin) = binary_override {
         if is_executable_file(override_bin) {
-            override_bin.clone()
-        } else {
-            return Err(format!(
-                "harness executable override is not executable: {}",
-                override_bin.display()
-            ));
+            return Ok(override_bin.to_path_buf());
         }
-    } else if let Ok(env_bin) = env::var("INFERRAX_HARNESS_BIN") {
-        let p = PathBuf::from(env_bin.trim());
-        if !env_bin.trim().is_empty() && is_executable_file(&p) {
-            p
-        } else {
+        return Err(format!(
+            "harness executable override is not executable: {}",
+            override_bin.display()
+        ));
+    }
+    if let Ok(env_bin) = env::var("INFERRAX_HARNESS_BIN") {
+        let trimmed = env_bin.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if is_executable_file(&p) {
+                return Ok(p);
+            }
             return Err(format!(
                 "INFERRAX_HARNESS_BIN is not executable: {}",
                 p.display()
             ));
         }
-    } else {
-        match resolve_executable(&plan.program) {
-            Some(bin) => bin,
-            None => {
-                let install = plan
-                    .install_hint
-                    .as_deref()
-                    .map(|h| format!("\n  Install with: {h}"))
-                    .unwrap_or_default();
-                return Err(format!(
-                    "harness '{}' executable '{}' not found in PATH.{install}\n  \
-                     (Or re-run with --config-only / --no-launch to serve without spawning it.)",
-                    harness.name(),
-                    plan.program
-                ));
-            }
+    }
+    match resolve_executable(program) {
+        Some(bin) => Ok(bin),
+        None => {
+            let install = harness
+                .install_hint()
+                .map(|h| format!("\n  Install with: {h}"))
+                .unwrap_or_default();
+            Err(format!(
+                "harness '{}' executable '{program}' not found in PATH.{install}\n  \
+                 (Or re-run with --config-only / --no-launch to serve without spawning it.)",
+                harness.name(),
+            ))
         }
-    };
+    }
+}
+
+/// Configure and spawn a launcher [`Harness`] attached to the caller's terminal (`stdin`/`stdout`/`stderr`).
+pub fn spawn_harness(
+    harness: &dyn Harness,
+    ctx: &HarnessLaunchContext,
+) -> Result<(HarnessLaunchPlan, ExitStatus), String> {
+    // Verify the binary exists BEFORE mutating any user config files.
+    let resolved_bin = preflight_executable(harness, ctx.binary_override.as_deref())?;
+    let written_cfg = harness.configure(ctx)?;
+    let mut plan = harness.build_launch_plan(ctx)?;
+    if written_cfg.is_some() {
+        plan.config_path = written_cfg;
+    }
 
     let mut cmd = Command::new(&resolved_bin);
     cmd.args(&plan.args)
@@ -1066,9 +1150,14 @@ pub fn spawn_harness(
         cmd.env(k, v);
     }
 
-    let status = cmd
-        .status()
+    let mut child = cmd
+        .spawn()
         .map_err(|e| format!("failed to launch {}: {e}", resolved_bin.display()))?;
+    ACTIVE_CHILD_PID.store(child.id() as i32, Ordering::SeqCst);
+    let wait_res = child.wait();
+    ACTIVE_CHILD_PID.store(0, Ordering::SeqCst);
+    let status = wait_res
+        .map_err(|e| format!("waiting for {}: {e}", resolved_bin.display()))?;
     Ok((plan, status))
 }
 
@@ -1160,17 +1249,122 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+/// Strip `//` line comments, `/* ... */` block comments, and trailing commas from JSONC while
+/// leaving string literals intact.
+fn strip_jsonc(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut no_comments = String::with_capacity(input.len());
+    let mut i = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            let ch = input[i..].chars().next().unwrap();
+            no_comments.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            no_comments.push('"');
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                if bytes[i] == b'\n' {
+                    no_comments.push('\n');
+                }
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        no_comments.push(ch);
+        i += ch.len_utf8();
+    }
+
+    // Second pass: drop trailing commas immediately preceding `}` or `]`.
+    let nb = no_comments.as_bytes();
+    let mut out = String::with_capacity(no_comments.len());
+    let mut j = 0usize;
+    in_str = false;
+    escaped = false;
+    while j < nb.len() {
+        let ch = no_comments[j..].chars().next().unwrap();
+        if in_str {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            j += ch.len_utf8();
+            continue;
+        }
+        if ch == '"' {
+            in_str = true;
+            out.push(ch);
+            j += 1;
+            continue;
+        }
+        if ch == ',' {
+            let mut k = j + 1;
+            while k < nb.len() && nb[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if k < nb.len() && matches!(nb[k], b'}' | b']') {
+                j += 1;
+                continue;
+            }
+        }
+        out.push(ch);
+        j += ch.len_utf8();
+    }
+    out
+}
+
 fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    // Follow existing symlinks so dotfile managers (Stow/Nix/chezmoi) aren't broken.
+    let target = if fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let created_parent = !parent.exists();
     fs::create_dir_all(parent).map_err(|e| format!("creating {}: {e}", parent.display()))?;
     #[cfg(unix)]
-    {
+    if created_parent {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
     }
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_name = format!(
-        ".{}.{}.tmp",
-        path.file_name().and_then(|s| s.to_str()).unwrap_or("cfg"),
+        ".{}.{}.{seq}.tmp",
+        target.file_name().and_then(|s| s.to_str()).unwrap_or("cfg"),
         std::process::id()
     );
     let tmp_path = parent.join(tmp_name);
@@ -1180,50 +1374,173 @@ fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
     }
-    fs::rename(&tmp_path, path).map_err(|e| {
+    fs::rename(&tmp_path, &target).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
-        format!("renaming {}: {e}", path.display())
+        format!("renaming {}: {e}", target.display())
     })
 }
 
 fn yaml_quote(s: &str) -> String {
-    let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
-    format!("\"{escaped}\"")
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || (c as u32) == 0x7f => {
+                out.push_str(&format!("\\x{:02x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
-/// Replace an existing top-level YAML block (`<key>:` plus its indented children) or append it,
-/// preserving all unrelated sections and comments.
+fn is_matching_yaml_key<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let rest = line
+        .strip_prefix(key)
+        .or_else(|| {
+            line.strip_prefix('"')
+                .and_then(|s| s.strip_prefix(key))
+                .and_then(|s| s.strip_prefix('"'))
+        })
+        .or_else(|| {
+            line.strip_prefix('\'')
+                .and_then(|s| s.strip_prefix(key))
+                .and_then(|s| s.strip_prefix('\''))
+        })?;
+    let after_colon = rest.strip_prefix(':')?;
+    if after_colon.is_empty()
+        || after_colon.starts_with(' ')
+        || after_colon.starts_with('\t')
+        || after_colon.starts_with('#')
+    {
+        Some(after_colon)
+    } else {
+        None
+    }
+}
+
+fn yaml_flow_delta(s: &str) -> isize {
+    let mut delta = 0isize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for ch in s.chars() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '#' => break,
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            '{' | '[' => delta += 1,
+            '}' | ']' => delta -= 1,
+            _ => {}
+        }
+    }
+    delta
+}
+
+/// Replace an existing top-level YAML block (`<key>:` plus its children) or append it,
+/// preserving unrelated sections, comments, and `...` document end markers.
 pub fn upsert_yaml_top_section(existing: &str, key: &str, replacement: &str) -> String {
-    let header = format!("{key}:");
     let lines: Vec<&str> = existing.lines().collect();
     let mut out = String::with_capacity(existing.len() + replacement.len() + 16);
     let mut replaced = false;
     let mut skipping = false;
+    let mut flow_depth: isize = 0;
+    let mut pending_comments: Vec<&str> = Vec::new();
 
     for line in &lines {
         let trimmed = line.trim();
-        let is_top_level = !line.starts_with(' ')
-            && !line.starts_with('\t')
-            && !trimmed.is_empty()
-            && !trimmed.starts_with('#');
+        let is_doc_marker = trimmed == "..." || trimmed == "---";
+        let is_col0 = !line.starts_with(' ') && !line.starts_with('\t');
+        let is_col0_seq_item = is_col0 && (trimmed == "-" || trimmed.starts_with("- "));
+        let is_top_level =
+            is_col0 && !trimmed.is_empty() && !trimmed.starts_with('#') && !is_col0_seq_item;
+
         if skipping {
-            if is_top_level {
+            if flow_depth > 0 {
+                flow_depth = (flow_depth + yaml_flow_delta(line)).max(0);
+                continue;
+            }
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                pending_comments.push(line);
+                continue;
+            }
+            if is_top_level || is_doc_marker {
                 skipping = false;
+                for c in pending_comments.drain(..) {
+                    out.push_str(c);
+                    out.push('\n');
+                }
             } else {
+                // Indented child or column-0 sequence item belonging to the replaced key.
+                pending_comments.clear();
                 continue;
             }
         }
-        if is_top_level && (trimmed == header || trimmed.starts_with(&format!("{header} "))) {
+
+        if !replaced && is_doc_marker && trimmed == "..." {
+            if !out.is_empty() && !out.ends_with("\n\n") {
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push('\n');
+            }
             out.push_str(replacement);
             if !replacement.ends_with('\n') {
                 out.push('\n');
             }
             replaced = true;
-            skipping = true;
+            out.push_str(line);
+            out.push('\n');
             continue;
         }
+
+        if is_top_level && is_matching_yaml_key(line, key).is_some() {
+            let after_colon = is_matching_yaml_key(line, key).unwrap_or("");
+            if !replaced {
+                out.push_str(replacement);
+                if !replacement.ends_with('\n') {
+                    out.push('\n');
+                }
+                replaced = true;
+            }
+            skipping = true;
+            flow_depth = yaml_flow_delta(after_colon).max(0);
+            pending_comments.clear();
+            continue;
+        }
+
         out.push_str(line);
         out.push('\n');
+    }
+
+    if skipping {
+        // Flush any trailing comments at EOF after the replaced section.
+        for c in pending_comments.drain(..) {
+            out.push_str(c);
+            out.push('\n');
+        }
     }
 
     if !replaced {

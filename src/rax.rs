@@ -40,6 +40,9 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// 8-byte file magic identifying an `inferrax` `.rax` binary checkpoint shard.
 pub const RAX_MAGIC: [u8; 8] = *b"RAX\0INFR";
@@ -459,12 +462,14 @@ pub(crate) struct RaxCheckpointEntry {
 /// Internal handoff bundle from `RaxReader` to `Checkpoint::open_rax`.
 pub(crate) struct RaxCheckpointParts {
     pub dir: PathBuf,
+    pub is_standalone_file: bool,
     pub config: Value,
     pub generation_config: Value,
     pub shards: Vec<Mmap>,
     pub sources: Vec<File>,
     pub entries: Vec<RaxCheckpointEntry>,
     pub default_quant: Option<String>,
+    pub assets: HashMap<String, Vec<u8>>,
 }
 
 /// Returns `true` if `path` points to a `.rax` file or a directory containing a `.rax` checkpoint.
@@ -539,6 +544,22 @@ pub fn load_tokenizer_bytes(path: &Path) -> Result<Vec<u8>, String> {
         let reader = unsafe { RaxReader::open(path) }?;
         if let Some(bytes) = reader.asset_bytes("tokenizer.json")? {
             return Ok(bytes.into_owned());
+        }
+        // Multi-variant HF `.rax` repos may store `tokenizer.json` alongside `.rax` shards
+        // inside the snapshot directory (`.../snapshots/<sha>/model-mxfp4.rax`).
+        if path.is_file() {
+            if let Some(parent) = path.parent() {
+                let in_hf_snap = parent
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .is_some_and(|n| n == "snapshots");
+                if in_hf_snap {
+                    let sib = parent.join("tokenizer.json");
+                    if sib.is_file() {
+                        return fs::read(&sib).map_err(|e| format!("{}: {e}", sib.display()));
+                    }
+                }
+            }
         }
     }
     Err(format!(
@@ -621,12 +642,25 @@ impl RaxReader {
         }
 
         let mut shards = Vec::with_capacity(manifest.shards.len());
-        let mut tensor_index = HashMap::with_capacity(manifest.total_tensors);
-        let mut tensor_order = Vec::with_capacity(manifest.total_tensors);
+        let mut tensor_index = HashMap::new();
+        let mut tensor_order = Vec::new();
+        let expected_shard_count = manifest.shards.len();
         for (expected_idx, se) in manifest.shards.iter().enumerate() {
             validate_safe_filename(&se.filename)?;
+            if se.shard_index as usize != expected_idx {
+                return Err(format!(
+                    "manifest shard {} index mismatch: expected {}, got {}",
+                    se.filename, expected_idx, se.shard_index
+                ));
+            }
             let shard_path = path.join(&se.filename);
             let shard = unsafe { open_single_shard(&shard_path) }?;
+            if shard.fixed.shard_count as usize != expected_shard_count {
+                return Err(format!(
+                    "shard {} shard_count mismatch: manifest={}, file={}",
+                    se.filename, expected_shard_count, shard.fixed.shard_count
+                ));
+            }
             if shard.fixed.file_size != se.file_size {
                 return Err(format!(
                     "shard {} size mismatch: manifest={}, file={}",
@@ -637,6 +671,12 @@ impl RaxReader {
                 return Err(format!(
                     "shard {} index mismatch: expected {}, got {}",
                     se.filename, expected_idx, shard.fixed.shard_index
+                ));
+            }
+            if shard.header.tensors.len() != se.tensor_count {
+                return Err(format!(
+                    "shard {} tensor_count mismatch: manifest={}, file={}",
+                    se.filename, se.tensor_count, shard.header.tensors.len()
                 ));
             }
             for (ti, desc) in shard.header.tensors.iter().enumerate() {
@@ -717,6 +757,10 @@ impl RaxReader {
 
     /// Read an embedded asset (zero-copy borrow from shard 0) or companion file in a sharded directory.
     pub fn asset_bytes(&self, name: &str) -> Result<Option<Cow<'_, [u8]>>, String> {
+        let mut comps = Path::new(name).components();
+        if !matches!(comps.next(), Some(Component::Normal(_))) || comps.next().is_some() {
+            return Err(format!("invalid .rax asset name '{name}'"));
+        }
         if let Some(desc) = self.shards[0].header.assets.get(name) {
             let start = (self.shards[0].fixed.data_offset + desc.offset) as usize;
             let end = start + desc.byte_len as usize;
@@ -933,11 +977,20 @@ impl RaxReader {
             .as_ref()
             .and_then(|m| m.architecture.default_quant.clone())
             .or_else(|| self.shards[0].header.architecture.default_quant.clone());
-        let dir = if self.root.is_file() {
+        let is_standalone_file = self.root.is_file();
+        let dir = if is_standalone_file {
             self.root.parent().unwrap_or(&self.root).to_path_buf()
         } else {
             self.root.clone()
         };
+        let mut assets = HashMap::new();
+        for name in ["preprocessor_config.json", "hadamard.json"] {
+            if let Ok(Some(bytes)) = self.asset_bytes(name) {
+                if bytes.len() <= (64 << 20) {
+                    assets.insert(name.to_owned(), bytes.into_owned());
+                }
+            }
+        }
 
         let mut shards = Vec::with_capacity(self.shards.len());
         let mut sources = Vec::with_capacity(self.shards.len());
@@ -984,12 +1037,14 @@ impl RaxReader {
 
         Ok(RaxCheckpointParts {
             dir,
+            is_standalone_file,
             config,
             generation_config,
             shards,
             sources,
             entries,
             default_quant,
+            assets,
         })
     }
 }
@@ -1017,12 +1072,12 @@ unsafe fn open_single_shard(path: &Path) -> Result<OpenedShard, String> {
     let mmap = unsafe { MmapOptions::new().map_copy_read_only(&file) }
         .map_err(|e| format!("mapping {}: {e}", path.display()))?;
     let fixed = RaxFixedHeader::from_bytes(&mmap)?;
-    if fixed.file_size != meta.len() {
+    if fixed.file_size != mmap.len() as u64 {
         return Err(format!(
-            "{}: file size mismatch (header={}, actual={})",
+            "{}: file size mismatch (header={}, mapped={})",
             path.display(),
             fixed.file_size,
-            meta.len()
+            mmap.len()
         ));
     }
 
@@ -1081,7 +1136,10 @@ unsafe fn open_single_shard(path: &Path) -> Result<OpenedShard, String> {
                     .iter()
                     .try_fold(1usize, |acc, &d| acc.checked_mul(d))
                     .ok_or_else(|| format!("shape overflow for tensor '{}'", t.name))?;
-                let expected_bytes = (elems * dt.bitsize()) / 8;
+                let expected_bits = elems
+                    .checked_mul(dt.bitsize())
+                    .ok_or_else(|| format!("byte size overflow for tensor '{}'", t.name))?;
+                let expected_bytes = expected_bits / 8;
                 if t.byte_len as usize != expected_bytes {
                     return Err(format!(
                         "raw tensor '{}' byte_len {} != expected {} for {:?} {:?}",
@@ -1093,14 +1151,28 @@ unsafe fn open_single_shard(path: &Path) -> Result<OpenedShard, String> {
                 format,
                 rows,
                 cols,
+                group_size,
                 scales_offset,
                 scales_bytes,
                 biases_offset,
                 biases_bytes,
                 tensor_scale,
-                ..
             } => {
                 let fmt = QuantFormat::parse(format)?;
+                if t.shape != [*rows, *cols] {
+                    return Err(format!(
+                        "pre-packed tensor '{}' shape {:?} != [{rows}, {cols}]",
+                        t.name, t.shape
+                    ));
+                }
+                if *group_size != fmt.group_size() {
+                    return Err(format!(
+                        "pre-packed tensor '{}' group_size {} != expected {}",
+                        t.name,
+                        group_size,
+                        fmt.group_size()
+                    ));
+                }
                 let layout = fmt.layout(*rows, *cols)?;
                 if t.byte_len as usize != layout.total_bytes
                     || *scales_offset as usize != layout.scales_offset
@@ -1189,8 +1261,9 @@ impl RaxWriter {
                     .map_err(|e| format!("creating {}: {e}", parent.display()))?;
             }
         }
+        let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_name = format!(
-            ".{}.{}.payload.tmp",
+            ".{}.{}.{seq}.payload.tmp",
             out_path
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -1311,7 +1384,10 @@ impl RaxWriter {
             .iter()
             .try_fold(1usize, |acc, &d| acc.checked_mul(d))
             .ok_or_else(|| format!("shape overflow for '{name}'"))?;
-        let expected = (elems * dtype.bitsize()) / 8;
+        let expected = elems
+            .checked_mul(dtype.bitsize())
+            .ok_or_else(|| format!("byte size overflow for '{name}'"))?
+            / 8;
         if bytes.len() != expected {
             return Err(format!(
                 "raw tensor '{name}' byte length {} != expected {} for {:?} {:?}",
@@ -1568,21 +1644,27 @@ pub fn pack_checkpoint(
 
     // Collect companion JSON/tokenizer metadata from either the source directory or source .rax.
     let config = ckpt.config.clone();
+    let src_is_standalone_rax = src.is_file() && is_rax_path(src);
+    let src_rax_reader = if is_rax_path(src) {
+        unsafe { RaxReader::open(src) }.ok()
+    } else {
+        None
+    };
     let src_dir = if src.is_file() {
         src.parent().unwrap_or(src)
     } else {
         src
     };
     let read_optional_bytes = |name: &str| -> Option<Vec<u8>> {
-        let p = src_dir.join(name);
-        if p.is_file() {
-            return fs::read(&p).ok();
+        if let Some(r) = &src_rax_reader {
+            if let Ok(Some(b)) = r.asset_bytes(name) {
+                return Some(b.into_owned());
+            }
         }
-        if is_rax_path(src) {
-            if let Ok(r) = unsafe { RaxReader::open(src) } {
-                if let Ok(Some(b)) = r.asset_bytes(name) {
-                    return Some(b.into_owned());
-                }
+        if !src_is_standalone_rax {
+            let p = src_dir.join(name);
+            if p.is_file() {
+                return fs::read(&p).ok();
             }
         }
         None
@@ -1590,18 +1672,27 @@ pub fn pack_checkpoint(
 
     let gen_cfg_bytes = read_optional_bytes("generation_config.json");
     let tok_cfg_bytes = read_optional_bytes("tokenizer_config.json");
+    let pre_cfg_bytes = read_optional_bytes("preprocessor_config.json");
+    let hadamard_bytes = read_optional_bytes("hadamard.json");
     let tok_bytes = load_tokenizer_bytes(src).ok();
     let chat_tpl_bytes = read_optional_bytes("chat_template.jinja");
 
     let generation_config: Option<Value> = gen_cfg_bytes
         .as_deref()
-        .and_then(|b| serde_json::from_slice(b).ok());
+        .and_then(|b| serde_json::from_slice(b).ok())
+        .or_else(|| src_rax_reader.as_ref().and_then(|r| r.generation_config().cloned()));
     let tokenizer_config: Option<Value> = tok_cfg_bytes
         .as_deref()
-        .and_then(|b| serde_json::from_slice(b).ok());
+        .and_then(|b| serde_json::from_slice(b).ok())
+        .or_else(|| src_rax_reader.as_ref().and_then(|r| r.tokenizer_config().cloned()));
     let chat_template: Option<String> = chat_tpl_bytes
         .as_deref()
         .and_then(|b| String::from_utf8(b.to_vec()).ok())
+        .or_else(|| {
+            src_rax_reader
+                .as_ref()
+                .and_then(|r| r.chat_template().map(ToOwned::to_owned))
+        })
         .or_else(|| {
             tokenizer_config
                 .as_ref()
@@ -1609,8 +1700,21 @@ pub fn pack_checkpoint(
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned)
         });
+    let effective_default_quant = opts.quant.or_else(|| {
+        src_rax_reader
+            .as_ref()
+            .and_then(|r| r.primary_header().architecture.default_quant.as_deref())
+            .and_then(|s| QuantFormat::parse(s).ok())
+    });
 
-    let draft_meta = detect_draft_meta(&ckpt, src_dir);
+    let draft_meta = if src_is_standalone_rax {
+        src_rax_reader
+            .as_ref()
+            .and_then(|r| r.draft_meta().cloned())
+            .or_else(|| detect_draft_meta(&ckpt, src_dir, false))
+    } else {
+        detect_draft_meta(&ckpt, src_dir, true)
+    };
 
     // Collect all tensor names in deterministic sorted order.
     let all_names: Vec<String> = {
@@ -1674,6 +1778,12 @@ pub fn pack_checkpoint(
         if let Some(b) = &gen_cfg_bytes {
             v.push(("generation_config.json", b.clone()));
         }
+        if let Some(b) = &pre_cfg_bytes {
+            v.push(("preprocessor_config.json", b.clone()));
+        }
+        if let Some(b) = &hadamard_bytes {
+            v.push(("hadamard.json", b.clone()));
+        }
         if let Some(b) = &chat_tpl_bytes {
             v.push(("chat_template.jinja", b.clone()));
         }
@@ -1683,7 +1793,7 @@ pub fn pack_checkpoint(
     if single_file {
         let mut writer = RaxWriter::create(dst)?;
         writer.set_config(config);
-        writer.set_default_quant(opts.quant);
+        writer.set_default_quant(effective_default_quant);
         if let Some(gc) = generation_config {
             writer.set_generation_config(gc);
         }
@@ -1771,7 +1881,7 @@ pub fn pack_checkpoint(
         let shard_path = dst.join(&filename);
         let mut writer = RaxWriter::create_shard(&shard_path, si as u32, shard_count, true)?;
         writer.set_config(config.clone());
-        writer.set_default_quant(opts.quant);
+        writer.set_default_quant(effective_default_quant);
         if let Some(gc) = &generation_config {
             writer.set_generation_config(gc.clone());
         }
@@ -1829,11 +1939,22 @@ pub fn pack_checkpoint(
         fs::write(&out_p, bytes).map_err(|e| format!("writing {}: {e}", out_p.display()))?;
         companion_files.insert((*aname).to_owned(), (*aname).to_owned());
     }
+    if !src_is_standalone_rax {
+        let mtp_src = src_dir.join("mtp.safetensors");
+        if mtp_src.is_file() {
+            let mtp_dst = dst.join("mtp.safetensors");
+            if mtp_src != mtp_dst {
+                fs::copy(&mtp_src, &mtp_dst)
+                    .map_err(|e| format!("copying {}: {e}", mtp_dst.display()))?;
+            }
+            companion_files.insert("mtp.safetensors".to_owned(), "mtp.safetensors".to_owned());
+        }
+    }
 
     let manifest = RaxManifest {
         format_version: RAX_VERSION,
         producer: format!("inferrax/{}", env!("CARGO_PKG_VERSION")),
-        architecture: RaxArchMeta::from_config(&config, opts.quant),
+        architecture: RaxArchMeta::from_config(&config, effective_default_quant),
         quant_summary: quant_summary.clone(),
         total_tensors,
         total_bytes,
@@ -1864,11 +1985,9 @@ pub fn pack_checkpoint(
     })
 }
 
-fn detect_draft_meta(ckpt: &Checkpoint, src_dir: &Path) -> Option<RaxDraftMeta> {
+fn detect_draft_meta(ckpt: &Checkpoint, src_dir: &Path, check_dir: bool) -> Option<RaxDraftMeta> {
     if ckpt.is_inkling2_mtp_target() {
-        let companion = src_dir
-            .join("mtp.safetensors")
-            .is_file()
+        let companion = (check_dir && src_dir.join("mtp.safetensors").is_file())
             .then(|| "mtp.safetensors".to_owned());
         return Some(RaxDraftMeta {
             kind: "inkling2_mtp".to_owned(),
@@ -1903,7 +2022,8 @@ fn is_prepack_eligible(ckpt: &Checkpoint, base: &str, fmt: QuantFormat, opts: &P
     let Ok(m) = ckpt.inspect_matrix(base) else {
         return false;
     };
-    let is_tiny_or_special = base.contains(".mtp.")
+    let is_tiny_or_special = base.starts_with("mtp.")
+        || base.contains(".mtp.")
         || base.ends_with(".eagle_linear")
         || base.ends_with(".gate")
         || base.ends_with(".shared_expert_gate")
@@ -1921,7 +2041,9 @@ fn is_prepack_eligible(ckpt: &Checkpoint, base: &str, fmt: QuantFormat, opts: &P
         || base.contains(".switch_mlp.")
         || base.contains(".experts.")
         || base.ends_with("embed_tokens")
-        || base.contains("vision");
+        || base.contains("vision")
+        || base.starts_with("visual.")
+        || base.contains(".visual.");
     let is_lm_head = base.ends_with(".lm_head") || base == "lm_head";
     let is_4bit = matches!(
         fmt,

@@ -18,14 +18,17 @@ use crate::ui;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+static NEXT_STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const DEFAULT_HF_ENDPOINT: &str = "https://huggingface.co";
 const USER_AGENT: &str = concat!("inferrax/", env!("CARGO_PKG_VERSION"));
@@ -132,9 +135,7 @@ pub fn parse_hf_repo_spec(raw: &str) -> Result<HfRepoSpec, String> {
     let (repo_id, revision) = match repo_and_rev.split_once('@') {
         Some((left, right)) => {
             let rev = right.trim();
-            if rev.is_empty() || rev.contains("..") {
-                return Err(format!("invalid revision '{rev}' in HF spec '{raw}'"));
-            }
+            validate_revision(rev)?;
             (left.trim(), Some(rev.to_owned()))
         }
         None => (repo_and_rev.trim(), None),
@@ -178,6 +179,55 @@ pub fn validate_repo_id(repo_id: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub fn validate_revision(rev: &str) -> Result<(), String> {
+    let trimmed = rev.trim();
+    if trimmed.is_empty()
+        || trimmed != rev
+        || trimmed.starts_with('/')
+        || trimmed.ends_with('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || trimmed.contains('\r')
+        || trimmed.contains('\n')
+    {
+        return Err(format!("invalid Hugging Face revision '{rev}'"));
+    }
+    let p = Path::new(trimmed);
+    if p.is_absolute() {
+        return Err(format!("invalid Hugging Face revision '{rev}'"));
+    }
+    let mut has_any = false;
+    for c in p.components() {
+        match c {
+            Component::Normal(_) => has_any = true,
+            _ => return Err(format!("invalid Hugging Face revision '{rev}'")),
+        }
+    }
+    if !has_any {
+        return Err(format!("invalid Hugging Face revision '{rev}'"));
+    }
+    Ok(())
+}
+
+fn validate_commit_sha(sha: &str) -> Result<(), String> {
+    if sha.is_empty()
+        || sha.contains('/')
+        || sha.contains('\\')
+        || sha.contains('\0')
+        || sha.contains('\r')
+        || sha.contains('\n')
+        || sha == "."
+        || sha == ".."
+    {
+        return Err(format!("invalid Hugging Face commit sha '{sha}'"));
+    }
+    let mut comps = Path::new(sha).components();
+    if !matches!(comps.next(), Some(Component::Normal(_))) || comps.next().is_some() {
+        return Err(format!("invalid Hugging Face commit sha '{sha}'"));
+    }
+    Ok(())
+}
+
 fn validate_rel_subpath(sub: &str) -> Result<(), String> {
     let p = Path::new(sub);
     if p.is_absolute() {
@@ -216,6 +266,13 @@ pub fn hf_hub_cache_dir() -> PathBuf {
             return PathBuf::from(expand_tilde(v.trim())).join("hub");
         }
     }
+    if let Ok(v) = env::var("XDG_CACHE_HOME") {
+        if !v.trim().is_empty() {
+            return PathBuf::from(expand_tilde(v.trim()))
+                .join("huggingface")
+                .join("hub");
+        }
+    }
     let home = env::var("HOME").unwrap_or_else(|_| ".".to_owned());
     PathBuf::from(home)
         .join(".cache")
@@ -223,23 +280,44 @@ pub fn hf_hub_cache_dir() -> PathBuf {
         .join("hub")
 }
 
+fn sanitize_token(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains(['\r', '\n', '\0']) {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
 /// Resolve a Hugging Face Hub authentication token from explicit override, env vars, or token file.
 pub fn resolve_hf_token(explicit: Option<&str>) -> Option<String> {
-    if let Some(t) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(t.to_owned());
+    if let Some(t) = explicit.and_then(sanitize_token) {
+        return Some(t);
     }
     for key in ["HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"] {
         if let Ok(v) = env::var(key) {
-            let trimmed = v.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_owned());
+            if let Some(t) = sanitize_token(&v) {
+                return Some(t);
             }
         }
     }
     let mut token_paths = Vec::new();
+    if let Ok(tp) = env::var("HF_TOKEN_PATH") {
+        if !tp.trim().is_empty() {
+            token_paths.push(PathBuf::from(expand_tilde(tp.trim())));
+        }
+    }
     if let Ok(hf_home) = env::var("HF_HOME") {
         if !hf_home.trim().is_empty() {
             token_paths.push(PathBuf::from(expand_tilde(hf_home.trim())).join("token"));
+        }
+    }
+    if let Ok(xdg) = env::var("XDG_CACHE_HOME") {
+        if !xdg.trim().is_empty() {
+            token_paths.push(
+                PathBuf::from(expand_tilde(xdg.trim()))
+                    .join("huggingface")
+                    .join("token"),
+            );
         }
     }
     if let Ok(home) = env::var("HOME") {
@@ -252,9 +330,8 @@ pub fn resolve_hf_token(explicit: Option<&str>) -> Option<String> {
     }
     for p in token_paths {
         if let Ok(content) = fs::read_to_string(&p) {
-            let trimmed = content.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_owned());
+            if let Some(t) = sanitize_token(&content) {
+                return Some(t);
             }
         }
     }
@@ -346,7 +423,11 @@ pub fn resolve_model_spec(spec_str: &str, opts: &HfOptions) -> Result<ResolvedMo
                 .filter(|s| !s.is_empty())
                 .unwrap_or("inferrax-model")
                 .to_owned();
-            let companion_draft = detect_companion_draft(&path);
+            let companion_draft = if path.is_dir() {
+                detect_companion_draft(&path)
+            } else {
+                None
+            };
             Ok(ResolvedModel {
                 model_path: path,
                 display_name,
@@ -360,13 +441,23 @@ pub fn resolve_model_spec(spec_str: &str, opts: &HfOptions) -> Result<ResolvedMo
 
 /// Resolve a parsed Hugging Face repository spec from cache or by downloading missing files.
 pub fn resolve_hf_repo(repo: &HfRepoSpec, opts: &HfOptions) -> Result<ResolvedModel, String> {
+    validate_repo_id(&repo.repo_id)?;
     let cache_root = opts.cache_dir.clone().unwrap_or_else(hf_hub_cache_dir);
     let revision = repo.effective_revision().to_owned();
+    validate_revision(&revision)?;
+    if let Some(sub) = &repo.subpath {
+        validate_rel_subpath(sub)?;
+    }
 
     // 1. Fast local cache check (zero network calls if complete snapshot is already cached).
-    if let Some((commit_sha, model_path, companion_draft)) =
-        try_resolve_cached(&cache_root, &repo.repo_id, &revision, repo.subpath.as_deref(), opts.preferred_quant)
-    {
+    if let Some((commit_sha, model_path, companion_draft)) = try_resolve_cached_inner(
+        &cache_root,
+        &repo.repo_id,
+        &revision,
+        repo.subpath.as_deref(),
+        opts.preferred_quant,
+        opts.offline,
+    ) {
         return Ok(ResolvedModel {
             model_path,
             display_name: repo.display_name(),
@@ -406,6 +497,7 @@ pub fn resolve_hf_repo(repo: &HfRepoSpec, opts: &HfOptions) -> Result<ResolvedMo
         .filter(|s| !s.is_empty())
         .unwrap_or(&revision)
         .to_owned();
+    validate_commit_sha(&commit_sha)?;
 
     let siblings: Vec<String> = info_resp
         .get("siblings")
@@ -549,25 +641,31 @@ fn select_repo_files(
         }
     } else {
         // Standard SafeTensors / MLX repository.
+        let has_index = siblings.iter().any(|f| f == "model.safetensors.index.json");
         for f in siblings {
             if !f.contains('/') && (f.ends_with(".safetensors") || f == "model.safetensors.index.json") {
+                // Skip redundant consolidated weight file when sharded index is present.
+                if has_index && f == "consolidated.safetensors" {
+                    continue;
+                }
                 selected.insert(f.clone());
             }
         }
     }
 
-    // Common metadata, tokenizer, and companion draft/MTP files.
+    // Common metadata, tokenizer, vision preprocessor, Prism Hadamard, and companion draft/MTP files.
     for f in siblings {
         let is_meta = matches!(
             f.as_str(),
             "config.json"
                 | "generation_config.json"
+                | "preprocessor_config.json"
                 | "tokenizer.json"
                 | "tokenizer_config.json"
                 | "chat_template.jinja"
                 | "tokenizer-compat/tokenizer.json"
+                | "hadamard.json"
                 | "mtp.safetensors"
-                | "prism.safetensors"
         );
         let is_companion_draft = f.starts_with("draft/")
             && (f.ends_with(".json") || f.ends_with(".safetensors") || f.ends_with(".rax"));
@@ -614,6 +712,36 @@ pub fn try_resolve_cached(
     subpath: Option<&str>,
     preferred_quant: Option<QuantFormat>,
 ) -> Option<(String, PathBuf, Option<PathBuf>)> {
+    try_resolve_cached_inner(cache_root, repo_id, revision, subpath, preferred_quant, false)
+}
+
+fn filename_implies_other_quant(filename: &str, preferred: QuantFormat) -> bool {
+    let low = filename.to_ascii_lowercase();
+    let needle = preferred.name().to_ascii_lowercase();
+    let alt = needle.replace("-g64", "");
+    if low.contains(&needle) || low.contains(&alt) {
+        return false;
+    }
+    const KNOWN_TAGS: &[&str] = &[
+        "mxfp4", "nvfp4", "mxfp8", "nvfp8", "int4-row", "int8-row", "int4-g64", "int8-g64",
+        "mxint4", "mxint8", "bf16", "fp16",
+    ];
+    KNOWN_TAGS.iter().any(|tag| low.contains(tag))
+}
+
+fn try_resolve_cached_inner(
+    cache_root: &Path,
+    repo_id: &str,
+    revision: &str,
+    subpath: Option<&str>,
+    preferred_quant: Option<QuantFormat>,
+    offline: bool,
+) -> Option<(String, PathBuf, Option<PathBuf>)> {
+    validate_repo_id(repo_id).ok()?;
+    validate_revision(revision).ok()?;
+    if let Some(sub) = subpath {
+        validate_rel_subpath(sub).ok()?;
+    }
     let repo_dir = repo_cache_dir(cache_root, repo_id);
     if !repo_dir.is_dir() {
         return None;
@@ -634,6 +762,7 @@ pub fn try_resolve_cached(
             return None;
         }
     };
+    validate_commit_sha(&commit_sha).ok()?;
 
     let snap_dir = repo_dir.join("snapshots").join(&commit_sha);
     if !snap_dir.is_dir() {
@@ -650,7 +779,7 @@ pub fn try_resolve_cached(
         return None;
     }
 
-    // Check for multi-variant standalone .rax files in snapshot dir.
+    // Check for standalone/multi-variant `.rax` files in snapshot dir.
     if !snap_dir.join("manifest.rax.json").is_file() {
         let mut rax_files = Vec::new();
         if let Ok(rd) = fs::read_dir(&snap_dir) {
@@ -668,9 +797,23 @@ pub fn try_resolve_cached(
             }
         }
         rax_files.sort();
+        if rax_files.len() == 1 && !offline {
+            if let Some(pref) = preferred_quant {
+                if filename_implies_other_quant(&rax_files[0], pref) {
+                    return None;
+                }
+            }
+        }
         if rax_files.len() > 1 {
             let refs: Vec<&String> = rax_files.iter().collect();
             let chosen = pick_rax_variant(&refs, preferred_quant);
+            if !offline {
+                if let Some(pref) = preferred_quant {
+                    if filename_implies_other_quant(&chosen, pref) {
+                        return None;
+                    }
+                }
+            }
             let target = snap_dir.join(chosen);
             if target.is_file() {
                 return Some((commit_sha, target, companion));
@@ -687,7 +830,11 @@ pub fn try_resolve_cached(
 
 fn is_complete_cached_checkpoint(path: &Path) -> bool {
     if path.is_file() {
-        return rax::is_rax_path(path);
+        let is_mtp = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("mtp.safetensors"));
+        return rax::is_rax_path(path) || is_mtp;
     }
     if !path.is_dir() {
         return false;
@@ -707,8 +854,33 @@ fn is_complete_cached_checkpoint(path: &Path) -> bool {
     if rax::is_rax_path(path) {
         return true;
     }
+    // Standalone MTP drafter repo (e.g. `mtp.safetensors` without full target model)?
+    if path.join("mtp.safetensors").is_file() && !path.join("config.json").is_file() {
+        return true;
+    }
     // Complete SafeTensors checkpoint?
-    if !path.join("config.json").is_file() {
+    let cfg_p = path.join("config.json");
+    if !cfg_p.is_file() {
+        return false;
+    }
+    let cfg_val = fs::read(&cfg_p)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    let is_dflash_draft = cfg_val
+        .as_ref()
+        .is_some_and(|v| v.get("dflash_config").is_some_and(Value::is_object));
+    let is_prism = cfg_val
+        .as_ref()
+        .and_then(|v| v.get("model_type"))
+        .and_then(Value::as_str)
+        == Some("prism_hadamard_qwen35");
+    if is_prism && !path.join("hadamard.json").is_file() {
+        return false;
+    }
+    if !is_dflash_draft
+        && !path.join("tokenizer.json").is_file()
+        && !path.join("tokenizer-compat").join("tokenizer.json").is_file()
+    {
         return false;
     }
     let idx_p = path.join("model.safetensors.index.json");
@@ -729,16 +901,31 @@ fn is_complete_cached_checkpoint(path: &Path) -> bool {
 }
 
 fn detect_companion_draft(path: &Path) -> Option<PathBuf> {
-    let dir = if path.is_file() {
-        path.parent()?
-    } else {
-        path
-    };
-    let mtp = dir.join("mtp.safetensors");
-    if mtp.is_file() {
-        return Some(mtp);
+    if !path.is_dir() {
+        return None;
     }
-    let draft_dir = dir.join("draft");
+    let mtp = path.join("mtp.safetensors");
+    if mtp.is_file() {
+        // Only auto-attach `mtp.safetensors` when config declares an Inkling-2 MTP target.
+        let cfg_p = path.join("config.json");
+        let is_ink_mtp = fs::read(&cfg_p)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .is_some_and(|v| {
+                let mt = v.get("model_type").and_then(Value::as_str).unwrap_or("");
+                let tmt = v
+                    .get("text_config")
+                    .and_then(|t| t.get("model_type"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                (mt.starts_with("inkling2") || tmt.starts_with("inkling2"))
+                    && v.get("mtp_config").is_some_and(Value::is_object)
+            });
+        if is_ink_mtp {
+            return Some(mtp);
+        }
+    }
+    let draft_dir = path.join("draft");
     if draft_dir.is_dir() && draft_dir.join("config.json").is_file() {
         return Some(draft_dir);
     }
@@ -773,14 +960,18 @@ fn download_repo_file(
 
     // Probe metadata (ETag & total size) via HEAD (stopping before redirect or following safely).
     let head = client.head_probe(&url, token)?;
+    if head.status >= 400 {
+        return Err(format_hf_http_error(head.status, &url, &head.body_string()));
+    }
     let etag_raw = head
         .header("x-linked-etag")
         .or_else(|| head.header("etag"))
         .unwrap_or("");
     let blob_id = sanitize_etag(etag_raw, rfilename, commit_sha);
+    let is_redirect = (300..400).contains(&head.status);
     let expected_size = head
         .header("x-linked-size")
-        .or_else(|| head.header("content-length"))
+        .or_else(|| (!is_redirect).then(|| head.header("content-length")).flatten())
         .and_then(|v| v.parse::<u64>().ok());
 
     let blob_path = blobs_dir.join(&blob_id);
@@ -858,7 +1049,11 @@ fn download_repo_file(
         file.write_all(&buf[..n])
             .map_err(|e| format!("writing {}: {e}", incomplete_path.display()))?;
         downloaded += n as u64;
-        if show_progress && st.tty && last_draw.elapsed() >= Duration::from_millis(80) {
+        if show_progress
+            && st.tty
+            && !ui::is_dumb_term()
+            && last_draw.elapsed() >= Duration::from_millis(80)
+        {
             draw_transfer_progress(st, "PULL", &label, downloaded, total_size, started);
             last_draw = Instant::now();
         }
@@ -1011,10 +1206,14 @@ pub fn push_to_hub(source: &Path, opts: &PushOptions) -> Result<PushReport, Stri
     // If `--quant` was requested and source isn't already a `.rax` file/dir, pack into a staging dir first.
     let mut temp_staging: Option<PathBuf> = None;
     let upload_root: PathBuf = if let Some(fmt) = opts.quant {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = NEXT_STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
         let staging = env::temp_dir().join(format!(
-            "inferrax-push-{}-{}",
+            "inferrax-push-{}-{ts}-{seq}",
             std::process::id(),
-            Instant::now().elapsed().as_nanos()
         ));
         let pack_opts = PackOptions {
             quant: Some(fmt),
@@ -1037,6 +1236,8 @@ pub fn push_to_hub(source: &Path, opts: &PushOptions) -> Result<PushReport, Stri
 }
 
 fn push_prepared_root(root: &Path, opts: &PushOptions, token: &str) -> Result<PushReport, String> {
+    validate_repo_id(&opts.repo_id)?;
+    validate_revision(&opts.revision)?;
     let files = collect_upload_files(root)?;
     if files.is_empty() {
         return Err(format!("no uploadable files found at {}", root.display()));
@@ -1131,7 +1332,7 @@ fn push_prepared_root(root: &Path, opts: &PushOptions, token: &str) -> Result<Pu
         if ignore {
             continue;
         }
-        if mode == "lfs" {
+        if mode != "regular" || f.size >= LFS_FALLBACK_THRESHOLD {
             let oid = sha256_file(&f.disk_path)?;
             lfs_queue.push((f, oid));
         } else {
@@ -1141,12 +1342,19 @@ fn push_prepared_root(root: &Path, opts: &PushOptions, token: &str) -> Result<Pu
 
     // 3. Upload LFS objects via Git LFS Batch API (supporting both basic & multipart transfers).
     if !lfs_queue.is_empty() {
+        let mut unique_lfs: Vec<(&LocalUploadFile, &str)> = Vec::new();
+        let mut seen_oids: HashSet<&str> = HashSet::new();
+        for (f, oid) in &lfs_queue {
+            if seen_oids.insert(oid.as_str()) {
+                unique_lfs.push((*f, oid.as_str()));
+            }
+        }
         let lfs_url = format!("{endpoint}/{}.git/info/lfs/objects/batch", opts.repo_id);
         let batch_req = json!({
             "operation": "upload",
             "transfers": ["basic", "multipart"],
             "hash_algo": "sha256",
-            "objects": lfs_queue.iter().map(|(f, oid)| json!({
+            "objects": unique_lfs.iter().map(|(f, oid)| json!({
                 "oid": oid,
                 "size": f.size,
             })).collect::<Vec<_>>(),
@@ -1179,11 +1387,11 @@ fn push_prepared_root(root: &Path, opts: &PushOptions, token: &str) -> Result<Pu
             .and_then(Value::as_array)
             .ok_or("LFS batch response missing 'objects' array")?;
 
-        let total_lfs = lfs_queue.len();
-        for (idx, (f, oid)) in lfs_queue.iter().enumerate() {
+        let total_lfs = unique_lfs.len();
+        for (idx, (f, oid)) in unique_lfs.iter().enumerate() {
             let Some(obj) = objects
                 .iter()
-                .find(|o| o.get("oid").and_then(Value::as_str) == Some(oid.as_str()))
+                .find(|o| o.get("oid").and_then(Value::as_str) == Some(*oid))
             else {
                 return Err(format!("LFS batch response missing object for {}", f.rel_path));
             };
@@ -1209,6 +1417,7 @@ fn push_prepared_root(root: &Path, opts: &PushOptions, token: &str) -> Result<Pu
                         .and_then(Value::as_str)
                         .and_then(|s| s.parse().ok())
                         .or_else(|| hm.get("chunk_size").and_then(Value::as_u64))
+                        .filter(|&n| n > 0)
                         .ok_or("invalid multipart chunk_size in LFS response")?;
                     let mut parts: Vec<(usize, String)> = hm
                         .iter()
@@ -1219,9 +1428,25 @@ fn push_prepared_root(root: &Path, opts: &PushOptions, token: &str) -> Result<Pu
                         })
                         .collect();
                     parts.sort_by_key(|(i, _)| *i);
+                    if parts.is_empty() {
+                        return Err(format!(
+                            "LFS multipart response returned no upload part URLs for {}",
+                            f.rel_path
+                        ));
+                    }
                     let mut uploaded_so_far = 0u64;
-                    for (part_num, part_url) in parts {
-                        let offset = (part_num as u64) * chunk_size;
+                    for (part_idx, (_, part_url)) in parts.into_iter().enumerate() {
+                        let offset = (part_idx as u64)
+                            .checked_mul(chunk_size)
+                            .ok_or("LFS multipart byte offset overflow")?;
+                        if offset >= f.size {
+                            return Err(format!(
+                                "LFS multipart part {} offset {offset} exceeds file size {} for {}",
+                                part_idx + 1,
+                                f.size,
+                                f.rel_path
+                            ));
+                        }
                         let len = chunk_size.min(f.size.saturating_sub(offset));
                         let mut progress_cb = |delta: u64| {
                             draw_transfer_progress(
@@ -1247,18 +1472,26 @@ fn push_prepared_root(root: &Path, opts: &PushOptions, token: &str) -> Result<Pu
                         )?;
                         if !(200..300).contains(&put_resp.status) {
                             return Err(format!(
-                                "LFS multipart part {part_num} failed ({}) for {}",
-                                put_resp.status, f.rel_path
+                                "LFS multipart part {} failed ({}) for {}",
+                                part_idx + 1,
+                                put_resp.status,
+                                f.rel_path
                             ));
                         }
                         uploaded_so_far += len;
                         let etag = put_resp
                             .header("etag")
-                            .unwrap_or("")
-                            .trim_matches('"')
-                            .to_owned();
+                            .map(|e| e.trim().trim_matches('"').to_owned())
+                            .filter(|e| !e.is_empty())
+                            .ok_or_else(|| {
+                                format!(
+                                    "LFS multipart part {} missing ETag header for {}",
+                                    part_idx + 1,
+                                    f.rel_path
+                                )
+                            })?;
                         multipart_etags.push(json!({
-                            "partNumber": part_num + 1,
+                            "partNumber": part_idx + 1,
                             "etag": etag,
                         }));
                     }
@@ -1484,6 +1717,19 @@ fn collect_dir_recursive(
     cur: &Path,
     out: &mut Vec<LocalUploadFile>,
 ) -> Result<(), String> {
+    let mut visited = HashSet::new();
+    if let Ok(canon) = fs::canonicalize(cur) {
+        visited.insert(canon);
+    }
+    collect_dir_recursive_inner(base, cur, &mut visited, out)
+}
+
+fn collect_dir_recursive_inner(
+    base: &Path,
+    cur: &Path,
+    visited: &mut HashSet<PathBuf>,
+    out: &mut Vec<LocalUploadFile>,
+) -> Result<(), String> {
     for ent in fs::read_dir(cur).map_err(|e| format!("{}: {e}", cur.display()))? {
         let ent = ent.map_err(|e| e.to_string())?;
         let name = ent.file_name();
@@ -1496,7 +1742,12 @@ fn collect_dir_recursive(
         let p = ent.path();
         let meta = fs::metadata(&p).map_err(|e| format!("{}: {e}", p.display()))?;
         if meta.is_dir() {
-            collect_dir_recursive(base, &p, out)?;
+            if let Ok(canon) = fs::canonicalize(&p) {
+                if !visited.insert(canon) {
+                    continue;
+                }
+            }
+            collect_dir_recursive_inner(base, &p, visited, out)?;
         } else if meta.is_file() {
             let rel = p
                 .strip_prefix(base)
@@ -1527,6 +1778,9 @@ struct ParsedUrl {
 
 impl ParsedUrl {
     fn parse(raw: &str) -> Result<Self, String> {
+        if raw.contains(['\r', '\n', '\0']) {
+            return Err(format!("invalid control character in URL: {raw}"));
+        }
         let (https, rest) = if let Some(r) = raw.strip_prefix("https://") {
             (true, r)
         } else if let Some(r) = raw.strip_prefix("http://") {
@@ -1665,6 +1919,12 @@ impl Read for BodyReader {
                 }
                 let take = (buf.len() as u64).min(*remaining) as usize;
                 let n = reader.read(&mut buf[..take])?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        format!("truncated HTTP response body ({remaining} bytes remaining)"),
+                    ));
+                }
                 *remaining -= n as u64;
                 Ok(n)
             }
@@ -1682,7 +1942,10 @@ impl Read for BodyReader {
                     let n = reader.read_line(&mut size_line)?;
                     if n == 0 {
                         *done = true;
-                        return Ok(0);
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "truncated HTTP chunked response (missing terminator)",
+                        ));
                     }
                     let trimmed = size_line
                         .trim_end_matches(['\r', '\n'])
@@ -1706,12 +1969,15 @@ impl Read for BodyReader {
                 let n = reader.read(&mut buf[..take])?;
                 if n == 0 {
                     *done = true;
-                    return Ok(0);
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated HTTP chunk payload",
+                    ));
                 }
                 *chunk_remaining -= n;
                 if *chunk_remaining == 0 {
                     let mut crlf = [0u8; 2];
-                    let _ = reader.read_exact(&mut crlf);
+                    reader.read_exact(&mut crlf)?;
                 }
                 Ok(n)
             }
@@ -1789,9 +2055,33 @@ impl HttpClient {
     }
 
     fn connect(&self, url: &ParsedUrl) -> Result<HttpStream, String> {
-        let addr = format!("{}:{}", url.host, url.port);
-        let tcp = TcpStream::connect(&addr)
-            .map_err(|e| format!("connecting to {addr}: {e}"))?;
+        let display_addr = url.host_header();
+        let addrs: Vec<_> = (url.host.as_str(), url.port)
+            .to_socket_addrs()
+            .map_err(|e| format!("resolving {display_addr}: {e}"))?
+            .collect();
+        if addrs.is_empty() {
+            return Err(format!("could not resolve host '{display_addr}'"));
+        }
+        let mut last_err = None;
+        let mut tcp = None;
+        for addr in addrs {
+            match TcpStream::connect_timeout(&addr, Duration::from_secs(30)) {
+                Ok(s) => {
+                    tcp = Some(s);
+                    break;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        let tcp = tcp.ok_or_else(|| {
+            format!(
+                "connecting to {display_addr}: {}",
+                last_err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "unknown error".into())
+            )
+        })?;
         let _ = tcp.set_read_timeout(Some(Duration::from_secs(120)));
         let _ = tcp.set_write_timeout(Some(Duration::from_secs(120)));
         if !url.https {
@@ -2002,6 +2292,7 @@ impl HttpClient {
         mut on_progress: Option<&mut dyn FnMut(u64)>,
     ) -> Result<BufferedResponse, String> {
         let mut cur = ParsedUrl::parse(raw_url)?;
+        let mut send_auth = true;
         for _ in 0..=MAX_REDIRECTS {
             let mut stream = self.connect(&cur)?;
             let mut req = format!(
@@ -2010,12 +2301,16 @@ impl HttpClient {
                 cur.host_header()
             );
             for (k, v) in extra_headers {
-                if !k.eq_ignore_ascii_case("content-length") && !k.eq_ignore_ascii_case("host") {
-                    req.push_str(k);
-                    req.push_str(": ");
-                    req.push_str(v);
-                    req.push_str("\r\n");
+                if k.eq_ignore_ascii_case("content-length")
+                    || k.eq_ignore_ascii_case("host")
+                    || (!send_auth && k.eq_ignore_ascii_case("authorization"))
+                {
+                    continue;
                 }
+                req.push_str(k);
+                req.push_str(": ");
+                req.push_str(v);
+                req.push_str("\r\n");
             }
             req.push_str("\r\n");
             stream
@@ -2057,7 +2352,11 @@ impl HttpClient {
             let mut resp = read_response_head(stream, false)?;
             if matches!(resp.status, 307 | 308) {
                 if let Some(loc) = resp.header("location") {
-                    cur = cur.resolve_location(loc)?;
+                    let next = cur.resolve_location(loc)?;
+                    if !cur.same_origin(&next) {
+                        send_auth = false;
+                    }
+                    cur = next;
                     continue;
                 }
             }
@@ -2142,7 +2441,8 @@ fn read_response_head(stream: HttpStream, no_body: bool) -> Result<StreamRespons
 fn format_hf_http_error(status: u16, url: &str, body: &str) -> String {
     let excerpt = body.trim();
     let detail = if excerpt.len() > 240 {
-        format!("{}...", &excerpt[..240])
+        let cut = excerpt.floor_char_boundary(240);
+        format!("{}...", &excerpt[..cut])
     } else {
         excerpt.to_owned()
     };
@@ -2175,6 +2475,9 @@ fn draw_transfer_progress(
     total: Option<u64>,
     started: Instant,
 ) {
+    if !st.tty || ui::is_dumb_term() {
+        return;
+    }
     let secs = started.elapsed().as_secs_f64().max(1e-3);
     let mb_s = (done as f64 / (1024.0 * 1024.0)) / secs;
     let mut err = io::stderr();
@@ -2216,7 +2519,7 @@ fn finish_transfer_progress(
     let secs = started.elapsed().as_secs_f64().max(1e-3);
     let mb_s = (done as f64 / (1024.0 * 1024.0)) / secs;
     let mut err = io::stderr();
-    if st.tty {
+    if st.tty && !ui::is_dumb_term() {
         let _ = writeln!(
             err,
             "\r\x1b[2K  {} {}  {}  {}  {}",
