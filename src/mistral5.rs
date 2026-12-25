@@ -941,7 +941,7 @@ impl GpuMistral5 {
             return Ok(None);
         }
         if cfg.hidden % 4 != 0
-            || cfg.hidden > 3072
+            || cfg.hidden > 6144
             || cfg.dk != 128
             || cfg.dv != 64
             || cfg.dim != 256
