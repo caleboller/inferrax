@@ -5,7 +5,9 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static void v_report(char *err, size_t cap, NSString *msg) {
     if (err && cap) snprintf(err, cap, "%s", msg.UTF8String ?: "vision error");
@@ -146,11 +148,13 @@ typedef struct {
 
 typedef struct {
     uint32_t m, n, k;
-    uint32_t w_dtype, b_dtype, has_bias, act_mode, pad;
+    uint32_t w_dtype, b_dtype, has_bias, act_mode;
+    uint32_t y_stride, y_col_off, w_off, pad0, pad1;
 } VisionGemmParams;
 
 typedef struct {
     uint32_t seq_len, heads, head_dim, num_segs;
+    uint32_t seq_pad, d_pad, pad1, pad2;
 } VisionAttnParams;
 
 typedef struct {
@@ -201,8 +205,12 @@ typedef struct {
     id<MTLComputePipelineState> pso_norm;
     id<MTLComputePipelineState> pso_rmsnorm;
     id<MTLComputePipelineState> pso_gemm;
+    id<MTLComputePipelineState> pso_gemm_nax;
+    id<MTLComputePipelineState> pso_f32_to_half;
     id<MTLComputePipelineState> pso_rope;
+    id<MTLComputePipelineState> pso_rope_half;
     id<MTLComputePipelineState> pso_sdpa;
+    id<MTLComputePipelineState> pso_sdpa_nax;
     id<MTLComputePipelineState> pso_swiglu;
     id<MTLComputePipelineState> pso_unfold;
 }
@@ -211,6 +219,13 @@ typedef struct {
 @end
 
 static EmlxVisionEngine *g_vision_engine = nil;
+
+static int v_requested_metal_cap(void) {
+    const char *env = getenv("EMLX_METAL_CAP");
+    if (!env || !*env) return 9999;
+    int v = atoi(env);
+    return v > 0 ? v : 9999;
+}
 
 static EmlxVisionEngine *vision_ensure_engine(const char *shader_src, char *error, size_t cap) {
     if (g_vision_engine) return g_vision_engine;
@@ -222,14 +237,36 @@ static EmlxVisionEngine *vision_ensure_engine(const char *shader_src, char *erro
     id<MTLCommandQueue> q = [dev newCommandQueue];
     NSString *src = [NSString stringWithUTF8String:shader_src];
     MTLCompileOptions *opts = [MTLCompileOptions new];
-    opts.languageVersion = MTLLanguageVersion3_2;
 #if __MAC_OS_X_VERSION_MIN_REQUIRED >= 150000
     opts.mathMode = MTLMathModeFast;
 #else
     opts.fastMathEnabled = YES;
 #endif
+    int metal_cap = v_requested_metal_cap();
     NSError *err = nil;
-    id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opts error:&err];
+    id<MTLLibrary> lib = nil;
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
+    if (metal_cap >= 410) {
+        if (@available(macOS 27.0, *)) {
+            opts.languageVersion = MTLLanguageVersion4_1;
+            lib = [dev newLibraryWithSource:src options:opts error:&err];
+        }
+    }
+#endif
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+    if (!lib && metal_cap >= 400) {
+        if (@available(macOS 26.0, *)) {
+            opts.languageVersion = MTLLanguageVersion4_0;
+            err = nil;
+            lib = [dev newLibraryWithSource:src options:opts error:&err];
+        }
+    }
+#endif
+    if (!lib) {
+        opts.languageVersion = MTLLanguageVersion3_2;
+        err = nil;
+        lib = [dev newLibraryWithSource:src options:opts error:&err];
+    }
     if (!lib) {
         v_report(error, cap, err.localizedDescription ?: @"vision.metal compilation failed");
         return nil;
@@ -240,11 +277,21 @@ static EmlxVisionEngine *vision_ensure_engine(const char *shader_src, char *erro
     eng->pso_norm = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"vision_layernorm"] error:&err];
     eng->pso_rmsnorm = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"vision_rmsnorm"] error:&err];
     eng->pso_gemm = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"vision_gemm_bias"] error:&err];
+    eng->pso_f32_to_half = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"vision_f32_to_half"] error:&err];
+    id<MTLFunction> fn_nax = [lib newFunctionWithName:@"vision_gemm_nax"];
+    if (fn_nax) {
+        eng->pso_gemm_nax = [dev newComputePipelineStateWithFunction:fn_nax error:nil];
+    }
     eng->pso_rope = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"vision_rope_qk"] error:&err];
+    eng->pso_rope_half = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"vision_rope_qk_to_half"] error:&err];
     eng->pso_sdpa = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"vision_sdpa"] error:&err];
+    id<MTLFunction> fn_sdpa_nax = [lib newFunctionWithName:@"vision_sdpa_nax"];
+    if (fn_sdpa_nax) {
+        eng->pso_sdpa_nax = [dev newComputePipelineStateWithFunction:fn_sdpa_nax error:nil];
+    }
     eng->pso_swiglu = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"vision_swiglu_mul"] error:&err];
     eng->pso_unfold = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"vision_patch_merge_unfold"] error:&err];
-    if (!eng->pso_norm || !eng->pso_rmsnorm || !eng->pso_gemm || !eng->pso_rope || !eng->pso_sdpa || !eng->pso_swiglu || !eng->pso_unfold) {
+    if (!eng->pso_norm || !eng->pso_rmsnorm || !eng->pso_gemm || !eng->pso_f32_to_half || !eng->pso_rope || !eng->pso_rope_half || !eng->pso_sdpa || !eng->pso_swiglu || !eng->pso_unfold) {
         v_report(error, cap, err.localizedDescription ?: @"vision Metal pipeline creation failed");
         return nil;
     }
@@ -252,11 +299,61 @@ static EmlxVisionEngine *vision_ensure_engine(const char *shader_src, char *erro
     return eng;
 }
 
+typedef struct {
+    __unsafe_unretained id<MTLBuffer> buf;
+    NSUInteger buf_off;
+    uint32_t w_off;
+} VisionBufRef;
+
 static id<MTLBuffer> v_upload(id<MTLDevice> dev, const void *ptr, size_t bytes) {
     size_t sz = bytes < 256 ? 256 : bytes;
     id<MTLBuffer> b = [dev newBufferWithLength:sz options:MTLResourceStorageModeShared];
     if (b && ptr && bytes) memcpy(b.contents, ptr, bytes);
     return b;
+}
+
+// Bind a read-only weight tensor zero-copy when mmap/page-wrappable, falling back to v_upload.
+// Retains the backing MTLBuffer in `keep` until the command buffer finishes.
+static VisionBufRef v_bind_tensor(id<MTLDevice> dev, VisionTensor t, NSMutableArray<id<MTLBuffer>> *keep) {
+    VisionBufRef ref = {nil, 0, 0};
+    if (!t.ptr || !t.bytes) return ref;
+    size_t elem_align = (t.dtype == 0u) ? 4u : 2u;
+    uintptr_t addr = (uintptr_t)t.ptr;
+    if (t.bytes >= 4096u && (addr % elem_align) == 0u) {
+        size_t ps = (size_t)getpagesize();
+        uintptr_t start = addr & ~(ps - 1u);
+        size_t lead = (size_t)(addr - start);
+        size_t aligned = ((lead + t.bytes) + ps - 1u) & ~(ps - 1u);
+        if (aligned && aligned <= dev.maxBufferLength) {
+            id<MTLBuffer> buf = [dev newBufferWithBytesNoCopy:(void *)start
+                                                       length:aligned
+                                                      options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked
+                                                  deallocator:nil];
+            if (buf) {
+                [keep addObject:buf];
+                ref.buf = buf;
+                ref.buf_off = (NSUInteger)(lead & ~(size_t)15u);
+                ref.w_off = (uint32_t)(lead & 15u);
+                return ref;
+            }
+        }
+    }
+    id<MTLBuffer> buf = v_upload(dev, t.ptr, t.bytes);
+    if (buf) {
+        [keep addObject:buf];
+        ref.buf = buf;
+    }
+    return ref;
+}
+
+static void v_encode_f32_to_half(id<MTLComputeCommandEncoder> enc, EmlxVisionEngine *eng,
+                                 id<MTLBuffer> x, id<MTLBuffer> xh, uint32_t count) {
+    [enc setComputePipelineState:eng->pso_f32_to_half];
+    [enc setBuffer:x offset:0 atIndex:0];
+    [enc setBuffer:xh offset:0 atIndex:1];
+    [enc setBytes:&count length:sizeof(count) atIndex:2];
+    uint32_t n4 = (count + 3u) / 4u;
+    [enc dispatchThreads:MTLSizeMake(n4, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
 static void v_encode_norm(id<MTLComputeCommandEncoder> enc, EmlxVisionEngine *eng,
@@ -284,33 +381,80 @@ static void v_encode_rmsnorm(id<MTLComputeCommandEncoder> enc, EmlxVisionEngine 
     [enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
-static id<MTLBuffer> v_upload_cat3(id<MTLDevice> dev, VisionTensor a, VisionTensor b, VisionTensor c) {
-    size_t total = a.bytes + b.bytes + c.bytes;
-    size_t sz = total < 256 ? 256 : total;
-    id<MTLBuffer> buf = [dev newBufferWithLength:sz options:MTLResourceStorageModeShared];
-    if (!buf) return nil;
-    uint8_t *dst = (uint8_t *)buf.contents;
-    if (a.ptr && a.bytes) memcpy(dst, a.ptr, a.bytes);
-    if (b.ptr && b.bytes) memcpy(dst + a.bytes, b.ptr, b.bytes);
-    if (c.ptr && c.bytes) memcpy(dst + a.bytes + b.bytes, c.ptr, c.bytes);
-    return buf;
-}
-
-static void v_encode_gemm(id<MTLComputeCommandEncoder> enc, EmlxVisionEngine *eng,
-                          id<MTLBuffer> x, id<MTLBuffer> w, id<MTLBuffer> b,
-                          id<MTLBuffer> y, id<MTLBuffer> extra,
-                          uint32_t m, uint32_t n, uint32_t k,
-                          uint32_t w_dt, uint32_t b_dt, uint32_t has_bias, uint32_t act_mode) {
-    VisionGemmParams p = {m, n, k, w_dt, b_dt, has_bias, act_mode, 0u};
-    [enc setComputePipelineState:eng->pso_gemm];
-    [enc setBuffer:x offset:0 atIndex:0];
-    [enc setBuffer:w offset:0 atIndex:1];
+static void v_encode_gemm_ex(id<MTLComputeCommandEncoder> enc, EmlxVisionEngine *eng,
+                             id<MTLBuffer> x, id<MTLBuffer> xh, bool xh_ready,
+                             VisionBufRef w, id<MTLBuffer> b,
+                             id<MTLBuffer> y, id<MTLBuffer> extra,
+                             uint32_t m, uint32_t n, uint32_t k,
+                             uint32_t y_stride, uint32_t y_col_off,
+                             uint32_t w_dt, uint32_t b_dt, uint32_t has_bias, uint32_t act_mode) {
+    VisionGemmParams p = {m, n, k, w_dt, b_dt, has_bias, act_mode, y_stride, y_col_off, w.w_off, 0u, 0u};
+    bool use_nax = (eng->pso_gemm_nax != nil) && (xh != nil) && ((k & 63u) == 0u);
+    if (use_nax) {
+        if (!xh_ready) {
+            v_encode_f32_to_half(enc, eng, x, xh, m * k);
+        }
+        [enc setComputePipelineState:eng->pso_gemm_nax];
+        [enc setBuffer:xh offset:0 atIndex:0];
+    } else {
+        [enc setComputePipelineState:eng->pso_gemm];
+        [enc setBuffer:x offset:0 atIndex:0];
+    }
+    [enc setBuffer:w.buf offset:w.buf_off atIndex:1];
     [enc setBuffer:b ?: x offset:0 atIndex:2];
     [enc setBuffer:y offset:0 atIndex:3];
     [enc setBuffer:extra ?: y offset:0 atIndex:4];
     [enc setBytes:&p length:sizeof(p) atIndex:5];
     [enc dispatchThreadgroups:MTLSizeMake((n + 63u) / 64u, (m + 63u) / 64u, 1)
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+static void v_encode_gemm(id<MTLComputeCommandEncoder> enc, EmlxVisionEngine *eng,
+                          id<MTLBuffer> x, id<MTLBuffer> xh, bool xh_ready,
+                          VisionBufRef w, id<MTLBuffer> b,
+                          id<MTLBuffer> y, id<MTLBuffer> extra,
+                          uint32_t m, uint32_t n, uint32_t k,
+                          uint32_t w_dt, uint32_t b_dt, uint32_t has_bias, uint32_t act_mode) {
+    v_encode_gemm_ex(enc, eng, x, xh, xh_ready, w, b, y, extra, m, n, k, n, 0u, w_dt, b_dt, has_bias, act_mode);
+}
+
+static void v_encode_rope_sdpa(id<MTLComputeCommandEncoder> enc, EmlxVisionEngine *eng,
+                               id<MTLBuffer> b_qkv, id<MTLBuffer> b_qkv_h,
+                               id<MTLBuffer> b_freqs, id<MTLBuffer> b_cu, id<MTLBuffer> b_attn,
+                               const VisionAttnParams *ap) {
+    bool use_nax = (eng->pso_sdpa_nax != nil) && (b_qkv_h != nil) && (ap->head_dim > 0u && ap->head_dim <= 128u);
+    if (use_nax) {
+        [enc setComputePipelineState:eng->pso_rope_half];
+        [enc setBuffer:b_qkv offset:0 atIndex:0];
+        [enc setBuffer:b_freqs offset:0 atIndex:1];
+        [enc setBuffer:b_qkv_h offset:0 atIndex:2];
+        [enc setBytes:ap length:sizeof(*ap) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(ap->seq_pad, ap->heads, 1)
+            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+        [enc setComputePipelineState:eng->pso_sdpa_nax];
+        [enc setBuffer:b_qkv_h offset:0 atIndex:0];
+        [enc setBuffer:b_cu offset:0 atIndex:1];
+        [enc setBuffer:b_attn offset:0 atIndex:2];
+        [enc setBytes:ap length:sizeof(*ap) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((ap->seq_len + 31u) / 32u, ap->heads, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    } else {
+        [enc setComputePipelineState:eng->pso_rope];
+        [enc setBuffer:b_qkv offset:0 atIndex:0];
+        [enc setBuffer:b_freqs offset:0 atIndex:1];
+        [enc setBytes:ap length:sizeof(*ap) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(ap->seq_len, ap->heads, 1)
+            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+        [enc setComputePipelineState:eng->pso_sdpa];
+        [enc setBuffer:b_qkv offset:0 atIndex:0];
+        [enc setBuffer:b_cu offset:0 atIndex:1];
+        [enc setBuffer:b_attn offset:0 atIndex:2];
+        [enc setBytes:ap length:sizeof(*ap) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((ap->seq_len + 31u) / 32u, ap->heads, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
 }
 
 bool emlx_vision_encode(const char *shader_src, const VisionEncodeDesc *d,
@@ -342,6 +486,20 @@ bool emlx_vision_encode(const char *shader_src, const VisionEncodeDesc *d,
         id<MTLBuffer> b_cu      = v_upload(dev, d->cu_seqlens, (size_t)(d->num_segs + 1u) * sizeof(uint32_t));
         id<MTLBuffer> b_hidden  = [dev newBufferWithLength:S * D * sizeof(float) options:MTLResourceStorageModePrivate];
         id<MTLBuffer> b_norm    = [dev newBufferWithLength:S * D * sizeof(float) options:MTLResourceStorageModePrivate];
+        size_t max_in = S * D;
+        if (S * (size_t)d->patch_dim > max_in) max_in = S * (size_t)d->patch_dim;
+        if (S * I > max_in) max_in = S * I;
+        if (out_toks * merge_dim > max_in) max_in = out_toks * merge_dim;
+        id<MTLBuffer> b_xh      = eng->pso_gemm_nax
+            ? [dev newBufferWithLength:max_in * sizeof(uint16_t) options:MTLResourceStorageModePrivate]
+            : nil;
+        // Add 64 extra zero-padded tail rows so non-64-aligned cu_seqlens segments (tile_ks + k*64)
+        // never read past s_pad when vision_sdpa_nax loads full BK=64 key/value tiles.
+        size_t s_pad = ((S + 63u) & ~(size_t)63u) + 64u;
+        size_t d_pad = (d->head_dim <= 64u) ? 64u : 128u;
+        id<MTLBuffer> b_qkv_h   = (eng->pso_sdpa_nax && d->head_dim <= 128u)
+            ? [dev newBufferWithLength:s_pad * 3u * (size_t)d->heads * d_pad * sizeof(uint16_t) options:MTLResourceStorageModePrivate]
+            : nil;
         id<MTLBuffer> b_qkv     = [dev newBufferWithLength:S * 3u * D * sizeof(float) options:MTLResourceStorageModePrivate];
         id<MTLBuffer> b_attn    = [dev newBufferWithLength:S * D * sizeof(float) options:MTLResourceStorageModePrivate];
         id<MTLBuffer> b_mlp     = [dev newBufferWithLength:S * I * sizeof(float) options:MTLResourceStorageModePrivate];
@@ -352,7 +510,7 @@ bool emlx_vision_encode(const char *shader_src, const VisionEncodeDesc *d,
             return false;
         }
 
-        // Keep uploaded layer weight buffers retained until the command buffer completes!
+        // Keep bound/uploaded layer weight buffers retained until the command buffer completes!
         NSMutableArray<id<MTLBuffer>> *keep = [NSMutableArray arrayWithCapacity:d->depth * 12 + 8];
         id<MTLCommandBuffer> cmd = [eng->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
@@ -362,93 +520,80 @@ bool emlx_vision_encode(const char *shader_src, const VisionEncodeDesc *d,
         }
 
         // 1. PatchEmbed + pos_embeds -> b_hidden
-        id<MTLBuffer> pw = v_upload(dev, d->patch_w.ptr, d->patch_w.bytes);
+        VisionBufRef pw = v_bind_tensor(dev, d->patch_w, keep);
         id<MTLBuffer> pb = v_upload(dev, d->patch_b.ptr, d->patch_b.bytes);
-        if (!pw || !pb) { [enc endEncoding]; v_report(error, capacity, @"vision patch weight upload failed"); return false; }
-        [keep addObject:pw]; [keep addObject:pb];
-        v_encode_gemm(enc, eng, b_patches, pw, pb, b_hidden, b_pos,
+        if (!pw.buf || !pb) { [enc endEncoding]; v_report(error, capacity, @"vision patch weight upload failed"); return false; }
+        [keep addObject:pb];
+        v_encode_gemm(enc, eng, b_patches, b_xh, false, pw, pb, b_hidden, b_pos,
                       d->seq_len, d->hidden, d->patch_dim, d->patch_w.dtype, d->patch_b.dtype, 1u, 4u);
 
         // 2. Transformer blocks (depth = 27)
-        VisionAttnParams ap = {d->seq_len, d->heads, d->head_dim, d->num_segs};
+        VisionAttnParams ap = {d->seq_len, d->heads, d->head_dim, d->num_segs, (uint32_t)s_pad, (uint32_t)d_pad, 0u, 0u};
         for (uint32_t l = 0; l < d->depth; ++l) {
             const VisionBlockDesc *blk = &d->blocks[l];
             id<MTLBuffer> n1w = v_upload(dev, blk->norm1_w.ptr, blk->norm1_w.bytes);
             id<MTLBuffer> n1b = v_upload(dev, blk->norm1_b.ptr, blk->norm1_b.bytes);
-            id<MTLBuffer> qkvw = v_upload(dev, blk->qkv_w.ptr, blk->qkv_w.bytes);
+            VisionBufRef qkvw = v_bind_tensor(dev, blk->qkv_w, keep);
             id<MTLBuffer> qkvb = v_upload(dev, blk->qkv_b.ptr, blk->qkv_b.bytes);
-            id<MTLBuffer> prw = v_upload(dev, blk->proj_w.ptr, blk->proj_w.bytes);
+            VisionBufRef prw = v_bind_tensor(dev, blk->proj_w, keep);
             id<MTLBuffer> prb = v_upload(dev, blk->proj_b.ptr, blk->proj_b.bytes);
             id<MTLBuffer> n2w = v_upload(dev, blk->norm2_w.ptr, blk->norm2_w.bytes);
             id<MTLBuffer> n2b = v_upload(dev, blk->norm2_b.ptr, blk->norm2_b.bytes);
-            id<MTLBuffer> f1w = v_upload(dev, blk->fc1_w.ptr, blk->fc1_w.bytes);
+            VisionBufRef f1w = v_bind_tensor(dev, blk->fc1_w, keep);
             id<MTLBuffer> f1b = v_upload(dev, blk->fc1_b.ptr, blk->fc1_b.bytes);
-            id<MTLBuffer> f2w = v_upload(dev, blk->fc2_w.ptr, blk->fc2_w.bytes);
+            VisionBufRef f2w = v_bind_tensor(dev, blk->fc2_w, keep);
             id<MTLBuffer> f2b = v_upload(dev, blk->fc2_b.ptr, blk->fc2_b.bytes);
-            if (!n1w || !n1b || !qkvw || !qkvb || !prw || !prb || !n2w || !n2b || !f1w || !f1b || !f2w || !f2b) {
+            if (!n1w || !n1b || !qkvw.buf || !qkvb || !prw.buf || !prb || !n2w || !n2b || !f1w.buf || !f1b || !f2w.buf || !f2b) {
                 [enc endEncoding];
                 v_report(error, capacity, @"vision block weight upload failed");
                 return false;
             }
-            [keep addObject:n1w]; [keep addObject:n1b]; [keep addObject:qkvw]; [keep addObject:qkvb];
-            [keep addObject:prw]; [keep addObject:prb]; [keep addObject:n2w]; [keep addObject:n2b];
-            [keep addObject:f1w]; [keep addObject:f1b]; [keep addObject:f2w]; [keep addObject:f2b];
+            [keep addObject:n1w]; [keep addObject:n1b]; [keep addObject:qkvb];
+            [keep addObject:prb]; [keep addObject:n2w]; [keep addObject:n2b];
+            [keep addObject:f1b]; [keep addObject:f2b];
 
             // norm1 -> qkv -> rope -> sdpa -> proj + residual
             v_encode_norm(enc, eng, b_hidden, n1w, n1b, b_norm,
                           d->seq_len, d->hidden, blk->norm1_w.dtype, blk->norm1_b.dtype, d->eps);
-            v_encode_gemm(enc, eng, b_norm, qkvw, qkvb, b_qkv, nil,
+            v_encode_gemm(enc, eng, b_norm, b_xh, false, qkvw, qkvb, b_qkv, nil,
                           d->seq_len, 3u * d->hidden, d->hidden, blk->qkv_w.dtype, blk->qkv_b.dtype, 1u, 0u);
 
-            [enc setComputePipelineState:eng->pso_rope];
-            [enc setBuffer:b_qkv offset:0 atIndex:0];
-            [enc setBuffer:b_freqs offset:0 atIndex:1];
-            [enc setBytes:&ap length:sizeof(ap) atIndex:2];
-            [enc dispatchThreadgroups:MTLSizeMake(d->seq_len, d->heads, 1)
-                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            v_encode_rope_sdpa(enc, eng, b_qkv, b_qkv_h, b_freqs, b_cu, b_attn, &ap);
 
-            [enc setComputePipelineState:eng->pso_sdpa];
-            [enc setBuffer:b_qkv offset:0 atIndex:0];
-            [enc setBuffer:b_cu offset:0 atIndex:1];
-            [enc setBuffer:b_attn offset:0 atIndex:2];
-            [enc setBytes:&ap length:sizeof(ap) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake((d->seq_len + 31u) / 32u, d->heads, 1)
-                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-
-            v_encode_gemm(enc, eng, b_attn, prw, prb, b_hidden, nil,
+            v_encode_gemm(enc, eng, b_attn, b_xh, false, prw, prb, b_hidden, nil,
                           d->seq_len, d->hidden, d->hidden, blk->proj_w.dtype, blk->proj_b.dtype, 1u, 3u);
 
             // norm2 -> fc1 (gelu_tanh) -> fc2 + residual
             v_encode_norm(enc, eng, b_hidden, n2w, n2b, b_norm,
                           d->seq_len, d->hidden, blk->norm2_w.dtype, blk->norm2_b.dtype, d->eps);
-            v_encode_gemm(enc, eng, b_norm, f1w, f1b, b_mlp, nil,
+            v_encode_gemm(enc, eng, b_norm, b_xh, false, f1w, f1b, b_mlp, nil,
                           d->seq_len, d->intermediate, d->hidden, blk->fc1_w.dtype, blk->fc1_b.dtype, 1u, 1u);
-            v_encode_gemm(enc, eng, b_mlp, f2w, f2b, b_hidden, nil,
+            v_encode_gemm(enc, eng, b_mlp, b_xh, false, f2w, f2b, b_hidden, nil,
                           d->seq_len, d->hidden, d->intermediate, blk->fc2_w.dtype, blk->fc2_b.dtype, 1u, 3u);
         }
 
         // 3. PatchMerger: LayerNorm(D) -> view [out_toks, merge_dim] -> fc1 (gelu_erf) -> fc2
         id<MTLBuffer> mnw = v_upload(dev, d->merger_norm_w.ptr, d->merger_norm_w.bytes);
         id<MTLBuffer> mnb = v_upload(dev, d->merger_norm_b.ptr, d->merger_norm_b.bytes);
-        id<MTLBuffer> m1w = v_upload(dev, d->merger_fc1_w.ptr, d->merger_fc1_w.bytes);
+        VisionBufRef m1w = v_bind_tensor(dev, d->merger_fc1_w, keep);
         id<MTLBuffer> m1b = v_upload(dev, d->merger_fc1_b.ptr, d->merger_fc1_b.bytes);
-        id<MTLBuffer> m2w = v_upload(dev, d->merger_fc2_w.ptr, d->merger_fc2_w.bytes);
+        VisionBufRef m2w = v_bind_tensor(dev, d->merger_fc2_w, keep);
         id<MTLBuffer> m2b = v_upload(dev, d->merger_fc2_b.ptr, d->merger_fc2_b.bytes);
-        if (!mnw || !mnb || !m1w || !m1b || !m2w || !m2b) {
+        if (!mnw || !mnb || !m1w.buf || !m1b || !m2w.buf || !m2b) {
             [enc endEncoding];
             v_report(error, capacity, @"vision merger weight upload failed");
             return false;
         }
-        [keep addObject:mnw]; [keep addObject:mnb]; [keep addObject:m1w]; [keep addObject:m1b]; [keep addObject:m2w]; [keep addObject:m2b];
+        [keep addObject:mnw]; [keep addObject:mnb]; [keep addObject:m1b]; [keep addObject:m2b];
 
         v_encode_norm(enc, eng, b_hidden, mnw, mnb, b_norm,
                       d->seq_len, d->hidden, d->merger_norm_w.dtype, d->merger_norm_b.dtype, d->eps);
         // b_norm has contiguous [seq_len, D] == [out_toks, merge_dim] because patches are already
         // ordered in spatial-merge blocks [merged_h, merged_w, merge, merge]!
-        v_encode_gemm(enc, eng, b_norm, m1w, m1b, b_m1, nil,
+        v_encode_gemm(enc, eng, b_norm, b_xh, false, m1w, m1b, b_m1, nil,
                       (uint32_t)out_toks, (uint32_t)merge_dim, (uint32_t)merge_dim,
                       d->merger_fc1_w.dtype, d->merger_fc1_b.dtype, 1u, 2u);
-        v_encode_gemm(enc, eng, b_m1, m2w, m2b, b_out, nil,
+        v_encode_gemm(enc, eng, b_m1, b_xh, false, m2w, m2b, b_out, nil,
                       (uint32_t)out_toks, d->out_hidden, (uint32_t)merge_dim,
                       d->merger_fc2_w.dtype, d->merger_fc2_b.dtype, 1u, 0u);
 
@@ -492,6 +637,21 @@ bool emlx_pixtral_encode(const char *shader_src, const PixtralEncodeDesc *d,
         id<MTLBuffer> b_cu      = v_upload(dev, d->cu_seqlens, (size_t)(d->num_segs + 1u) * sizeof(uint32_t));
         id<MTLBuffer> b_hidden  = [dev newBufferWithLength:S * D * sizeof(float) options:MTLResourceStorageModePrivate];
         id<MTLBuffer> b_norm    = [dev newBufferWithLength:S * D * sizeof(float) options:MTLResourceStorageModePrivate];
+        size_t max_in = S * D;
+        if (S * (size_t)d->patch_dim > max_in) max_in = S * (size_t)d->patch_dim;
+        if (S * I > max_in) max_in = S * I;
+        if (out_toks * merge_dim > max_in) max_in = out_toks * merge_dim;
+        if (out_toks * (size_t)d->out_hidden > max_in) max_in = out_toks * (size_t)d->out_hidden;
+        id<MTLBuffer> b_xh      = eng->pso_gemm_nax
+            ? [dev newBufferWithLength:max_in * sizeof(uint16_t) options:MTLResourceStorageModePrivate]
+            : nil;
+        // Add 64 extra zero-padded tail rows so non-64-aligned cu_seqlens segments (tile_ks + k*64)
+        // never read past s_pad when vision_sdpa_nax loads full BK=64 key/value tiles.
+        size_t s_pad = ((S + 63u) & ~(size_t)63u) + 64u;
+        size_t d_pad = (d->head_dim <= 64u) ? 64u : 128u;
+        id<MTLBuffer> b_qkv_h   = (eng->pso_sdpa_nax && d->head_dim <= 128u)
+            ? [dev newBufferWithLength:s_pad * 3u * (size_t)d->heads * d_pad * sizeof(uint16_t) options:MTLResourceStorageModePrivate]
+            : nil;
         id<MTLBuffer> b_qkv     = [dev newBufferWithLength:S * 3u * D * sizeof(float) options:MTLResourceStorageModePrivate];
         id<MTLBuffer> b_attn    = [dev newBufferWithLength:S * D * sizeof(float) options:MTLResourceStorageModePrivate];
         id<MTLBuffer> b_gate    = [dev newBufferWithLength:S * I * sizeof(float) options:MTLResourceStorageModePrivate];
@@ -506,7 +666,7 @@ bool emlx_pixtral_encode(const char *shader_src, const PixtralEncodeDesc *d,
             return false;
         }
 
-        NSMutableArray<id<MTLBuffer>> *keep = [NSMutableArray arrayWithCapacity:d->depth * 8 + 8];
+        NSMutableArray<id<MTLBuffer>> *keep = [NSMutableArray arrayWithCapacity:d->depth * 10 + 10];
         id<MTLCommandBuffer> cmd = [eng->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
         if (!cmd || !enc) {
@@ -515,70 +675,60 @@ bool emlx_pixtral_encode(const char *shader_src, const PixtralEncodeDesc *d,
         }
 
         // 1. patch_conv -> b_norm, then ln_pre (RMSNorm) -> b_hidden
-        id<MTLBuffer> pw = v_upload(dev, d->patch_w.ptr, d->patch_w.bytes);
+        VisionBufRef pw = v_bind_tensor(dev, d->patch_w, keep);
         id<MTLBuffer> ln_pre = v_upload(dev, d->ln_pre_w.ptr, d->ln_pre_w.bytes);
-        if (!pw || !ln_pre) { [enc endEncoding]; v_report(error, capacity, @"pixtral patch/ln_pre weight upload failed"); return false; }
-        [keep addObject:pw]; [keep addObject:ln_pre];
-        v_encode_gemm(enc, eng, b_patches, pw, nil, b_norm, nil,
+        if (!pw.buf || !ln_pre) { [enc endEncoding]; v_report(error, capacity, @"pixtral patch/ln_pre weight upload failed"); return false; }
+        [keep addObject:ln_pre];
+        v_encode_gemm(enc, eng, b_patches, b_xh, false, pw, nil, b_norm, nil,
                       d->seq_len, d->hidden, d->patch_dim, d->patch_w.dtype, 0u, 0u, 0u);
         v_encode_rmsnorm(enc, eng, b_norm, ln_pre, b_hidden,
                          d->seq_len, d->hidden, d->ln_pre_w.dtype, d->eps);
 
         // 2. Pixtral transformer blocks (RMSNorm + 2D RoPE + bidirectional SDPA + SwiGLU)
-        VisionAttnParams ap = {d->seq_len, d->heads, d->head_dim, d->num_segs};
+        VisionAttnParams ap = {d->seq_len, d->heads, d->head_dim, d->num_segs, (uint32_t)s_pad, (uint32_t)d_pad, 0u, 0u};
         uint32_t mlp_count = (uint32_t)(S * I);
         for (uint32_t l = 0; l < d->depth; ++l) {
             const PixtralBlockDesc *blk = &d->blocks[l];
-            if (blk->q_w.dtype != blk->k_w.dtype || blk->q_w.dtype != blk->v_w.dtype) {
-                [enc endEncoding];
-                v_report(error, capacity, @"pixtral q/k/v weights must share dtype");
-                return false;
-            }
             id<MTLBuffer> anw = v_upload(dev, blk->attn_norm_w.ptr, blk->attn_norm_w.bytes);
-            id<MTLBuffer> qkvw = v_upload_cat3(dev, blk->q_w, blk->k_w, blk->v_w);
-            id<MTLBuffer> ow = v_upload(dev, blk->o_w.ptr, blk->o_w.bytes);
+            VisionBufRef qw = v_bind_tensor(dev, blk->q_w, keep);
+            VisionBufRef kw = v_bind_tensor(dev, blk->k_w, keep);
+            VisionBufRef vw = v_bind_tensor(dev, blk->v_w, keep);
+            VisionBufRef ow = v_bind_tensor(dev, blk->o_w, keep);
             id<MTLBuffer> fnw = v_upload(dev, blk->ffn_norm_w.ptr, blk->ffn_norm_w.bytes);
-            id<MTLBuffer> gw = v_upload(dev, blk->gate_w.ptr, blk->gate_w.bytes);
-            id<MTLBuffer> uw = v_upload(dev, blk->up_w.ptr, blk->up_w.bytes);
-            id<MTLBuffer> dw = v_upload(dev, blk->down_w.ptr, blk->down_w.bytes);
-            if (!anw || !qkvw || !ow || !fnw || !gw || !uw || !dw) {
+            VisionBufRef gw = v_bind_tensor(dev, blk->gate_w, keep);
+            VisionBufRef uw = v_bind_tensor(dev, blk->up_w, keep);
+            VisionBufRef dw = v_bind_tensor(dev, blk->down_w, keep);
+            if (!anw || !qw.buf || !kw.buf || !vw.buf || !ow.buf || !fnw || !gw.buf || !uw.buf || !dw.buf) {
                 [enc endEncoding];
                 v_report(error, capacity, @"pixtral block weight upload failed");
                 return false;
             }
-            [keep addObject:anw]; [keep addObject:qkvw]; [keep addObject:ow];
-            [keep addObject:fnw]; [keep addObject:gw]; [keep addObject:uw]; [keep addObject:dw];
+            [keep addObject:anw]; [keep addObject:fnw];
 
-            // attention_norm -> qkv -> 2D RoPE -> SDPA -> o_proj + residual
+            // attention_norm -> Q/K/V directly into strided b_qkv -> 2D RoPE -> SDPA -> o_proj + residual
             v_encode_rmsnorm(enc, eng, b_hidden, anw, b_norm,
                              d->seq_len, d->hidden, blk->attn_norm_w.dtype, d->eps);
-            v_encode_gemm(enc, eng, b_norm, qkvw, nil, b_qkv, nil,
-                          d->seq_len, 3u * d->hidden, d->hidden, blk->q_w.dtype, 0u, 0u, 0u);
+            v_encode_gemm_ex(enc, eng, b_norm, b_xh, false, qw, nil, b_qkv, nil,
+                             d->seq_len, d->hidden, d->hidden, 3u * d->hidden, 0u,
+                             blk->q_w.dtype, 0u, 0u, 0u);
+            v_encode_gemm_ex(enc, eng, b_norm, b_xh, true, kw, nil, b_qkv, nil,
+                             d->seq_len, d->hidden, d->hidden, 3u * d->hidden, d->hidden,
+                             blk->k_w.dtype, 0u, 0u, 0u);
+            v_encode_gemm_ex(enc, eng, b_norm, b_xh, true, vw, nil, b_qkv, nil,
+                             d->seq_len, d->hidden, d->hidden, 3u * d->hidden, 2u * d->hidden,
+                             blk->v_w.dtype, 0u, 0u, 0u);
 
-            [enc setComputePipelineState:eng->pso_rope];
-            [enc setBuffer:b_qkv offset:0 atIndex:0];
-            [enc setBuffer:b_freqs offset:0 atIndex:1];
-            [enc setBytes:&ap length:sizeof(ap) atIndex:2];
-            [enc dispatchThreadgroups:MTLSizeMake(d->seq_len, d->heads, 1)
-                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            v_encode_rope_sdpa(enc, eng, b_qkv, b_qkv_h, b_freqs, b_cu, b_attn, &ap);
 
-            [enc setComputePipelineState:eng->pso_sdpa];
-            [enc setBuffer:b_qkv offset:0 atIndex:0];
-            [enc setBuffer:b_cu offset:0 atIndex:1];
-            [enc setBuffer:b_attn offset:0 atIndex:2];
-            [enc setBytes:&ap length:sizeof(ap) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake((d->seq_len + 31u) / 32u, d->heads, 1)
-                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-
-            v_encode_gemm(enc, eng, b_attn, ow, nil, b_hidden, nil,
+            v_encode_gemm(enc, eng, b_attn, b_xh, false, ow, nil, b_hidden, nil,
                           d->seq_len, d->hidden, d->hidden, blk->o_w.dtype, 0u, 0u, 3u);
 
             // ffn_norm -> SwiGLU (silu(gate) * up) -> down_proj + residual
             v_encode_rmsnorm(enc, eng, b_hidden, fnw, b_norm,
                              d->seq_len, d->hidden, blk->ffn_norm_w.dtype, d->eps);
-            v_encode_gemm(enc, eng, b_norm, gw, nil, b_gate, nil,
+            v_encode_gemm(enc, eng, b_norm, b_xh, false, gw, nil, b_gate, nil,
                           d->seq_len, d->intermediate, d->hidden, blk->gate_w.dtype, 0u, 0u, 0u);
-            v_encode_gemm(enc, eng, b_norm, uw, nil, b_up, nil,
+            v_encode_gemm(enc, eng, b_norm, b_xh, true, uw, nil, b_up, nil,
                           d->seq_len, d->intermediate, d->hidden, blk->up_w.dtype, 0u, 0u, 0u);
 
             [enc setComputePipelineState:eng->pso_swiglu];
@@ -588,7 +738,7 @@ bool emlx_pixtral_encode(const char *shader_src, const PixtralEncodeDesc *d,
             [enc dispatchThreads:MTLSizeMake(mlp_count, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-            v_encode_gemm(enc, eng, b_gate, dw, nil, b_hidden, nil,
+            v_encode_gemm(enc, eng, b_gate, b_xh, false, dw, nil, b_hidden, nil,
                           d->seq_len, d->hidden, d->intermediate, blk->down_w.dtype, 0u, 0u, 3u);
         }
 
@@ -611,27 +761,26 @@ bool emlx_pixtral_encode(const char *shader_src, const PixtralEncodeDesc *d,
         [enc dispatchThreadgroups:MTLSizeMake(out_toks, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-        id<MTLBuffer> mw = v_upload(dev, d->merge_w.ptr, d->merge_w.bytes);
-        id<MTLBuffer> l1w = v_upload(dev, d->lin1_w.ptr, d->lin1_w.bytes);
-        id<MTLBuffer> l2w = v_upload(dev, d->lin2_w.ptr, d->lin2_w.bytes);
+        VisionBufRef mw = v_bind_tensor(dev, d->merge_w, keep);
+        VisionBufRef l1w = v_bind_tensor(dev, d->lin1_w, keep);
+        VisionBufRef l2w = v_bind_tensor(dev, d->lin2_w, keep);
         id<MTLBuffer> l1b = (d->lin1_b.ptr && d->lin1_b.bytes) ? v_upload(dev, d->lin1_b.ptr, d->lin1_b.bytes) : nil;
         id<MTLBuffer> l2b = (d->lin2_b.ptr && d->lin2_b.bytes) ? v_upload(dev, d->lin2_b.ptr, d->lin2_b.bytes) : nil;
-        if (!mw || !l1w || !l2w || ((d->lin1_b.ptr && d->lin1_b.bytes) && !l1b) || ((d->lin2_b.ptr && d->lin2_b.bytes) && !l2b)) {
+        if (!mw.buf || !l1w.buf || !l2w.buf || ((d->lin1_b.ptr && d->lin1_b.bytes) && !l1b) || ((d->lin2_b.ptr && d->lin2_b.bytes) && !l2b)) {
             [enc endEncoding];
             v_report(error, capacity, @"pixtral projector weight upload failed");
             return false;
         }
-        [keep addObject:mw]; [keep addObject:l1w]; [keep addObject:l2w];
         if (l1b) [keep addObject:l1b];
         if (l2b) [keep addObject:l2b];
 
-        v_encode_gemm(enc, eng, b_unfold, mw, nil, b_merged, nil,
+        v_encode_gemm(enc, eng, b_unfold, b_xh, false, mw, nil, b_merged, nil,
                       (uint32_t)out_toks, d->hidden, (uint32_t)merge_dim, d->merge_w.dtype, 0u, 0u, 0u);
         uint32_t gelu_mode = d->proj_gelu_tanh ? 1u : 2u;
-        v_encode_gemm(enc, eng, b_merged, l1w, l1b, b_proj1, nil,
+        v_encode_gemm(enc, eng, b_merged, b_xh, false, l1w, l1b, b_proj1, nil,
                       (uint32_t)out_toks, d->out_hidden, d->hidden,
                       d->lin1_w.dtype, d->lin1_b.dtype, l1b ? 1u : 0u, gelu_mode);
-        v_encode_gemm(enc, eng, b_proj1, l2w, l2b, b_out, nil,
+        v_encode_gemm(enc, eng, b_proj1, b_xh, false, l2w, l2b, b_out, nil,
                       (uint32_t)out_toks, d->out_hidden, d->out_hidden,
                       d->lin2_w.dtype, d->lin2_b.dtype, l2b ? 1u : 0u, 0u);
 

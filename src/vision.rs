@@ -2112,6 +2112,7 @@ mod tests {
         let cases: &[(usize, usize, usize, usize, usize, &[u32])] = &[
             (80, 2, 128, 320, 128, &[0, 20, 52, 80]),
             (76, 1, 72, 144, 72, &[0, 36, 76]),
+            (128, 2, 64, 192, 64, &[0, 36, 128]),
         ];
         for &(seq_len, heads, head_dim, inter, out_hidden, cu) in cases {
             let hidden = heads * head_dim;
@@ -2317,5 +2318,237 @@ mod tests {
                 "tiled Metal vision mismatch (seq={seq_len}, D={head_dim}, cu={cu:?}): max_err={max_err}"
             );
         }
+    }
+
+    #[test]
+    fn metal_vision_nax_bf16_unaligned_zero_copy_matches_cpu_reference() {
+        // Exercises Metal 4.0/4.1 NAX vision_gemm_nax with BF16 weights (w_dtype=2) at a
+        // 2-byte-aligned non-16-byte offset (matching real safetensors shard offsets),
+        // strided Q/K/V GEMMs, and zero-copy newBufferWithBytesNoCopy binding.
+        let seq_len = 80usize;
+        let heads = 2usize;
+        let head_dim = 64usize;
+        let hidden = heads * head_dim; // 128 (multiple of 64 -> hits vision_gemm_nax)
+        let inter = 192usize;          // multiple of 64 -> hits vision_gemm_nax
+        let out_hidden = 128usize;
+        let patch_dim = 12usize;       // non-multiple of 64 -> exercises fallback to vision_gemm_bias
+        let merge_size = 2usize;
+        let merge_sq = merge_size * merge_size;
+        let out_toks = seq_len / merge_sq;
+        let merge_dim = hidden * merge_sq;
+        let eps = 1e-5f32;
+
+        let make_bf16 = |n: usize, seed: u32, scale: f32| -> (Vec<u16>, Vec<f32>) {
+            // Prefix with 7 dummy u16s (14 bytes) so the tensor slice starts at +14 bytes (non-8/16-byte aligned).
+            let mut raw = vec![0u16; 7 + n];
+            let mut f32v = Vec::with_capacity(n);
+            for i in 0..n {
+                let x = ((i as u32).wrapping_mul(1664525).wrapping_add(seed)) >> 16;
+                let v = ((x & 0xff) as f32 / 127.5 - 1.0) * scale;
+                let bits = (v.to_bits() >> 16) as u16;
+                raw[7 + i] = bits;
+                f32v.push(f32::from_bits((bits as u32) << 16));
+            }
+            (raw, f32v)
+        };
+        let make_f32 = |n: usize, seed: u32, scale: f32| -> Vec<f32> {
+            (0..n)
+                .map(|i| {
+                    let x = ((i as u32).wrapping_mul(1664525).wrapping_add(seed)) >> 16;
+                    ((x & 0xff) as f32 / 127.5 - 1.0) * scale
+                })
+                .collect()
+        };
+
+        let patches = make_f32(seq_len * patch_dim, 5, 0.5);
+        let freqs = make_f32(seq_len * (head_dim / 2), 13, 0.3);
+        let (patch_b, patch_w) = make_bf16(hidden * patch_dim, 19, 0.15);
+        let ln_pre_w: Vec<f32> = (0..hidden).map(|i| 0.95 + (i % 5) as f32 * 0.02).collect();
+        let an_w: Vec<f32> = (0..hidden).map(|i| 1.0 + (i % 7) as f32 * 0.015).collect();
+        let (q_b, q_w) = make_bf16(hidden * hidden, 23, 0.08);
+        let (k_b, k_w) = make_bf16(hidden * hidden, 31, 0.08);
+        let (v_b, v_w) = make_bf16(hidden * hidden, 41, 0.08);
+        let (o_b, o_w) = make_bf16(hidden * hidden, 47, 0.08);
+        let fn_w: Vec<f32> = (0..hidden).map(|i| 0.9 + (i % 4) as f32 * 0.03).collect();
+        let (gate_b, gate_w) = make_bf16(inter * hidden, 59, 0.08);
+        let (up_b, up_w) = make_bf16(inter * hidden, 67, 0.08);
+        let (down_b, down_w) = make_bf16(hidden * inter, 71, 0.08);
+        let pn_w: Vec<f32> = (0..hidden).map(|i| 1.0 + (i % 3) as f32 * 0.03).collect();
+        let (merge_b, merge_w) = make_bf16(hidden * merge_dim, 79, 0.04);
+        let (lin1_b_w, lin1_w) = make_bf16(out_hidden * hidden, 83, 0.08);
+        let (lin2_b_w, lin2_w) = make_bf16(out_hidden * out_hidden, 97, 0.08);
+
+        let vt_f32 = |v: &[f32]| VisionTensor {
+            ptr: v.as_ptr().cast(),
+            bytes: std::mem::size_of_val(v),
+            dtype: 0,
+            pad: 0,
+        };
+        let vt_bf16_unaligned = |v: &[u16]| VisionTensor {
+            ptr: v[7..].as_ptr().cast(),
+            bytes: std::mem::size_of_val(&v[7..]),
+            dtype: 2,
+            pad: 0,
+        };
+        let empty_t = VisionTensor { ptr: std::ptr::null(), bytes: 0, dtype: 0, pad: 0 };
+        let blk = PixtralBlockDesc {
+            attn_norm_w: vt_f32(&an_w),
+            q_w: vt_bf16_unaligned(&q_b),
+            k_w: vt_bf16_unaligned(&k_b),
+            v_w: vt_bf16_unaligned(&v_b),
+            o_w: vt_bf16_unaligned(&o_b),
+            ffn_norm_w: vt_f32(&fn_w),
+            gate_w: vt_bf16_unaligned(&gate_b),
+            up_w: vt_bf16_unaligned(&up_b),
+            down_w: vt_bf16_unaligned(&down_b),
+        };
+        let cu = [0u32, 32, seq_len as u32];
+        let desc = PixtralEncodeDesc {
+            seq_len: seq_len as u32,
+            patch_dim: patch_dim as u32,
+            hidden: hidden as u32,
+            intermediate: inter as u32,
+            heads: heads as u32,
+            head_dim: head_dim as u32,
+            merge_size: merge_size as u32,
+            out_hidden: out_hidden as u32,
+            depth: 1,
+            num_segs: 2,
+            eps,
+            has_pre_norm: 1,
+            proj_gelu_tanh: 1,
+            pad: 0,
+            patches: patches.as_ptr(),
+            freqs: freqs.as_ptr(),
+            cu_seqlens: cu.as_ptr(),
+            patch_w: vt_bf16_unaligned(&patch_b),
+            ln_pre_w: vt_f32(&ln_pre_w),
+            blocks: &blk,
+            proj_norm_w: vt_f32(&pn_w),
+            merge_w: vt_bf16_unaligned(&merge_b),
+            lin1_w: vt_bf16_unaligned(&lin1_b_w),
+            lin1_b: empty_t,
+            lin2_w: vt_bf16_unaligned(&lin2_b_w),
+            lin2_b: empty_t,
+        };
+        let mut gpu_out = vec![0.0f32; out_toks * out_hidden];
+        let mut err = [0u8; 2048];
+        let ok = unsafe {
+            emlx_pixtral_encode(
+                VISION_SHADER.as_ptr().cast(),
+                &desc,
+                gpu_out.as_mut_ptr(),
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        };
+        assert!(ok, "BF16 NAX Metal vision encode failed: {}", c_error(&err));
+
+        let rmsnorm = |x: &[f32], rows: usize, cols: usize, w: &[f32]| -> Vec<f32> {
+            let mut y = vec![0.0f32; rows * cols];
+            for r in 0..rows {
+                let xr = &x[r * cols..(r + 1) * cols];
+                let inv = (xr.iter().map(|v| v * v).sum::<f32>() / cols as f32 + eps).sqrt().recip();
+                for c in 0..cols {
+                    y[r * cols + c] = xr[c] * inv * w[c];
+                }
+            }
+            y
+        };
+        let mm = |x: &[f32], m: usize, k: usize, w: &[f32], n: usize| -> Vec<f32> {
+            let mut y = vec![0.0f32; m * n];
+            for r in 0..m {
+                for c in 0..n {
+                    let mut s = 0.0f32;
+                    for kk in 0..k {
+                        s += x[r * k + kk] * w[c * k + kk];
+                    }
+                    y[r * n + c] = s;
+                }
+            }
+            y
+        };
+
+        let mut h = rmsnorm(&mm(&patches, seq_len, patch_dim, &patch_w, hidden), seq_len, hidden, &ln_pre_w);
+        let xn = rmsnorm(&h, seq_len, hidden, &an_w);
+        let mut q = mm(&xn, seq_len, hidden, &q_w, hidden);
+        let mut k = mm(&xn, seq_len, hidden, &k_w, hidden);
+        let v = mm(&xn, seq_len, hidden, &v_w, hidden);
+        let half_d = head_dim / 2;
+        for t in 0..seq_len {
+            for hd in 0..heads {
+                for d in 0..half_d {
+                    let ang = freqs[t * half_d + d];
+                    let (cs, sn) = (ang.cos(), ang.sin());
+                    let i0 = t * hidden + hd * head_dim + d;
+                    let i1 = i0 + half_d;
+                    let (q0, q1) = (q[i0], q[i1]);
+                    q[i0] = q0 * cs - q1 * sn;
+                    q[i1] = q1 * cs + q0 * sn;
+                    let (k0, k1) = (k[i0], k[i1]);
+                    k[i0] = k0 * cs - k1 * sn;
+                    k[i1] = k1 * cs + k0 * sn;
+                }
+            }
+        }
+        let mut attn = vec![0.0f32; seq_len * hidden];
+        let scale = (head_dim as f32).sqrt().recip();
+        for seg in cu.windows(2) {
+            let (sa, sb) = (seg[0] as usize, seg[1] as usize);
+            for t in sa..sb {
+                for hd in 0..heads {
+                    let mut scores = vec![0.0f32; sb - sa];
+                    let mut mx = f32::NEG_INFINITY;
+                    for (idx, s) in (sa..sb).enumerate() {
+                        let mut dot = 0.0f32;
+                        for d in 0..head_dim {
+                            dot += q[t * hidden + hd * head_dim + d] * k[s * hidden + hd * head_dim + d];
+                        }
+                        scores[idx] = dot * scale;
+                        mx = mx.max(scores[idx]);
+                    }
+                    let mut denom = 0.0f32;
+                    for sc in &mut scores { *sc = (*sc - mx).exp(); denom += *sc; }
+                    for d in 0..head_dim {
+                        let mut acc = 0.0f32;
+                        for (idx, s) in (sa..sb).enumerate() {
+                            acc += (scores[idx] / denom) * v[s * hidden + hd * head_dim + d];
+                        }
+                        attn[t * hidden + hd * head_dim + d] = acc;
+                    }
+                }
+            }
+        }
+        let proj = mm(&attn, seq_len, hidden, &o_w, hidden);
+        for (a, b) in h.iter_mut().zip(&proj) { *a += *b; }
+
+        let xn2 = rmsnorm(&h, seq_len, hidden, &fn_w);
+        let mut g = mm(&xn2, seq_len, hidden, &gate_w, inter);
+        let u = mm(&xn2, seq_len, hidden, &up_w, inter);
+        for (gv, uv) in g.iter_mut().zip(&u) {
+            *gv = (*gv / (1.0 + (-*gv).exp())) * *uv;
+        }
+        let down = mm(&g, seq_len, inter, &down_w, hidden);
+        for (a, b) in h.iter_mut().zip(&down) { *a += *b; }
+
+        let pn = rmsnorm(&h, seq_len, hidden, &pn_w);
+        let mut unfolded = vec![0.0f32; out_toks * merge_dim];
+        for tok in 0..out_toks {
+            for d in 0..hidden {
+                for s in 0..merge_sq {
+                    unfolded[tok * merge_dim + d * merge_sq + s] = pn[(tok * merge_sq + s) * hidden + d];
+                }
+            }
+        }
+        let merged = mm(&unfolded, out_toks, merge_dim, &merge_w, hidden);
+        let mut l1 = mm(&merged, out_toks, hidden, &lin1_w, out_hidden);
+        for val in &mut l1 {
+            let inner = 0.7978845608_f32 * (*val + 0.044715 * (*val) * (*val) * (*val));
+            *val = 0.5 * (*val) * (1.0 + inner.tanh());
+        }
+        let cpu_out = mm(&l1, out_toks, out_hidden, &lin2_w, out_hidden);
+
+        let max_err = gpu_out.iter().zip(&cpu_out).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_err < 1e-2, "BF16 NAX Metal vision mismatch: max_err={max_err}");
     }
 }
