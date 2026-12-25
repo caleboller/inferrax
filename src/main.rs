@@ -2,8 +2,14 @@ mod fixture;
 mod generation;
 
 use fixture::{fixture, max_error, reference};
-use inferrax::{Checkpoint, MetalMoe, Shape, ui};
-use std::path::Path;
+use inferrax::{
+    Checkpoint, MetalMoe, Shape,
+    cli::{CliCommand, InspectArgs, PackArgs, PushArgs, parse_cli_args},
+    hf::{PushOptions, push_to_hub},
+    rax::{self, PackOptions, RaxReader, RaxTensorStorage},
+    ui,
+};
+use std::io::{self, Write};
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -48,9 +54,8 @@ fn benchmark(shape: Shape) -> Result<(), String> {
         worst = worst.max(max_error(&output, expected)?);
     }
     times.sort_unstable();
-    let percentile_us = |p: usize| {
-        times[(times.len() * p).div_ceil(100) - 1].as_secs_f64() * 1e6
-    };
+    let percentile_us =
+        |p: usize| times[(times.len() * p).div_ceil(100) - 1].as_secs_f64() * 1e6;
     let st = ui::Style::stdout();
     if st.tty && st.color {
         let samples_us: Vec<f64> = times.iter().map(|d| d.as_secs_f64() * 1e6).collect();
@@ -108,17 +113,201 @@ fn benchmark(shape: Shape) -> Result<(), String> {
     Ok(())
 }
 
-fn inspect(dir: &Path, filter: Option<&str>) -> Result<(), String> {
-    // SAFETY: the CLI requires a completed, immutable checkpoint directory.
-    let c = unsafe { Checkpoint::open(dir) }?;
+fn inspect(args: InspectArgs) -> Result<(), String> {
+    let resolved = generation::resolve_cli_model(
+        &args.target,
+        args.revision.as_deref(),
+        args.offline,
+        None,
+    )?;
+    let path = resolved.model_path.as_path();
     let st = ui::Style::stdout();
+
+    if rax::is_rax_path(path) {
+        // SAFETY: CLI requires a completed, immutable .rax file or directory.
+        let reader = unsafe { RaxReader::open(path) }?;
+        let info = reader.inspect_summary();
+        let verify_report = if args.verify {
+            Some(reader.verify()?)
+        } else {
+            None
+        };
+
+        if st.color {
+            let mut dist_rows: Vec<(String, f64, String)> = info
+                .quant_bytes
+                .iter()
+                .map(|(fmt, &(cnt, bytes))| {
+                    let pct = if info.total_file_bytes > 0 {
+                        100.0 * bytes as f64 / info.total_file_bytes as f64
+                    } else {
+                        0.0
+                    };
+                    (
+                        fmt.clone(),
+                        bytes as f64,
+                        format!(
+                            "{} ({pct:4.1}%, {} tensors)",
+                            ui::fmt_bytes(bytes as usize),
+                            ui::fmt_num(cnt)
+                        ),
+                    )
+                })
+                .collect();
+            dist_rows.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+            let mut rows = vec![
+                format!(
+                    "{}  {}",
+                    st.muted("Path:    "),
+                    st.white_bold(&path.display().to_string())
+                ),
+                format!(
+                    "{}  v{} ({})  •  {} shard(s)  •  {} tensors  •  {}",
+                    st.muted("Format:  "),
+                    st.cyan_bold(&info.version.to_string()),
+                    st.muted(&info.producer),
+                    st.white_bold(&info.shard_count.to_string()),
+                    st.cyan_bold(&ui::fmt_num(info.tensor_count)),
+                    st.magenta_bold(&ui::fmt_bytes(info.total_file_bytes as usize)),
+                ),
+                format!(
+                    "{}  model_type={}  layers={}  width={}  quant={}",
+                    st.muted("Arch:    "),
+                    st.cyan(&info.architecture.model_type),
+                    info.architecture
+                        .num_hidden_layers
+                        .map_or("?".into(), |n| n.to_string()),
+                    info.architecture
+                        .hidden_size
+                        .map_or("?".into(), |n| n.to_string()),
+                    st.amber(
+                        info.architecture
+                            .default_quant
+                            .as_deref()
+                            .unwrap_or("native")
+                    ),
+                ),
+            ];
+            if !info.asset_names.is_empty() {
+                rows.push(format!(
+                    "{}  {}",
+                    st.muted("Assets:  "),
+                    st.green(&info.asset_names.join(", "))
+                ));
+            }
+            if let Some(dm) = &info.draft_meta {
+                rows.push(format!(
+                    "{}  {} (lookahead={:?})",
+                    st.muted("Draft:   "),
+                    st.indigo(&dm.kind),
+                    dm.lookahead
+                ));
+            }
+            if let Some(vr) = &verify_report {
+                rows.push(format!(
+                    "{}  {} ({} shards, {} tensors, {} assets, {} verified)",
+                    st.muted("SHA-256: "),
+                    st.green_bold("VERIFIED OK"),
+                    vr.shards_verified,
+                    vr.tensors_verified,
+                    vr.assets_verified,
+                    ui::fmt_bytes(vr.total_bytes_verified as usize),
+                ));
+            }
+            if !dist_rows.is_empty() {
+                rows.push(String::new());
+                rows.push(st.indigo_bold("◢ RAX QUANTIZATION & TENSOR FOOTPRINT"));
+                rows.extend(ui::render_hbar_chart(st, &dist_rows, 22));
+            }
+            print!(
+                "\n{}",
+                ui::render_card(
+                    st,
+                    &st.cyan_bold(&format!("RAX INSPECTOR // {}", resolved.display_name)),
+                    &rows,
+                    68
+                )
+            );
+        } else {
+            println!(
+                "format=rax version={} producer={} model_type={} layers={} width={} shards={} tensors={} bytes={} quant={}",
+                info.version,
+                info.producer,
+                info.architecture.model_type,
+                info.architecture
+                    .num_hidden_layers
+                    .map_or("null".into(), |n| n.to_string()),
+                info.architecture
+                    .hidden_size
+                    .map_or("null".into(), |n| n.to_string()),
+                info.shard_count,
+                info.tensor_count,
+                info.total_file_bytes,
+                info.architecture
+                    .default_quant
+                    .as_deref()
+                    .unwrap_or("native")
+            );
+            if !info.asset_names.is_empty() {
+                println!("assets={}", info.asset_names.join(","));
+            }
+            if let Some(vr) = &verify_report {
+                println!(
+                    "integrity=ok shards={} tensors={} assets={} bytes={}",
+                    vr.shards_verified,
+                    vr.tensors_verified,
+                    vr.assets_verified,
+                    vr.total_bytes_verified
+                );
+            }
+        }
+        if let Some(filter) = args.filter.as_deref() {
+            let mut tensors: Vec<_> = reader
+                .tensors()
+                .filter(|t| t.name.contains(filter))
+                .collect();
+            tensors.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+            for t in tensors {
+                let kind = match &t.storage {
+                    RaxTensorStorage::Raw { dtype } => format!("raw:{dtype}"),
+                    RaxTensorStorage::PrepackedQuant {
+                        format,
+                        group_size,
+                        ..
+                    } => {
+                        if *group_size > 0 {
+                            format!("rax:{format}(g{group_size})")
+                        } else {
+                            format!("rax:{format}")
+                        }
+                    }
+                };
+                if st.color {
+                    println!(
+                        "  {}  {}  {}  {}",
+                        st.cyan(&t.name),
+                        st.amber(&kind),
+                        st.muted(&format!("{:?}", t.shape)),
+                        st.dim(&format!("@0x{:x} ({}B)", t.offset, t.byte_len)),
+                    );
+                } else {
+                    println!("{} {kind} {:?} offset={} bytes={}", t.name, t.shape, t.offset, t.byte_len);
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    // Standard SafeTensors checkpoint inspection (100% backwards-compatible).
+    // SAFETY: the CLI requires a completed, immutable checkpoint directory.
+    let c = unsafe { Checkpoint::open(path) }?;
     let summary = c.summary();
     if st.color {
-        let name = dir
+        let name = path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("checkpoint");
-        // Aggregate tensor count & byte footprint per Dtype for the Cyberpunk distribution chart.
         let mut by_dtype: std::collections::BTreeMap<String, (usize, usize)> =
             std::collections::BTreeMap::new();
         let mut total_tensors = 0usize;
@@ -143,14 +332,22 @@ fn inspect(dir: &Path, filter: Option<&str>) -> Result<(), String> {
                 (
                     dt,
                     bytes as f64,
-                    format!("{} ({pct:4.1}%, {} tensors)", ui::fmt_bytes(bytes), ui::fmt_num(cnt)),
+                    format!(
+                        "{} ({pct:4.1}%, {} tensors)",
+                        ui::fmt_bytes(bytes),
+                        ui::fmt_num(cnt)
+                    ),
                 )
             })
             .collect();
         dist_rows.sort_by(|a, b| b.1.total_cmp(&a.1));
 
         let mut rows = vec![
-            format!("{}  {}", st.muted("Path:   "), st.white_bold(&dir.display().to_string())),
+            format!(
+                "{}  {}",
+                st.muted("Path:   "),
+                st.white_bold(&path.display().to_string())
+            ),
             format!("{}  {}", st.muted("Summary:"), st.cyan(&summary)),
             format!(
                 "{}  {} tensors  •  {} on disk",
@@ -171,12 +368,23 @@ fn inspect(dir: &Path, filter: Option<&str>) -> Result<(), String> {
             rows.push(st.indigo_bold("◢ TENSOR & QUANTIZATION FOOTPRINT"));
             rows.extend(ui::render_hbar_chart(st, &dist_rows, 22));
         }
-        print!("\n{}", ui::render_card(st, &st.cyan_bold(&format!("CHECKPOINT SCANNER // {name}")), &rows, 66));
+        print!(
+            "\n{}",
+            ui::render_card(
+                st,
+                &st.cyan_bold(&format!("CHECKPOINT SCANNER // {name}")),
+                &rows,
+                66
+            )
+        );
     } else {
         println!("{summary}");
     }
-    if let Some(filter) = filter {
-        let mut tensors: Vec<_> = c.tensors().filter(|(name, _, _)| name.contains(filter)).collect();
+    if let Some(filter) = args.filter.as_deref() {
+        let mut tensors: Vec<_> = c
+            .tensors()
+            .filter(|(name, _, _)| name.contains(filter))
+            .collect();
         tensors.sort_unstable_by_key(|(name, _, _)| *name);
         if st.color {
             println!(
@@ -202,30 +410,203 @@ fn inspect(dir: &Path, filter: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
-fn is_help_flag(s: &std::ffi::OsStr) -> bool {
-    s == "-h" || s == "--help"
+fn pack(args: PackArgs) -> Result<(), String> {
+    let st = ui::Style::stderr();
+    let started = Instant::now();
+    let resolved = generation::resolve_cli_model(
+        &args.source,
+        args.revision.as_deref(),
+        args.offline,
+        None,
+    )?;
+
+    let opts = PackOptions {
+        quant: args.quant,
+        quant_lm_head: args.quant_lm_head,
+        shard_size_bytes: args.shard_size_bytes,
+        ..PackOptions::default()
+    };
+
+    let mut progress = |done: usize, total: usize, name: &str| {
+        if st.tty {
+            let ratio = done as f64 / total.max(1) as f64;
+            let bar = ui::render_hud_bar(st, ratio, 18, ui::BarTheme::Violet);
+            let mut err = io::stderr();
+            let _ = write!(
+                err,
+                "\r\x1b[2K  {} {} {done:>4}/{total}  {}",
+                st.indigo_bold("PACK"),
+                bar,
+                st.muted(name),
+            );
+            let _ = err.flush();
+        }
+    };
+
+    let report = rax::pack_checkpoint(
+        &resolved.model_path,
+        &args.out,
+        &opts,
+        if st.tty { Some(&mut progress) } else { None },
+    )?;
+    if st.tty {
+        eprintln!("\r\x1b[2K");
+    }
+
+    let elapsed = started.elapsed().as_secs_f64();
+    let out_st = ui::Style::stdout();
+    if out_st.color {
+        let lines = vec![
+            format!(
+                "{}  {} → {}",
+                out_st.muted("Route:   "),
+                out_st.white_bold(&resolved.display_name),
+                out_st.cyan_bold(&report.output_path.display().to_string())
+            ),
+            format!(
+                "{}  {} ({} shard(s))  •  {} tensors ({} prepacked, {} raw)",
+                out_st.muted("Output:  "),
+                out_st.magenta_bold(&ui::fmt_bytes(report.total_bytes as usize)),
+                report.shard_count,
+                report.total_tensors,
+                out_st.green_bold(&report.prepacked_tensors.to_string()),
+                report.raw_tensors,
+            ),
+            format!(
+                "{}  {}  ({:.2}s)",
+                out_st.muted("Quant:   "),
+                out_st.amber(args.quant.map_or("native", |q| q.name())),
+                elapsed,
+            ),
+        ];
+        print!(
+            "\n{}",
+            ui::render_card(out_st, &out_st.green_bold("RAX PACK COMPLETE"), &lines, 66)
+        );
+    } else {
+        println!(
+            "packed path={} shards={} tensors={} prepacked={} raw={} bytes={} elapsed_s={:.2}",
+            report.output_path.display(),
+            report.shard_count,
+            report.total_tensors,
+            report.prepacked_tensors,
+            report.raw_tensors,
+            report.total_bytes,
+            elapsed
+        );
+    }
+
+    if let Some(repo_id) = args.push_repo {
+        let push_args = PushArgs {
+            source: report.output_path,
+            repo_id,
+            private: args.private,
+            quant: None, // Already packed above!
+            quant_lm_head: false,
+            shard_size_bytes: None,
+            message: args.message,
+            revision: "main".into(),
+        };
+        push(push_args)?;
+    }
+    Ok(())
+}
+
+fn push(args: PushArgs) -> Result<(), String> {
+    let mut opts = PushOptions::new(&args.repo_id);
+    opts.revision = args.revision;
+    opts.private = args.private;
+    opts.quant = args.quant;
+    opts.quant_lm_head = args.quant_lm_head;
+    opts.shard_size_bytes = args.shard_size_bytes;
+    if let Some(msg) = args.message {
+        opts.commit_message = msg;
+    }
+
+    let report = push_to_hub(&args.source, &opts)?;
+    let st = ui::Style::stdout();
+    if st.color {
+        let mut lines = vec![
+            format!(
+                "{}  {} ({})",
+                st.muted("Repo:    "),
+                st.cyan_bold(&report.repo_id),
+                st.muted(&report.revision)
+            ),
+            format!(
+                "{}  {} files ({} LFS, {} inline)  •  {}",
+                st.muted("Payload: "),
+                st.white_bold(&report.files_uploaded.to_string()),
+                report.lfs_files,
+                report.regular_files,
+                st.magenta_bold(&ui::fmt_bytes(report.total_bytes as usize)),
+            ),
+        ];
+        if let Some(oid) = &report.commit_oid {
+            lines.push(format!("{}  {}", st.muted("Commit:  "), st.green(oid)));
+        }
+        if let Some(url) = &report.commit_url {
+            lines.push(format!("{}  {}", st.muted("URL:     "), st.white_bold(url)));
+        }
+        print!(
+            "\n{}",
+            ui::render_card(st, &st.green_bold("HF HUB PUSH COMPLETE"), &lines, 66)
+        );
+    } else {
+        println!(
+            "pushed repo={} revision={} files={} lfs={} regular={} bytes={} commit={}",
+            report.repo_id,
+            report.revision,
+            report.files_uploaded,
+            report.lfs_files,
+            report.regular_files,
+            report.total_bytes,
+            report.commit_oid.as_deref().unwrap_or("none")
+        );
+    }
+    Ok(())
 }
 
 fn main() -> ExitCode {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if args.is_empty() {
+    let raw_os: Vec<_> = std::env::args_os().skip(1).collect();
+    if raw_os.is_empty() {
         ui::print_help(true);
         return ExitCode::from(2);
     }
-    match args.as_slice() {
-        [flag] if is_help_flag(flag) || flag == "help" => {
+    let args: Vec<String> = match raw_os
+        .into_iter()
+        .map(|s| s.into_string().map_err(|_| "expected UTF-8 CLI argument".to_owned()))
+        .collect()
+    {
+        Ok(v) => v,
+        Err(e) => {
+            ui::print_error(&e);
+            return ExitCode::from(2);
+        }
+    };
+
+    let cmd = match parse_cli_args(&args) {
+        Ok(c) => c,
+        Err(err) => {
+            if err.starts_with("Usage:") {
+                ui::print_help(true);
+            } else {
+                ui::print_error(&err);
+            }
+            return ExitCode::from(2);
+        }
+    };
+
+    let result = match cmd {
+        CliCommand::Help(None) => {
             ui::print_help(false);
             return ExitCode::SUCCESS;
         }
-        [cmd, sub] if cmd == "help" => {
-            ui::print_subcommand_help(&sub.to_string_lossy());
+        CliCommand::Help(Some(sub)) => {
+            ui::print_subcommand_help(&sub);
             return ExitCode::SUCCESS;
         }
-        [cmd, flag] if is_help_flag(flag) => {
-            ui::print_subcommand_help(&cmd.to_string_lossy());
-            return ExitCode::SUCCESS;
-        }
-        [flag] if flag == "-V" || flag == "--version" => {
+        CliCommand::Version => {
             let st = ui::Style::stdout();
             println!(
                 "{} {} {}",
@@ -235,29 +616,15 @@ fn main() -> ExitCode {
             );
             return ExitCode::SUCCESS;
         }
-        _ => {}
-    }
-
-    let result = match args.as_slice() {
-        [cmd] if cmd == "bench" => benchmark(QWEN3_BLOCK),
-        [cmd, flag] if cmd == "bench" && flag == "--small" => benchmark(SMALL),
-        [cmd, dir] if cmd == "inspect" => inspect(Path::new(dir), None),
-        [cmd, dir, s] if cmd == "inspect" => inspect(Path::new(dir), Some(&s.to_string_lossy())),
-        [cmd, dir, rest @ ..]
-            if matches!(
-                cmd.to_str(),
-                Some("decode" | "generate" | "bench-decode" | "batch" | "bench-batch")
-            ) =>
-        {
-            generation::run(&cmd.to_string_lossy(), Path::new(dir), rest)
-        }
-        [cmd, dir, rest @ ..] if cmd == "serve" => generation::serve(Path::new(dir), rest),
-        [cmd, dir, rest @ ..] if cmd == "chat" => generation::chat(Path::new(dir), rest),
-        _ => {
-            ui::print_help(true);
-            return ExitCode::from(2);
-        }
+        CliCommand::Bench { small } => benchmark(if small { SMALL } else { QWEN3_BLOCK }),
+        CliCommand::Inspect(inspect_args) => inspect(inspect_args),
+        CliCommand::Serve(serve_args) => generation::serve(serve_args),
+        CliCommand::Chat(chat_args) => generation::chat(chat_args),
+        CliCommand::Pack(pack_args) => pack(pack_args),
+        CliCommand::Push(push_args) => push(push_args),
+        CliCommand::LegacyGeneration { cmd, model, rest } => generation::run(&cmd, &model, &rest),
     };
+
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

@@ -194,6 +194,16 @@ impl QuantFormat {
         }
     }
 
+    /// Quantization group size in elements (`0` for dense 16-bit and per-row formats).
+    pub const fn group_size(self) -> usize {
+        match self {
+            Self::Fp16 | Self::Bf16 | Self::Int8Row | Self::NvFp8 | Self::Int4Row => 0,
+            Self::NvFp4 => 16,
+            Self::MxInt8 | Self::MxInt4 | Self::MxFp8 | Self::MxFp4 => 32,
+            Self::Int8Affine | Self::Int4Affine => 64,
+        }
+    }
+
     /// Whether Metal 4.1 NAX `matmul2d` supports this format directly without threadgroup dequantization.
     pub const fn has_native_nax(self) -> bool {
         !matches!(self, Self::Int8Affine | Self::Int4Affine | Self::NvFp4)
@@ -717,6 +727,194 @@ impl QuantMatrix {
                 .copy_from_slice(scale_bytes);
         }
         Ok(Self { format, rows, cols, layout, tensor_scale, bytes })
+    }
+
+    /// Reconstruct a [`QuantMatrix`] directly from a pre-packed 256-byte-aligned byte buffer
+    /// (such as a `.rax` tensor payload) with zero re-quantization.
+    pub fn from_packed_bytes(
+        format: QuantFormat,
+        rows: usize,
+        cols: usize,
+        packed_bytes: &[u8],
+        tensor_scale: f32,
+    ) -> Result<Self, String> {
+        let layout = format.layout(rows, cols)?;
+        if packed_bytes.len() != layout.total_bytes {
+            return Err(format!(
+                "pre-packed {} payload size mismatch for [{rows}, {cols}]: got {}, expected {}",
+                format.name(),
+                packed_bytes.len(),
+                layout.total_bytes
+            ));
+        }
+        if !tensor_scale.is_finite() || tensor_scale <= 0.0 {
+            return Err(format!(
+                "invalid {} tensor_scale {tensor_scale}",
+                format.name()
+            ));
+        }
+        Ok(Self {
+            format,
+            rows,
+            cols,
+            layout,
+            tensor_scale,
+            bytes: packed_bytes.to_vec(),
+        })
+    }
+
+    /// Dequantize a single row `row` directly from a pre-packed 256-byte-aligned payload slice.
+    pub fn dequantize_row_from_packed(
+        format: QuantFormat,
+        rows: usize,
+        cols: usize,
+        packed_bytes: &[u8],
+        tensor_scale: f32,
+        row: usize,
+        dst: &mut Vec<f32>,
+    ) -> Result<usize, String> {
+        let layout = format.layout(rows, cols)?;
+        if row >= rows {
+            return Err(format!("row {row} out of range for [{rows}, {cols}]"));
+        }
+        if packed_bytes.len() != layout.total_bytes {
+            return Err(format!(
+                "pre-packed {} buffer length {} != expected {}",
+                format.name(),
+                packed_bytes.len(),
+                layout.total_bytes
+            ));
+        }
+        let start = dst.len();
+        dst.resize(start + cols, 0.0);
+        let out = &mut dst[start..];
+        let b = packed_bytes;
+        let sc = &b[layout.scales_offset..];
+        let bi = &b[layout.biases_offset..];
+        match format {
+            QuantFormat::Fp16 => {
+                let row_b = &b[row * cols * 2..(row + 1) * cols * 2];
+                for (o, ch) in out.iter_mut().zip(row_b.chunks_exact(2)) {
+                    *o = f16_to_f32(u16::from_le_bytes([ch[0], ch[1]]));
+                }
+            }
+            QuantFormat::Bf16 => {
+                let row_b = &b[row * cols * 2..(row + 1) * cols * 2];
+                for (o, ch) in out.iter_mut().zip(row_b.chunks_exact(2)) {
+                    *o = bf16_to_f32(u16::from_le_bytes([ch[0], ch[1]]));
+                }
+            }
+            QuantFormat::Int8Affine => {
+                let groups = cols / 64;
+                for g in 0..groups {
+                    let gi = (row * groups + g) * 2;
+                    let s = bf16_to_f32(u16::from_le_bytes([sc[gi], sc[gi + 1]]));
+                    let bias = bf16_to_f32(u16::from_le_bytes([bi[gi], bi[gi + 1]]));
+                    let base = row * cols + g * 64;
+                    for j in 0..64 {
+                        out[g * 64 + j] = (b[base + j] as f32) * s + bias;
+                    }
+                }
+            }
+            QuantFormat::Int8Row => {
+                let s = f32::from_le_bytes(sc[row * 4..row * 4 + 4].try_into().unwrap());
+                let base = row * cols;
+                for c in 0..cols {
+                    out[c] = (b[base + c] as i8 as f32) * s;
+                }
+            }
+            QuantFormat::MxInt8 => {
+                let groups = cols / 32;
+                for g in 0..groups {
+                    let s = ue8m0_to_f32(sc[row * groups + g]);
+                    let base = row * cols + g * 32;
+                    for j in 0..32 {
+                        out[g * 32 + j] = (b[base + j] as i8 as f32) * s;
+                    }
+                }
+            }
+            QuantFormat::Int4Affine => {
+                let groups = cols / 64;
+                for g in 0..groups {
+                    let gi = (row * groups + g) * 2;
+                    let s = bf16_to_f32(u16::from_le_bytes([sc[gi], sc[gi + 1]]));
+                    let bias = bf16_to_f32(u16::from_le_bytes([bi[gi], bi[gi + 1]]));
+                    let base = row * cols + g * 64;
+                    for j in (0..64).step_by(2) {
+                        let pk = b[(base + j) >> 1];
+                        out[g * 64 + j] = ((pk & 0x0f) as f32) * s + bias;
+                        out[g * 64 + j + 1] = ((pk >> 4) as f32) * s + bias;
+                    }
+                }
+            }
+            QuantFormat::MxInt4 => {
+                let groups = cols / 32;
+                for g in 0..groups {
+                    let s = ue8m0_to_f32(sc[row * groups + g]);
+                    let base = row * cols + g * 32;
+                    for j in (0..32).step_by(2) {
+                        let pk = b[(base + j) >> 1];
+                        let q0 = ((pk & 0x0f) as i8) << 4 >> 4;
+                        let q1 = ((pk >> 4) as i8) << 4 >> 4;
+                        out[g * 32 + j] = (q0 as f32) * s;
+                        out[g * 32 + j + 1] = (q1 as f32) * s;
+                    }
+                }
+            }
+            QuantFormat::MxFp8 => {
+                let groups = cols / 32;
+                for g in 0..groups {
+                    let s = ue8m0_to_f32(sc[row * groups + g]);
+                    let base = row * cols + g * 32;
+                    for j in 0..32 {
+                        out[g * 32 + j] = fp8_e4m3_to_f32(b[base + j]) * s;
+                    }
+                }
+            }
+            QuantFormat::MxFp4 => {
+                let groups = cols / 32;
+                for g in 0..groups {
+                    let s = ue8m0_to_f32(sc[row * groups + g]);
+                    let base = row * cols + g * 32;
+                    for j in (0..32).step_by(2) {
+                        let pk = b[(base + j) >> 1];
+                        out[g * 32 + j] = fp4_e2m1_to_f32(pk & 0x0f) * s;
+                        out[g * 32 + j + 1] = fp4_e2m1_to_f32(pk >> 4) * s;
+                    }
+                }
+            }
+            QuantFormat::NvFp8 => {
+                let s = f32::from_le_bytes(sc[row * 4..row * 4 + 4].try_into().unwrap());
+                let base = row * cols;
+                for c in 0..cols {
+                    out[c] = fp8_e4m3_to_f32(b[base + c]) * s;
+                }
+            }
+            QuantFormat::NvFp4 => {
+                let groups = cols / 16;
+                for g in 0..groups {
+                    let s = fp8_e4m3_to_f32(sc[row * groups + g]) * tensor_scale;
+                    let base = row * cols + g * 16;
+                    for j in (0..16).step_by(2) {
+                        let pk = b[(base + j) >> 1];
+                        out[g * 16 + j] = fp4_e2m1_to_f32(pk & 0x0f) * s;
+                        out[g * 16 + j + 1] = fp4_e2m1_to_f32(pk >> 4) * s;
+                    }
+                }
+            }
+            QuantFormat::Int4Row => {
+                let s = f32::from_le_bytes(sc[row * 4..row * 4 + 4].try_into().unwrap());
+                let base = row * cols;
+                for c in (0..cols).step_by(2) {
+                    let pk = b[(base + c) >> 1];
+                    let lo = ((pk & 0x0f) as i8) << 4 >> 4;
+                    let hi = ((pk >> 4) as i8) << 4 >> 4;
+                    out[c] = (lo as f32) * s;
+                    out[c + 1] = (hi as f32) * s;
+                }
+            }
+        }
+        Ok(cols)
     }
 
     /// Streaming, multi-threaded zero-spike conversion directly from an mmap'd SafeTensors

@@ -294,13 +294,14 @@ impl NativeProjection {
 
     pub(crate) fn matrix(m: &crate::checkpoint::Matrix<'_>) -> Result<Self, String> {
         if let Some((fmt, tensor_scale)) = m.quant {
+            let weight_stride = (m.width * fmt.nominal_bits() as usize) / 8;
             return Ok(Self {
                 layout: Layout {
                     cols: u32::try_from(m.width).map_err(|_| "quant cols overflow")?,
                     bits: 0,
                     group: 0,
                     format: 0,
-                    weight_stride: 0,
+                    weight_stride,
                     param_stride: 0,
                     silu_scale: 0.0,
                     lane_tile: 0,
@@ -782,17 +783,32 @@ impl Linear {
                     (width, producer.output.cast_const())
                 }
             };
-            let mut layout = Layout::checked(
-                cols, job.rows, job.dtype, job.data.len(), job.affine,
-            )
-            .map_err(|e| format!("projection {index}: {e}"))?;
-            if let Some((fmt, tensor_scale)) = job.packed.and_then(|p| p.quant) {
-                layout.quant_fmt = 1 + (fmt as u32);
-                layout.tensor_scale = tensor_scale;
-            } else if job.packed.is_some_and(|p| p.expanded_g64) {
-                layout.group = 64;
-                layout.param_stride *= 2;
-            }
+            let layout = if let Some((fmt, tensor_scale)) = job.packed.and_then(|p| p.quant) {
+                let weight_stride = (cols * fmt.nominal_bits() as usize) / 8;
+                Layout {
+                    cols: u32::try_from(cols)
+                        .map_err(|_| format!("projection {index}: quant cols overflow"))?,
+                    bits: 0,
+                    group: 0,
+                    format: 0,
+                    weight_stride,
+                    param_stride: 0,
+                    silu_scale: 0.0,
+                    lane_tile: 0,
+                    quant_fmt: 1 + (fmt as u32),
+                    tensor_scale,
+                }
+            } else {
+                let mut layout = Layout::checked(
+                    cols, job.rows, job.dtype, job.data.len(), job.affine,
+                )
+                .map_err(|e| format!("projection {index}: {e}"))?;
+                if job.packed.is_some_and(|p| p.expanded_g64) {
+                    layout.group = 64;
+                    layout.param_stride *= 2;
+                }
+                layout
+            };
             let mut output = Vec::new();
             output.try_reserve_exact(job.rows).map_err(|e| e.to_string())?;
             output.resize(job.rows, 0.);
