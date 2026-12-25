@@ -350,7 +350,7 @@ impl Mistral5 {
                 if !mtp.active || mtp.last_target_h.is_none() {
                     break;
                 }
-                let est = if mtp.pending_tokens.len() >= 2 { 1 } else { mtp.pending_tokens.len() + 1 };
+                let est = (mtp.pending_tokens.len() + 1).min(4);
                 if take > 0 && (take >= 8 || tok_sum + est > M5_BATCH_TOKENS) {
                     break;
                 }
@@ -990,6 +990,36 @@ struct M5ExpertTable {
     table_buf: Packed,
 }
 
+#[derive(Clone, Copy)]
+struct M5LayerProjs {
+    attn_in: NativeProjection,
+    attn_beta: NativeProjection,
+    attn_o: NativeProjection,
+    idx_wq_b: NativeProjection,
+    idx_wk: NativeProjection,
+    idx_wproj: NativeProjection,
+    ffn_w1: NativeProjection,
+    ffn_w2: NativeProjection,
+    moe_gate: NativeProjection,
+    moe_down: NativeProjection,
+    moe_up: NativeProjection,
+}
+
+#[derive(Clone, Copy)]
+struct M5MtpProjs {
+    eagle_linear: NativeProjection,
+    qkv_proj: NativeProjection,
+    o_proj: NativeProjection,
+    idx_wq_b: NativeProjection,
+    idx_wk: NativeProjection,
+    idx_wproj: NativeProjection,
+    moe_gate: NativeProjection,
+    moe_down: NativeProjection,
+    moe_up: NativeProjection,
+    shared_w1: NativeProjection,
+    shared_w2: NativeProjection,
+}
+
 struct GpuLayer {
     attn_kind: u32,
     ffn_kind: u32,
@@ -1029,6 +1059,7 @@ struct GpuLayer {
     moe_gate_id: Option<(usize, String)>,
     moe_down_id: Option<(usize, String)>,
     moe_up_id: Option<(usize, String)>,
+    cached_projs: Option<M5LayerProjs>,
     experts: Option<M5ExpertTable>,
 }
 
@@ -1060,6 +1091,7 @@ struct GpuMtp {
     moe_up_id: (usize, String),
     shared_w1_id: (usize, String),
     shared_w2_id: (usize, String),
+    cached_projs: Option<M5MtpProjs>,
     experts: M5ExpertTable,
     active: bool,
     committed_pos: usize,
@@ -1082,6 +1114,7 @@ struct GpuMistral5 {
     readout_norm_off: u32,
     embed_id: usize,
     lm_head_id: Option<usize>,
+    cached_lm_head: Option<Option<NativeProjection>>,
     dense_inter: usize,
     moe_inter: usize,
     expert_bits: u32,
@@ -1233,6 +1266,7 @@ impl GpuMtp {
             moe_up_id,
             shared_w1_id,
             shared_w2_id,
+            cached_projs: None,
             experts: M5ExpertTable {
                 switch_names: [w1_name, w2_name],
                 plane_bytes: pb1,
@@ -1478,6 +1512,7 @@ impl GpuMistral5 {
                 idx_wq_b_id, idx_wk_id, idx_wproj_id,
                 ffn_w1_id, ffn_w2_id,
                 moe_gate_id, moe_down_id, moe_up_id,
+                cached_projs: None,
                 experts,
             });
         }
@@ -1510,6 +1545,7 @@ impl GpuMistral5 {
             readout_norm_off,
             embed_id,
             lm_head_id,
+            cached_lm_head: None,
             dense_inter,
             moe_inter,
             expert_bits: expert_bits_seen.unwrap_or(3),
@@ -1631,43 +1667,53 @@ impl GpuMistral5 {
 
     fn build_layer_desc(&mut self, c: &Checkpoint, l: usize) -> Result<M5LayerDesc, String> {
         let layer = &mut self.layers[l];
-        let attn_in = NativeProjection::matrix(&c.projection_matrix_by_id(layer.attn_in_id.0, &layer.attn_in_id.1)?)?;
-        let attn_beta = match &layer.attn_beta_id {
-            Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
-            None => NativeProjection::zeroed(),
-        };
-        let attn_o = NativeProjection::matrix(&c.projection_matrix_by_id(layer.attn_o_id.0, &layer.attn_o_id.1)?)?;
-        let idx_wq_b = match &layer.idx_wq_b_id {
-            Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
-            None => NativeProjection::zeroed(),
-        };
-        let idx_wk = match &layer.idx_wk_id {
-            Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
-            None => NativeProjection::zeroed(),
-        };
-        let idx_wproj = match &layer.idx_wproj_id {
-            Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
-            None => NativeProjection::zeroed(),
-        };
-        let ffn_w1 = match &layer.ffn_w1_id {
-            Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
-            None => NativeProjection::zeroed(),
-        };
-        let ffn_w2 = match &layer.ffn_w2_id {
-            Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
-            None => NativeProjection::zeroed(),
-        };
-        let moe_gate = match &layer.moe_gate_id {
-            Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
-            None => NativeProjection::zeroed(),
-        };
-        let moe_down = match &layer.moe_down_id {
-            Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
-            None => NativeProjection::zeroed(),
-        };
-        let moe_up = match &layer.moe_up_id {
-            Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
-            None => NativeProjection::zeroed(),
+        let projs = if let Some(cached) = layer.cached_projs {
+            cached
+        } else {
+            let attn_in = NativeProjection::matrix(&c.projection_matrix_by_id(layer.attn_in_id.0, &layer.attn_in_id.1)?)?;
+            let attn_beta = match &layer.attn_beta_id {
+                Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
+                None => NativeProjection::zeroed(),
+            };
+            let attn_o = NativeProjection::matrix(&c.projection_matrix_by_id(layer.attn_o_id.0, &layer.attn_o_id.1)?)?;
+            let idx_wq_b = match &layer.idx_wq_b_id {
+                Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
+                None => NativeProjection::zeroed(),
+            };
+            let idx_wk = match &layer.idx_wk_id {
+                Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
+                None => NativeProjection::zeroed(),
+            };
+            let idx_wproj = match &layer.idx_wproj_id {
+                Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
+                None => NativeProjection::zeroed(),
+            };
+            let ffn_w1 = match &layer.ffn_w1_id {
+                Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
+                None => NativeProjection::zeroed(),
+            };
+            let ffn_w2 = match &layer.ffn_w2_id {
+                Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
+                None => NativeProjection::zeroed(),
+            };
+            let moe_gate = match &layer.moe_gate_id {
+                Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
+                None => NativeProjection::zeroed(),
+            };
+            let moe_down = match &layer.moe_down_id {
+                Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
+                None => NativeProjection::zeroed(),
+            };
+            let moe_up = match &layer.moe_up_id {
+                Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
+                None => NativeProjection::zeroed(),
+            };
+            let p = M5LayerProjs {
+                attn_in, attn_beta, attn_o, idx_wq_b, idx_wk, idx_wproj,
+                ffn_w1, ffn_w2, moe_gate, moe_down, moe_up,
+            };
+            layer.cached_projs = Some(p);
+            p
         };
         let tbl_ptr = layer.experts.as_ref().map_or(ptr::null_mut(), |e| e.table_buf.handle.as_ptr());
         let expert_mxfp4 = u32::from(layer.experts.as_ref().is_some_and(|e| e.is_mxfp4));
@@ -1700,17 +1746,17 @@ impl GpuMistral5 {
             ffn_write_off: layer.ffn_write_off,
             ffn_ret_off: layer.ffn_ret_off,
             post_norm_off: layer.post_norm_off,
-            attn_in_proj: attn_in,
-            attn_beta_proj: attn_beta,
-            attn_o_proj: attn_o,
-            idx_wq_b,
-            idx_wk,
-            idx_wproj,
-            ffn_w1,
-            ffn_w2,
-            moe_gate,
-            moe_down,
-            moe_up,
+            attn_in_proj: projs.attn_in,
+            attn_beta_proj: projs.attn_beta,
+            attn_o_proj: projs.attn_o,
+            idx_wq_b: projs.idx_wq_b,
+            idx_wk: projs.idx_wk,
+            idx_wproj: projs.idx_wproj,
+            ffn_w1: projs.ffn_w1,
+            ffn_w2: projs.ffn_w2,
+            moe_gate: projs.moe_gate,
+            moe_down: projs.moe_down,
+            moe_up: projs.moe_up,
             expert_table_buf: tbl_ptr,
         })
     }
@@ -2662,11 +2708,17 @@ impl GpuMistral5 {
         let mut ids_buf = vec![0u32; n_layers * slots];
         let mut final_buf = if do_readout { vec![0.0f32; count * hidden] } else { Vec::new() };
         let lm_head_proj = if do_readout && do_greedy {
-            if let Some(hid) = lm_head_id {
-                let m = c.projection_matrix_by_id(hid, "language_model.lm_head")?;
-                if m.packed.is_some() { Some(NativeProjection::matrix(&m)?) } else { None }
+            if let Some(cached) = rows[0].0.cached_lm_head {
+                cached
             } else {
-                None
+                let resolved = if let Some(hid) = lm_head_id {
+                    let m = c.projection_matrix_by_id(hid, "language_model.lm_head")?;
+                    if m.packed.is_some() { Some(NativeProjection::matrix(&m)?) } else { None }
+                } else {
+                    None
+                };
+                rows[0].0.cached_lm_head = Some(resolved);
+                resolved
             }
         } else {
             None
@@ -3119,7 +3171,7 @@ impl GpuMistral5 {
         while drafts.len() < max_drafts {
             let num_steps = (max_drafts - drafts.len()).min(8);
             let step0_count = cur_toks.len();
-            let total_slots = (step0_count + num_steps - 1) * top_k;
+            let total_slots = num_steps * top_k;
             let mtp = self.mtp.as_mut().ok_or("Mistral 5 MTP unavailable")?;
 
             mtp.emb_scratch.clear();
@@ -3171,26 +3223,36 @@ impl GpuMistral5 {
                 slabs
             };
 
-            let eagle_linear = NativeProjection::matrix(&c.projection_matrix_by_id(mtp.eagle_linear_id.0, &mtp.eagle_linear_id.1)?)?;
-            let qkv_proj = NativeProjection::matrix(&c.projection_matrix_by_id(mtp.qkv_id.0, &mtp.qkv_id.1)?)?;
-            let o_proj = NativeProjection::matrix(&c.projection_matrix_by_id(mtp.o_id.0, &mtp.o_id.1)?)?;
-            let idx_wq_b = match &mtp.idx_wq_b_id {
-                Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
-                None => NativeProjection::zeroed(),
+            let mp = if let Some(cached) = mtp.cached_projs {
+                cached
+            } else {
+                let eagle_linear = NativeProjection::matrix(&c.projection_matrix_by_id(mtp.eagle_linear_id.0, &mtp.eagle_linear_id.1)?)?;
+                let qkv_proj = NativeProjection::matrix(&c.projection_matrix_by_id(mtp.qkv_id.0, &mtp.qkv_id.1)?)?;
+                let o_proj = NativeProjection::matrix(&c.projection_matrix_by_id(mtp.o_id.0, &mtp.o_id.1)?)?;
+                let idx_wq_b = match &mtp.idx_wq_b_id {
+                    Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
+                    None => NativeProjection::zeroed(),
+                };
+                let idx_wk = match &mtp.idx_wk_id {
+                    Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
+                    None => NativeProjection::zeroed(),
+                };
+                let idx_wproj = match &mtp.idx_wproj_id {
+                    Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
+                    None => NativeProjection::zeroed(),
+                };
+                let moe_gate = NativeProjection::matrix(&c.projection_matrix_by_id(mtp.moe_gate_id.0, &mtp.moe_gate_id.1)?)?;
+                let moe_down = NativeProjection::matrix(&c.projection_matrix_by_id(mtp.moe_down_id.0, &mtp.moe_down_id.1)?)?;
+                let moe_up = NativeProjection::matrix(&c.projection_matrix_by_id(mtp.moe_up_id.0, &mtp.moe_up_id.1)?)?;
+                let shared_w1 = NativeProjection::matrix(&c.projection_matrix_by_id(mtp.shared_w1_id.0, &mtp.shared_w1_id.1)?)?;
+                let shared_w2 = NativeProjection::matrix(&c.projection_matrix_by_id(mtp.shared_w2_id.0, &mtp.shared_w2_id.1)?)?;
+                let p = M5MtpProjs {
+                    eagle_linear, qkv_proj, o_proj, idx_wq_b, idx_wk, idx_wproj,
+                    moe_gate, moe_down, moe_up, shared_w1, shared_w2,
+                };
+                mtp.cached_projs = Some(p);
+                p
             };
-            let idx_wk = match &mtp.idx_wk_id {
-                Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
-                None => NativeProjection::zeroed(),
-            };
-            let idx_wproj = match &mtp.idx_wproj_id {
-                Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
-                None => NativeProjection::zeroed(),
-            };
-            let moe_gate = NativeProjection::matrix(&c.projection_matrix_by_id(mtp.moe_gate_id.0, &mtp.moe_gate_id.1)?)?;
-            let moe_down = NativeProjection::matrix(&c.projection_matrix_by_id(mtp.moe_down_id.0, &mtp.moe_down_id.1)?)?;
-            let moe_up = NativeProjection::matrix(&c.projection_matrix_by_id(mtp.moe_up_id.0, &mtp.moe_up_id.1)?)?;
-            let shared_w1 = NativeProjection::matrix(&c.projection_matrix_by_id(mtp.shared_w1_id.0, &mtp.shared_w1_id.1)?)?;
-            let shared_w2 = NativeProjection::matrix(&c.projection_matrix_by_id(mtp.shared_w2_id.0, &mtp.shared_w2_id.1)?)?;
 
             let desc = M5MtpDesc {
                 hidden: hidden as u32,
@@ -3226,17 +3288,17 @@ impl GpuMistral5 {
                 idx_qnorm_b_off: mtp.idx_qnorm_b_off,
                 idx_knorm_w_off: mtp.idx_knorm_w_off,
                 idx_knorm_b_off: mtp.idx_knorm_b_off,
-                eagle_linear,
-                qkv_proj,
-                o_proj,
-                idx_wq_b,
-                idx_wk,
-                idx_wproj,
-                moe_gate,
-                moe_down,
-                moe_up,
-                shared_w1,
-                shared_w2,
+                eagle_linear: mp.eagle_linear,
+                qkv_proj: mp.qkv_proj,
+                o_proj: mp.o_proj,
+                idx_wq_b: mp.idx_wq_b,
+                idx_wk: mp.idx_wk,
+                idx_wproj: mp.idx_wproj,
+                moe_gate: mp.moe_gate,
+                moe_down: mp.moe_down,
+                moe_up: mp.moe_up,
+                shared_w1: mp.shared_w1,
+                shared_w2: mp.shared_w2,
                 lm_head: lm_head_proj,
                 expert_table_buf: mtp.experts.table_buf.handle.as_ptr(),
                 embed_w_buf: embed_ptrs[0].0,
@@ -3275,8 +3337,8 @@ impl GpuMistral5 {
             let mut missed_step: Option<(usize, usize, usize)> = None;
             for s in 0..num_steps {
                 let st = step_status[s];
-                let s_off = if s == 0 { 0 } else { (step0_count + s - 1) * top_k };
-                let s_len = if s == 0 { step0_count * top_k } else { top_k };
+                let s_off = s * top_k;
+                let s_len = top_k;
                 if (st & 4) != 0 {
                     return Err("non-finite Mistral 5 MTP router logits".into());
                 }
@@ -3362,8 +3424,9 @@ impl GpuMistral5 {
         let mut drafts: Vec<Vec<u32>> = Vec::with_capacity(seq_count);
         let mut committed_step0 = vec![false; seq_count];
 
+        let per_seq_cap = (M5_BATCH_TOKENS / seq_count).max(1);
         for (seq_gpu, anchor, max_drafts) in rows.iter_mut() {
-            if seq_gpu.mtp.as_ref().is_some_and(|m| m.pending_tokens.len() >= 2) {
+            if seq_gpu.mtp.as_ref().is_some_and(|m| m.pending_tokens.len() >= per_seq_cap) {
                 seq_gpu.flush_mtp_pending(c, cfg, 0, None)?;
             }
             if let Some(m) = &mut seq_gpu.mtp {
@@ -3372,7 +3435,7 @@ impl GpuMistral5 {
                     m.pending_hiddens.extend_from_slice(&prev_h);
                 }
             }
-            let step_cap = seq_gpu.max_tile.min(M5_BATCH_TOKENS).max(1);
+            let step_cap = seq_gpu.max_tile.min(per_seq_cap).max(1);
             seq_gpu.flush_mtp_pending(c, cfg, step_cap, None)?;
             let m = seq_gpu.mtp.as_mut().ok_or("Mistral 5 MTP unavailable")?;
             cur_toks.push(std::mem::take(&mut m.pending_tokens));
@@ -3437,7 +3500,7 @@ impl GpuMistral5 {
                 step0_count += tlen;
             }
 
-            let total_slots = (step0_count + (max_steps - 1) * active_n) * top_k;
+            let total_slots = max_steps * active_n * top_k;
             ids_scratch.resize(total_slots, 0);
             let mut step_status = vec![0u32; max_steps];
             let mut draft_out = vec![0u32; active_n * max_steps];
@@ -3482,26 +3545,36 @@ impl GpuMistral5 {
                     slabs
                 };
 
-                let eagle_linear = NativeProjection::matrix(&c.projection_matrix_by_id(lead.eagle_linear_id.0, &lead.eagle_linear_id.1)?)?;
-                let qkv_proj = NativeProjection::matrix(&c.projection_matrix_by_id(lead.qkv_id.0, &lead.qkv_id.1)?)?;
-                let o_proj = NativeProjection::matrix(&c.projection_matrix_by_id(lead.o_id.0, &lead.o_id.1)?)?;
-                let idx_wq_b = match &lead.idx_wq_b_id {
-                    Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
-                    None => NativeProjection::zeroed(),
+                let mp = if let Some(cached) = lead.cached_projs {
+                    cached
+                } else {
+                    let eagle_linear = NativeProjection::matrix(&c.projection_matrix_by_id(lead.eagle_linear_id.0, &lead.eagle_linear_id.1)?)?;
+                    let qkv_proj = NativeProjection::matrix(&c.projection_matrix_by_id(lead.qkv_id.0, &lead.qkv_id.1)?)?;
+                    let o_proj = NativeProjection::matrix(&c.projection_matrix_by_id(lead.o_id.0, &lead.o_id.1)?)?;
+                    let idx_wq_b = match &lead.idx_wq_b_id {
+                        Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
+                        None => NativeProjection::zeroed(),
+                    };
+                    let idx_wk = match &lead.idx_wk_id {
+                        Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
+                        None => NativeProjection::zeroed(),
+                    };
+                    let idx_wproj = match &lead.idx_wproj_id {
+                        Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
+                        None => NativeProjection::zeroed(),
+                    };
+                    let moe_gate = NativeProjection::matrix(&c.projection_matrix_by_id(lead.moe_gate_id.0, &lead.moe_gate_id.1)?)?;
+                    let moe_down = NativeProjection::matrix(&c.projection_matrix_by_id(lead.moe_down_id.0, &lead.moe_down_id.1)?)?;
+                    let moe_up = NativeProjection::matrix(&c.projection_matrix_by_id(lead.moe_up_id.0, &lead.moe_up_id.1)?)?;
+                    let shared_w1 = NativeProjection::matrix(&c.projection_matrix_by_id(lead.shared_w1_id.0, &lead.shared_w1_id.1)?)?;
+                    let shared_w2 = NativeProjection::matrix(&c.projection_matrix_by_id(lead.shared_w2_id.0, &lead.shared_w2_id.1)?)?;
+                    let p = M5MtpProjs {
+                        eagle_linear, qkv_proj, o_proj, idx_wq_b, idx_wk, idx_wproj,
+                        moe_gate, moe_down, moe_up, shared_w1, shared_w2,
+                    };
+                    lead.cached_projs = Some(p);
+                    p
                 };
-                let idx_wk = match &lead.idx_wk_id {
-                    Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
-                    None => NativeProjection::zeroed(),
-                };
-                let idx_wproj = match &lead.idx_wproj_id {
-                    Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
-                    None => NativeProjection::zeroed(),
-                };
-                let moe_gate = NativeProjection::matrix(&c.projection_matrix_by_id(lead.moe_gate_id.0, &lead.moe_gate_id.1)?)?;
-                let moe_down = NativeProjection::matrix(&c.projection_matrix_by_id(lead.moe_down_id.0, &lead.moe_down_id.1)?)?;
-                let moe_up = NativeProjection::matrix(&c.projection_matrix_by_id(lead.moe_up_id.0, &lead.moe_up_id.1)?)?;
-                let shared_w1 = NativeProjection::matrix(&c.projection_matrix_by_id(lead.shared_w1_id.0, &lead.shared_w1_id.1)?)?;
-                let shared_w2 = NativeProjection::matrix(&c.projection_matrix_by_id(lead.shared_w2_id.0, &lead.shared_w2_id.1)?)?;
 
                 let desc = M5MtpDesc {
                     hidden: hidden as u32,
@@ -3537,17 +3610,17 @@ impl GpuMistral5 {
                     idx_qnorm_b_off: lead.idx_qnorm_b_off,
                     idx_knorm_w_off: lead.idx_knorm_w_off,
                     idx_knorm_b_off: lead.idx_knorm_b_off,
-                    eagle_linear,
-                    qkv_proj,
-                    o_proj,
-                    idx_wq_b,
-                    idx_wk,
-                    idx_wproj,
-                    moe_gate,
-                    moe_down,
-                    moe_up,
-                    shared_w1,
-                    shared_w2,
+                    eagle_linear: mp.eagle_linear,
+                    qkv_proj: mp.qkv_proj,
+                    o_proj: mp.o_proj,
+                    idx_wq_b: mp.idx_wq_b,
+                    idx_wk: mp.idx_wk,
+                    idx_wproj: mp.idx_wproj,
+                    moe_gate: mp.moe_gate,
+                    moe_down: mp.moe_down,
+                    moe_up: mp.moe_up,
+                    shared_w1: mp.shared_w1,
+                    shared_w2: mp.shared_w2,
                     lm_head: lm_head_proj,
                     expert_table_buf: lead.experts.table_buf.handle.as_ptr(),
                     embed_w_buf: embed_ptrs[0].0,
@@ -3608,8 +3681,8 @@ impl GpuMistral5 {
             let mut missed_step: Option<(usize, usize, usize)> = None;
             for step in 0..max_steps {
                 let st = step_status[step];
-                let s_off = if step == 0 { 0 } else { (step0_count + (step - 1) * active_n) * top_k };
-                let s_len = if step == 0 { step0_count * top_k } else { active_n * top_k };
+                let s_off = step * active_n * top_k;
+                let s_len = active_n * top_k;
                 if (st & 4) != 0 {
                     return Err("non-finite Mistral 5 batched MTP router logits".into());
                 }
@@ -3693,7 +3766,14 @@ impl GpuMistral5 {
         if !has_prev {
             return Ok(Vec::new());
         }
-        if self.mtp.as_ref().is_some_and(|m| m.pending_tokens.len() >= 2) {
+        let use_chain = max_drafts <= 8
+            && std::env::var_os("EMLX_M5_NO_MTP_CHAIN").is_none()
+            && matches!(
+                c.q8_affine_mmap_ptrs("language_model.model.embed_tokens")?,
+                Some((_, _, cols)) if cols == cfg.hidden
+            );
+        let flush_thresh = if use_chain { M5_BATCH_TOKENS } else { 2 };
+        if self.mtp.as_ref().is_some_and(|m| m.pending_tokens.len() >= flush_thresh) {
             self.flush_mtp_pending(c, cfg, 0, None)?;
         }
         if let Some(m) = &mut self.mtp {
