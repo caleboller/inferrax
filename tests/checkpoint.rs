@@ -982,6 +982,10 @@ fn ue8m0_to_f32(e: u8) -> f32 {
 }
 
 fn build_m5_fixture(spec: &M5TestSpec) -> Fixture {
+    build_m5_fixture_ext(spec, false)
+}
+
+fn build_m5_fixture_ext(spec: &M5TestSpec, q8_embed: bool) -> Fixture {
     let f = Fixture::new();
     let hidden = spec.hidden;
     let vocab = spec.vocab;
@@ -992,7 +996,7 @@ fn build_m5_fixture(spec: &M5TestSpec) -> Fixture {
     let latent = 256usize;
     let moe_inter = 512usize;
     let dense_inter = 512usize;
-    let linear_heads = 2usize;
+    let linear_heads = 4usize;
     let dk = 128usize;
     let dv = 64usize;
     let steps = 3usize;
@@ -1164,15 +1168,19 @@ fn build_m5_fixture(spec: &M5TestSpec) -> Fixture {
     }
 
     let mut b = Builder { header: serde_json::Map::new(), bytes: Vec::new() };
-    let emb: Vec<f32> = (0..vocab * hidden)
-        .map(|i| {
-            let tok = i / hidden;
-            let c = i % hidden;
-            let sgn = if (tok * 5 + c) % 3 == 0 { -1.0 } else { 1.0 };
-            sgn * (((tok * 13 + c * 7) % 11 + 1) as f32) * 0.05
-        })
-        .collect();
-    b.add_f32("model.embed_tokens.weight", &[vocab, hidden], &emb);
+    if q8_embed {
+        b.add_q8("model.embed_tokens", vocab, hidden, 9);
+    } else {
+        let emb: Vec<f32> = (0..vocab * hidden)
+            .map(|i| {
+                let tok = i / hidden;
+                let c = i % hidden;
+                let sgn = if (tok * 5 + c) % 3 == 0 { -1.0 } else { 1.0 };
+                sgn * (((tok * 13 + c * 7) % 11 + 1) as f32) * 0.05
+            })
+            .collect();
+        b.add_f32("model.embed_tokens.weight", &[vocab, hidden], &emb);
+    }
     b.add_q8("lm_head", vocab, hidden, 1);
     b.add_f32("model.norm.weight", &[hidden], &vec![1.0; hidden]);
     b.add_f32("model.wide_residual_readout.read_logit", &[3], &[0.1, -0.2, 0.3]);
@@ -1690,4 +1698,196 @@ fn mistral5_gpu_multimodal_embeddings_match_host_oracle_across_decode_and_prefil
     let pf_step1 = dec_pf.step(inferrax::greedy_token(&pf_logits).unwrap()).unwrap();
     let err_pfs1 = pf_step1.iter().zip(&oracle_step1).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
     assert!(err_pfs1 < 2e-2, "Mistral 5 multimodal GPU prefill continuation mismatch: err={err_pfs1}");
+}
+
+#[test]
+fn mistral5_batched_scheduler_and_mtp_verify_match_serial_oracle() {
+    use inferrax::scheduler::Scheduler;
+    use std::collections::HashMap;
+
+    // 2-layer hybrid GDP (linear_attention) + MQA (full_attention) + MoE + built-in MTP fixture
+    // so cross-request batching exercises GDP state & rollback snapshot isolation, MQA KV cache
+    // isolation, and cross-sequence moe_group expert sharing simultaneously.
+    let f = build_m5_fixture(&M5TestSpec {
+        hidden: 512,
+        vocab: 128,
+        heads: 8,
+        layer_types: &["linear_attention", "full_attention"],
+        ffn_layer_types: &["moe", "moe"],
+        router_bias_space: "logit",
+        decay_lower_bound: None,
+        dt_bias_val: 0.0,
+        router_biases: [0.1, -0.2, 0.3, -0.1, 0.2, 0.0, -0.3, 0.15],
+        expert_mode: M5ExpertMode::Mxfp4,
+        include_mtp_no_shortcut: true,
+    });
+    let mut gpu_ckpt = f.open().unwrap();
+    gpu_ckpt.set_shared_cache_bytes(256 << 20);
+    gpu_ckpt.set_expert_cache_bytes(128 << 20).unwrap();
+    gpu_ckpt.preflight_expert_slab().unwrap();
+    assert!(gpu_ckpt.has_mistral5_mtp());
+
+    let prompts: Vec<(&str, Vec<u32>, usize)> = vec![
+        ("seq-0", (0..5).map(|i| (i * 11 + 3) % 128).collect(), 6),
+        ("seq-1", (0..9).map(|i| (i * 7 + 19) % 128).collect(), 12),
+        ("seq-2", (0..7).map(|i| (i * 13 + 41) % 128).collect(), 8),
+        ("seq-3", (0..11).map(|i| (i * 5 + 67) % 128).collect(), 14),
+        ("seq-4", (0..6).map(|i| (i * 17 + 23) % 128).collect(), 9),
+    ];
+
+    // 1. Independent serial greedy reference for each sequence.
+    let mut expected: HashMap<&str, Vec<u32>> = HashMap::new();
+    for (id, prompt, max_new) in &prompts {
+        let mut dec = gpu_ckpt.decoder().unwrap();
+        dec.advance(&prompt[..prompt.len() - 1]).unwrap();
+        let mut logits = dec.step(*prompt.last().unwrap()).unwrap();
+        let mut out = Vec::with_capacity(*max_new);
+        for _ in 0..*max_new {
+            let tok = inferrax::greedy_token(&logits).unwrap();
+            out.push(tok);
+            if out.len() < *max_new {
+                logits = dec.step(tok).unwrap();
+            }
+        }
+        expected.insert(*id, out);
+    }
+
+    // 2. Concurrent Scheduler with lookahead=0 (exercises Mistral5::forward_chunks_batch,
+    //    staggered completion, and mid-flight arrival of seq-4).
+    let mut sched_plain = Scheduler::with_lookahead(&gpu_ckpt, 4, 256, 0).unwrap();
+    for (id, prompt, max_new) in &prompts[..4] {
+        sched_plain.submit(*id, prompt.clone(), *max_new).unwrap();
+    }
+    let mut got_plain: HashMap<String, Vec<u32>> = HashMap::new();
+    let mut plain_ticks = 0usize;
+    let mut plain_submitted_late = false;
+    while !sched_plain.is_empty() {
+        for ev in sched_plain.tick().unwrap() {
+            if let Some(err) = ev.error {
+                panic!("plain batched scheduler error for {}: {err}", ev.id);
+            }
+            if let Some(tok) = ev.token {
+                got_plain.entry(ev.id).or_default().push(tok);
+            }
+        }
+        plain_ticks += 1;
+        if !plain_submitted_late && plain_ticks == 3 {
+            let (id, prompt, max_new) = &prompts[4];
+            sched_plain.submit(*id, prompt.clone(), *max_new).unwrap();
+            plain_submitted_late = true;
+        }
+    }
+    for (id, _, _) in &prompts {
+        assert_eq!(
+            got_plain.get(*id).map(Vec::as_slice),
+            Some(expected[*id].as_slice()),
+            "plain batched Mistral 5 diverged for {id}"
+        );
+    }
+
+    // 3. Concurrent Scheduler with lookahead=3 (exercises Mistral5::verify_greedy_mtp_batch,
+    //    per-sequence GDP rollback snapshots, staggered completion, and mid-flight arrival).
+    let mut sched_mtp = Scheduler::with_lookahead(&gpu_ckpt, 4, 256, 3).unwrap();
+    for (id, prompt, max_new) in &prompts[..4] {
+        sched_mtp.submit(*id, prompt.clone(), *max_new).unwrap();
+    }
+    let mut got_mtp: HashMap<String, Vec<u32>> = HashMap::new();
+    let mut mtp_ticks = 0usize;
+    let mut mtp_submitted_late = false;
+    while !sched_mtp.is_empty() {
+        for ev in sched_mtp.tick().unwrap() {
+            if let Some(err) = ev.error {
+                panic!("MTP batched scheduler error for {}: {err}", ev.id);
+            }
+            if let Some(tok) = ev.token {
+                got_mtp.entry(ev.id).or_default().push(tok);
+            }
+        }
+        mtp_ticks += 1;
+        if !mtp_submitted_late && mtp_ticks == 3 {
+            let (id, prompt, max_new) = &prompts[4];
+            sched_mtp.submit(*id, prompt.clone(), *max_new).unwrap();
+            mtp_submitted_late = true;
+        }
+    }
+    for (id, _, _) in &prompts {
+        assert_eq!(
+            got_mtp.get(*id).map(Vec::as_slice),
+            Some(expected[*id].as_slice()),
+            "MTP batched Mistral 5 diverged for {id}"
+        );
+    }
+    assert!(
+        sched_mtp.draft_stats().verified > 0,
+        "expected concurrent Mistral 5 MTP scheduler to verify draft tokens"
+    );
+
+    // 4. Q8-embed fixture exercising the fused multi-sequence GPU MTP chain
+    //    (emlx_mistral5_mtp_chain_batch + m5_q2_lm_head_topk_batch + m5_gather_rows).
+    let fq = build_m5_fixture_ext(&M5TestSpec {
+        hidden: 512,
+        vocab: 256,
+        heads: 8,
+        layer_types: &["linear_attention", "full_attention"],
+        ffn_layer_types: &["moe", "moe"],
+        router_bias_space: "logit",
+        decay_lower_bound: None,
+        dt_bias_val: 0.0,
+        router_biases: [0.1, -0.2, 0.3, -0.1, 0.2, 0.0, -0.3, 0.15],
+        expert_mode: M5ExpertMode::Mxfp4,
+        include_mtp_no_shortcut: true,
+    }, true);
+    let mut q8_ckpt = fq.open().unwrap();
+    q8_ckpt.set_shared_cache_bytes(256 << 20);
+    q8_ckpt.set_expert_cache_bytes(128 << 20).unwrap();
+    q8_ckpt.preflight_expert_slab().unwrap();
+    let mut q8_expected: HashMap<&str, Vec<u32>> = HashMap::new();
+    for (id, prompt, max_new) in &prompts {
+        let mut dec = q8_ckpt.decoder().unwrap();
+        dec.advance(&prompt[..prompt.len() - 1]).unwrap();
+        let mut logits = dec.step(*prompt.last().unwrap()).unwrap();
+        let mut out = Vec::with_capacity(*max_new);
+        for _ in 0..*max_new {
+            let tok = inferrax::greedy_token(&logits).unwrap();
+            out.push(tok);
+            if out.len() < *max_new {
+                logits = dec.step(tok).unwrap();
+            }
+        }
+        q8_expected.insert(*id, out);
+    }
+    let mut sched_chain = Scheduler::with_lookahead(&q8_ckpt, 4, 256, 3).unwrap();
+    for (id, prompt, max_new) in &prompts[..4] {
+        sched_chain.submit(*id, prompt.clone(), *max_new).unwrap();
+    }
+    let mut got_chain: HashMap<String, Vec<u32>> = HashMap::new();
+    let mut chain_ticks = 0usize;
+    let mut chain_submitted_late = false;
+    while !sched_chain.is_empty() {
+        for ev in sched_chain.tick().unwrap() {
+            if let Some(err) = ev.error {
+                panic!("batched Q8-embed MTP chain error for {}: {err}", ev.id);
+            }
+            if let Some(tok) = ev.token {
+                got_chain.entry(ev.id).or_default().push(tok);
+            }
+        }
+        chain_ticks += 1;
+        if !chain_submitted_late && chain_ticks == 3 {
+            let (id, prompt, max_new) = &prompts[4];
+            sched_chain.submit(*id, prompt.clone(), *max_new).unwrap();
+            chain_submitted_late = true;
+        }
+    }
+    for (id, _, _) in &prompts {
+        assert_eq!(
+            got_chain.get(*id).map(Vec::as_slice),
+            Some(q8_expected[*id].as_slice()),
+            "batched Q8-embed MTP chain diverged for {id}"
+        );
+    }
+    assert!(
+        sched_chain.draft_stats().verified > 0,
+        "expected batched Q8-embed MTP chain to verify draft tokens"
+    );
 }
