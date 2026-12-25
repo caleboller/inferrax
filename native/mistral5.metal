@@ -17,10 +17,12 @@ inline float m5_clamp_sq_relu(float x, float clamp_scale) {
     return t * t;
 }
 
-inline float m5_decay(float logit, float dt_bias, float a_log) {
+inline float m5_decay(float logit, float dt_bias, float a_log, float decay_lb) {
     float dt = logit + dt_bias;
     float softplus = max(dt, 0.0f) + log(1.0f + exp(-fabs(dt)));
-    return exp(-exp(a_log) * softplus);
+    float g = -exp(a_log) * softplus;
+    if (isfinite(decay_lb)) g = max(g, decay_lb);
+    return exp(g);
 }
 
 // ---------------------------------------------------------------------------
@@ -827,6 +829,7 @@ struct M5GdpShape {
     uint hist_off; // offset in floats into private state buffer (after heads*dv*dk)
     float eps;
     uint snap_stride; // 0 = no snapshots; >0 = floats per snapshot slot (0=initial, k=after token k-1)
+    float decay_lower_bound;
 };
 
 kernel void m5_gdp_conv(constant M5GdpShape &s [[buffer(0)]],
@@ -934,7 +937,7 @@ kernel void m5_gdp_delta_gate(constant M5GdpShape &s [[buffer(0)]],
             uint tok = s.first + t;
             device const float *pk = packed + ulong(tok) * s.packed_stride;
             device const float *pr = params + ulong(tok) * param_stride;
-            float dec = m5_decay(pr[h], dt_bias, a_log);
+            float dec = m5_decay(pr[h], dt_bias, a_log, s.decay_lower_bound);
             #pragma clang loop unroll(full)
             for (uint j = 0; j < 8u; ++j) st[j] *= dec;
 
@@ -1502,8 +1505,8 @@ kernel void m5_moe_select(constant M5MoeShape &s [[buffer(0)]],
 
     float p0 = (id0 < s.experts) ? m5_sigmoid(row_logits[id0]) : 0.0f;
     float p1 = (id1 < s.experts) ? m5_sigmoid(row_logits[id1]) : 0.0f;
-    float s0 = (id0 < s.experts) ? (p0 + bias[id0]) : -INFINITY;
-    float s1 = (id1 < s.experts) ? (p1 + bias[id1]) : -INFINITY;
+    float s0 = (id0 < s.experts) ? (((s.pad != 0u) ? row_logits[id0] : p0) + bias[id0]) : -INFINITY;
+    float s1 = (id1 < s.experts) ? (((s.pad != 0u) ? row_logits[id1] : p1) + bias[id1]) : -INFINITY;
     bool bad = (id0 < s.experts && (!isfinite(row_logits[id0]) || !isfinite(s0))) ||
                (id1 < s.experts && (!isfinite(row_logits[id1]) || !isfinite(s1)));
     if (lane == 0) sg_bad[sg] = simd_any(bad) ? 1u : 0u;
@@ -2838,8 +2841,8 @@ kernel void m5_prefill_moe_select(constant M5MoeShape &s [[buffer(0)]],
 
     float p0 = (id0 < s.experts) ? m5_sigmoid(row_logits[id0]) : 0.0f;
     float p1 = (id1 < s.experts) ? m5_sigmoid(row_logits[id1]) : 0.0f;
-    float s0 = (id0 < s.experts) ? (p0 + bias[id0]) : -INFINITY;
-    float s1 = (id1 < s.experts) ? (p1 + bias[id1]) : -INFINITY;
+    float s0 = (id0 < s.experts) ? (((s.pad != 0u) ? row_logits[id0] : p0) + bias[id0]) : -INFINITY;
+    float s1 = (id1 < s.experts) ? (((s.pad != 0u) ? row_logits[id1] : p1) + bias[id1]) : -INFINITY;
     bool bad = (id0 < s.experts && (!isfinite(row_logits[id0]) || !isfinite(s0))) ||
                (id1 < s.experts && (!isfinite(row_logits[id1]) || !isfinite(s1)));
     if (lane == 0) sg_bad[sg] = simd_any(bad) ? 1u : 0u;
@@ -3787,7 +3790,7 @@ kernel void m5_prefill_gdp_wy_prep(constant M5GdpShape &s [[buffer(0)]],
         float g_val = 0.0f;
         if (tid < L) {
             device const float *pr = params + ulong(s.first + t0 + tid) * param_stride;
-            dec_val = m5_decay(pr[h], dt_bias, a_log);
+            dec_val = m5_decay(pr[h], dt_bias, a_log, s.decay_lower_bound);
             g_val = (dec_val <= 3.7751345e-11f) ? -24.0f : log(dec_val);
             tg_beta[3u * tid + 0u] = m5_sigmoid(pr[s.heads + h * 3u + 0u]);
             tg_beta[3u * tid + 1u] = m5_sigmoid(pr[s.heads + h * 3u + 1u]);

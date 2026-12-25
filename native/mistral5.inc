@@ -188,6 +188,7 @@ typedef struct {
     uint32_t hist_off;
     float eps;
     uint32_t snap_stride;
+    float decay_lower_bound;
 } M5GdpShape;
 
 typedef struct {
@@ -279,6 +280,8 @@ typedef struct {
     uint32_t greedy_last_only;
     uint32_t record_gdp_snaps;
     uint32_t restore_gdp_snap_idx; // 0 = none; >0 = restore GDP from snap slot (idx - 1) before layer 0
+    float decay_lower_bound;
+    uint32_t router_bias_logit;
 } M5RunConfig;
 
 static bool m5_bind_proj_direct(const Projection *job, id<MTLBuffer> __autoreleasing *buf,
@@ -788,7 +791,7 @@ bool emlx_mistral5_forward(void *handle,
 
                 id<MTLBuffer> tblBuf = (__bridge id<MTLBuffer>)L->expert_table_buf;
                 M5MoeShape ms = {cfg->experts, cfg->top_k, cfg->latent, cfg->moe_inter,
-                                 (uint32_t)count, L->router_bias_off, (uint32_t)(l + 1u), 0u,
+                                 (uint32_t)count, L->router_bias_off, (uint32_t)(l + 1u), cfg->router_bias_logit,
                                  cfg->routed_scale, cfg->clamp_scale};
                 [encoder setComputePipelineState:p->moe_select];
                 [encoder setBytes:&ms length:sizeof(ms) atIndex:0];
@@ -901,7 +904,8 @@ bool emlx_mistral5_forward(void *handle,
                     cfg->channels, (uint32_t)packed_stride, (uint32_t)count, 0u,
                     L->conv_off, L->a_log_off, L->dt_bias_off, L->o_norm_off,
                     cfg->linear_heads * cfg->dv * cfg->dk, cfg->eps,
-                    (rec_snaps && snap_mems[l]) ? (uint32_t)gdp_floats : 0u
+                    (rec_snaps && snap_mems[l]) ? (uint32_t)gdp_floats : 0u,
+                    cfg->decay_lower_bound
                 };
                 [encoder setComputePipelineState:p->gdp_conv];
                 [encoder setBytes:&gs length:sizeof(gs) atIndex:0];
@@ -1471,7 +1475,7 @@ typedef struct {
     void *embed_b_buf;
     size_t embed_b_off;
     uint32_t embed_vocab;
-    uint32_t embed_pad;
+    uint32_t router_bias_logit;
 } M5MtpDesc;
 
 // Execute 1 batched Mistral 5 built-in MTP pass (count = 1..16) in ONE single Metal 4 CB & wait.
@@ -1720,7 +1724,7 @@ bool emlx_mistral5_mtp_step(void *handle,
         staging_barrier(linear, encoder);
 
         M5MoeShape ms = {m->experts, m->top_k, m->latent, m->moe_inter,
-                         (uint32_t)count, m->router_bias_off, 1u, 0u,
+                         (uint32_t)count, m->router_bias_off, 1u, m->router_bias_logit,
                          m->routed_scale, m->clamp_scale};
         {
             [encoder setComputePipelineState:p->moe_select];
@@ -2384,7 +2388,7 @@ bool emlx_mistral5_mtp_chain(void *handle,
             staging_barrier(linear, encoder);
 
             M5MoeShape ms = {m->experts, m->top_k, m->latent, m->moe_inter,
-                             (uint32_t)count, m->router_bias_off, (uint32_t)(step + 1u), 0u,
+                             (uint32_t)count, m->router_bias_off, (uint32_t)(step + 1u), m->router_bias_logit,
                              m->routed_scale, m->clamp_scale};
             {
                 [encoder setComputePipelineState:p->moe_select];
@@ -3322,7 +3326,7 @@ bool emlx_m5_prefill_layer_pre(void *handle, const M5RunConfig *cfg, const M5Lay
                     return false;
                 }
                 M5MoeShape ms = {cfg->experts, cfg->top_k, cfg->latent, cfg->moe_inter,
-                                 m, L->router_bias_off, 0u, 0u, cfg->routed_scale, cfg->clamp_scale};
+                                 m, L->router_bias_off, 0u, cfg->router_bias_logit, cfg->routed_scale, cfg->clamp_scale};
                 [enc setComputePipelineState:a->pso_moe_select];
                 [enc setBytes:&ms length:sizeof(ms) atIndex:0];
                 [enc setBuffer:a->y_f32 offset:0 atIndex:1];
@@ -3374,7 +3378,8 @@ bool emlx_m5_prefill_layer_pre(void *handle, const M5RunConfig *cfg, const M5Lay
                     cfg->linear_heads, cfg->dk, cfg->dv, cfg->steps, cfg->kernel_size,
                     cfg->channels, (uint32_t)packed_stride, m, 0u,
                     L->conv_off, L->a_log_off, L->dt_bias_off, L->o_norm_off,
-                    cfg->linear_heads * cfg->dv * cfg->dk, cfg->eps, 0u
+                    cfg->linear_heads * cfg->dv * cfg->dk, cfg->eps, 0u,
+                    cfg->decay_lower_bound
                 };
                 const char *wy_env = getenv("EMLX_M5_GDP_WY");
                 bool wy_allowed = (!wy_env || wy_env[0] != '0');
