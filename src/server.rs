@@ -439,6 +439,7 @@ impl ChatTokenizer {
                         grid_thw: img.grid_thw,
                         n_tokens: img.n_tokens,
                         out_hidden: img.out_hidden,
+                        embed_offset: 0,
                         hash: img.hash,
                         embeds: Arc::clone(&img.embeds),
                     });
