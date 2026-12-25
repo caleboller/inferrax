@@ -952,6 +952,12 @@ struct M5TestSpec {
     hidden: usize,
     vocab: usize,
     heads: usize,
+    layer_types: &'static [&'static str],
+    ffn_layer_types: &'static [&'static str],
+    router_bias_space: &'static str,
+    decay_lower_bound: Option<f32>,
+    dt_bias_val: f32,
+    router_biases: [f32; 8],
 }
 
 fn build_m5_fixture(spec: &M5TestSpec) -> Fixture {
@@ -965,55 +971,68 @@ fn build_m5_fixture(spec: &M5TestSpec) -> Fixture {
     let latent = 256usize;
     let moe_inter = 512usize;
     let dense_inter = 512usize;
+    let linear_heads = 2usize;
+    let dk = 128usize;
+    let dv = 64usize;
+    let steps = 3usize;
+    let kernel = 4usize;
 
     let mut qcfg = serde_json::Map::new();
     qcfg.insert("bits".into(), json!(8));
     qcfg.insert("group_size".into(), json!(64));
     qcfg.insert("mode".into(), json!("affine"));
-    for p in ["w1", "w2"] {
-        qcfg.insert(
-            format!("language_model.model.layers.0.mlp.switch_mlp.{p}"),
-            json!({"bits": 3, "group_size": 64, "mode": "affine"}),
-        );
+    for (li, &ffn) in spec.ffn_layer_types.iter().enumerate() {
+        if ffn == "moe" {
+            for p in ["w1", "w2"] {
+                qcfg.insert(
+                    format!("language_model.model.layers.{li}.mlp.switch_mlp.{p}"),
+                    json!({"bits": 3, "group_size": 64, "mode": "affine"}),
+                );
+            }
+        }
     }
 
+    let mut text_cfg = json!({
+        "model_type": "mistral_large5",
+        "hidden_size": hidden,
+        "vocab_size": vocab,
+        "num_hidden_layers": spec.layer_types.len(),
+        "layer_types": spec.layer_types,
+        "ffn_layer_types": spec.ffn_layer_types,
+        "head_dim": dim,
+        "v_head_dim": dim,
+        "num_attention_heads": heads,
+        "num_key_value_heads": 1,
+        "tie_word_embeddings": false,
+        "num_residual_streams": 3,
+        "wide_residual_max_forget": 0.5,
+        "rms_norm_eps": 1e-6,
+        "index_topk": 128,
+        "linear_num_key_heads": linear_heads,
+        "linear_num_value_heads": linear_heads,
+        "linear_key_head_dim": dk,
+        "linear_value_head_dim": dv,
+        "linear_num_householder": steps,
+        "linear_conv_kernel_dim": kernel,
+        "scoring_func": "sigmoid",
+        "router_bias_space": spec.router_bias_space,
+        "norm_topk_prob": true,
+        "use_load_balancing_bias": true,
+        "n_shared_experts": 1,
+        "activation_tanh_clamp_scale": 16.0,
+        "n_routed_experts": experts,
+        "num_experts_per_tok": top_k,
+        "moe_latent_size": latent,
+        "moe_intermediate_size": moe_inter,
+        "intermediate_size": dense_inter,
+        "routed_scaling_factor": 1.25
+    });
+    if let Some(lb) = spec.decay_lower_bound {
+        text_cfg["linear_decay_lower_bound"] = json!(lb);
+    }
     f.json("config.json", json!({
         "quantization": Value::Object(qcfg),
-        "text_config": {
-            "model_type": "mistral_large5",
-            "hidden_size": hidden,
-            "vocab_size": vocab,
-            "num_hidden_layers": 1,
-            "layer_types": ["full_attention"],
-            "ffn_layer_types": ["moe"],
-            "head_dim": dim,
-            "v_head_dim": dim,
-            "num_attention_heads": heads,
-            "num_key_value_heads": 1,
-            "tie_word_embeddings": false,
-            "num_residual_streams": 3,
-            "wide_residual_max_forget": 0.5,
-            "rms_norm_eps": 1e-6,
-            "index_topk": 128,
-            "linear_num_key_heads": 2,
-            "linear_num_value_heads": 2,
-            "linear_key_head_dim": 128,
-            "linear_value_head_dim": 64,
-            "linear_num_householder": 3,
-            "linear_conv_kernel_dim": 4,
-            "scoring_func": "sigmoid",
-            "router_bias_space": "score",
-            "norm_topk_prob": true,
-            "use_load_balancing_bias": true,
-            "n_shared_experts": 1,
-            "activation_tanh_clamp_scale": 16.0,
-            "n_routed_experts": experts,
-            "num_experts_per_tok": top_k,
-            "moe_latent_size": latent,
-            "moe_intermediate_size": moe_inter,
-            "intermediate_size": dense_inter,
-            "routed_scaling_factor": 1.25
-        },
+        "text_config": text_cfg,
     }));
 
     struct Builder {
@@ -1092,34 +1111,59 @@ fn build_m5_fixture(spec: &M5TestSpec) -> Fixture {
     b.add_f32("model.norm.weight", &[hidden], &vec![1.0; hidden]);
     b.add_f32("model.wide_residual_readout.read_logit", &[3], &[0.1, -0.2, 0.3]);
 
-    let l = "model.layers.0";
-    for r in ["attention", "ffn"] {
-        for op in ["read", "write", "retention"] {
-            b.add_f32(&format!("{l}.{r}_wide_residual.{op}_logit"), &[3], &[0.05, -0.1, 0.15]);
+    for (li, (&attn_kind, &ffn_kind)) in spec.layer_types.iter().zip(spec.ffn_layer_types).enumerate() {
+        let l = format!("model.layers.{li}");
+        for r in ["attention", "ffn"] {
+            for op in ["read", "write", "retention"] {
+                b.add_f32(&format!("{l}.{r}_wide_residual.{op}_logit"), &[3], &[0.05, -0.1, 0.15]);
+            }
         }
-    }
-    b.add_f32(&format!("{l}.input_layernorm.weight"), &[hidden], &vec![1.0; hidden]);
-    b.add_f32(&format!("{l}.post_attention_layernorm.weight"), &[hidden], &vec![1.0; hidden]);
-    b.add_q8(&format!("{l}.self_attn.qkv_proj"), (heads + 2) * dim, hidden, 2);
-    b.add_q8(&format!("{l}.self_attn.o_proj"), hidden, heads * dim, 3);
-    b.add_f32(&format!("{l}.mlp.shortcut_norm.weight"), &[hidden], &vec![1.0; hidden]);
-    b.add_f32(&format!("{l}.mlp.routed_expert_norm.weight"), &[latent], &vec![1.0; latent]);
-    b.add_f32(&format!("{l}.mlp.shortcut_wide_residual.read_logit"), &[3], &[0.0, 0.2, -0.1]);
-    let gate_w: Vec<f32> = (0..experts * hidden)
-        .map(|i| {
-            let e = i / hidden;
-            let c = i % hidden;
-            ((((e * 37 + c * 11) % 19) as f32) - 9.0) * 0.01
-        })
-        .collect();
-    b.add_bf16(&format!("{l}.mlp.gate.weight"), &[experts, hidden], &gate_w);
-    b.add_f32(&format!("{l}.mlp.router_biases"), &[experts], &[0.02, -0.01, 0.03, -0.02, 0.01, 0.0, -0.03, 0.015]);
-    b.add_q8(&format!("{l}.mlp.routed_expert_down_proj"), latent, hidden, 4);
-    b.add_q8(&format!("{l}.mlp.routed_expert_up_proj"), hidden, latent, 5);
-    b.add_q8(&format!("{l}.mlp.shared_experts.w1"), dense_inter, hidden, 6);
-    b.add_q8(&format!("{l}.mlp.shared_experts.w2"), hidden, dense_inter, 7);
-    for (pi, (name, rows, cols)) in [("w1", moe_inter, latent), ("w2", latent, moe_inter)].into_iter().enumerate() {
-        b.add_affine3(&format!("{l}.mlp.switch_mlp.{name}"), experts, rows, cols, pi);
+        b.add_f32(&format!("{l}.input_layernorm.weight"), &[hidden], &vec![1.0; hidden]);
+        b.add_f32(&format!("{l}.post_attention_layernorm.weight"), &[hidden], &vec![1.0; hidden]);
+        if attn_kind == "linear_attention" {
+            let channels = linear_heads * (dk + steps * (dk + dv));
+            let gate_out = linear_heads * dv;
+            b.add_q8(&format!("{l}.self_attn.wqkv_gate"), channels + gate_out, hidden, 10 + li);
+            let beta_w: Vec<f32> = (0..linear_heads * (1 + steps) * hidden)
+                .map(|i| (((i * 19 + li * 7) % 13) as f32 - 6.0) * 0.01)
+                .collect();
+            b.add_bf16(&format!("{l}.self_attn.w_decay_beta.weight"), &[linear_heads * (1 + steps), hidden], &beta_w);
+            let conv: Vec<f32> = (0..channels * kernel)
+                .map(|i| (((i * 11 + 3) % 9) as f32 - 4.0) * 0.05)
+                .collect();
+            b.add_f32(&format!("{l}.self_attn.conv1d.weight"), &[channels, kernel, 1], &conv);
+            b.add_f32(&format!("{l}.self_attn.A_log"), &[linear_heads], &vec![0.5; linear_heads]);
+            b.add_f32(&format!("{l}.self_attn.dt_bias"), &[linear_heads], &vec![spec.dt_bias_val; linear_heads]);
+            b.add_f32(&format!("{l}.self_attn.o_norm.weight"), &[gate_out], &vec![1.0; gate_out]);
+            b.add_q8(&format!("{l}.self_attn.o_proj"), hidden, gate_out, 20 + li);
+        } else {
+            b.add_q8(&format!("{l}.self_attn.qkv_proj"), (heads + 2) * dim, hidden, 2 + li);
+            b.add_q8(&format!("{l}.self_attn.o_proj"), hidden, heads * dim, 3 + li);
+        }
+        if ffn_kind == "dense" {
+            b.add_q8(&format!("{l}.mlp.w1"), dense_inter, hidden, 6 + li);
+            b.add_q8(&format!("{l}.mlp.w2"), hidden, dense_inter, 7 + li);
+        } else if ffn_kind == "moe" {
+            b.add_f32(&format!("{l}.mlp.shortcut_norm.weight"), &[hidden], &vec![1.0; hidden]);
+            b.add_f32(&format!("{l}.mlp.routed_expert_norm.weight"), &[latent], &vec![1.0; latent]);
+            b.add_f32(&format!("{l}.mlp.shortcut_wide_residual.read_logit"), &[3], &[0.0, 0.2, -0.1]);
+            let gate_w: Vec<f32> = (0..experts * hidden)
+                .map(|i| {
+                    let e = i / hidden;
+                    let c = i % hidden;
+                    ((((e * 37 + c * 11) % 19) as f32) - 9.0) * 0.01
+                })
+                .collect();
+            b.add_bf16(&format!("{l}.mlp.gate.weight"), &[experts, hidden], &gate_w);
+            b.add_f32(&format!("{l}.mlp.router_biases"), &[experts], &spec.router_biases);
+            b.add_q8(&format!("{l}.mlp.routed_expert_down_proj"), latent, hidden, 4 + li);
+            b.add_q8(&format!("{l}.mlp.routed_expert_up_proj"), hidden, latent, 5 + li);
+            b.add_q8(&format!("{l}.mlp.shared_experts.w1"), dense_inter, hidden, 6 + li);
+            b.add_q8(&format!("{l}.mlp.shared_experts.w2"), hidden, dense_inter, 7 + li);
+            for (pi, (name, rows, cols)) in [("w1", moe_inter, latent), ("w2", latent, moe_inter)].into_iter().enumerate() {
+                b.add_affine3(&format!("{l}.mlp.switch_mlp.{name}"), experts, rows, cols, pi + li);
+            }
+        }
     }
 
     f.shard("model.safetensors", Value::Object(b.header), &b.bytes);
@@ -1182,6 +1226,30 @@ fn mistral5_gpu_wide_hidden_and_8_heads_match_host_oracle() {
         hidden: 3584,
         vocab: 8,
         heads: 8,
+        layer_types: &["full_attention"],
+        ffn_layer_types: &["moe"],
+        router_bias_space: "score",
+        decay_lower_bound: None,
+        dt_bias_val: 0.0,
+        router_biases: [0.02, -0.01, 0.03, -0.02, 0.01, 0.0, -0.03, 0.015],
     });
     assert_m5_gpu_matches_oracle(&f, &f, 8, "wide-hidden-3584-heads-8");
+}
+
+#[test]
+fn mistral5_gpu_logit_router_bias_and_decay_lower_bound_match_host_oracle() {
+    // dt_bias=50.0 forces linear_decay_lower_bound=-1.5 to actively clamp GDP decay;
+    // large router_biases make logit-space selection diverge from score-space selection.
+    let f = build_m5_fixture(&M5TestSpec {
+        hidden: 512,
+        vocab: 8,
+        heads: 8,
+        layer_types: &["linear_attention", "full_attention"],
+        ffn_layer_types: &["dense", "moe"],
+        router_bias_space: "logit",
+        decay_lower_bound: Some(-1.5),
+        dt_bias_val: 50.0,
+        router_biases: [-2.0, 2.5, -1.5, 0.8, 1.9, -0.5, 0.4, -1.0],
+    });
+    assert_m5_gpu_matches_oracle(&f, &f, 8, "logit-bias-and-decay-bound");
 }
