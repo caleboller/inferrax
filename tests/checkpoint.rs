@@ -1329,6 +1329,7 @@ struct M5TestSpec {
     dt_bias_val: f32,
     router_biases: [f32; 8],
     expert_mode: M5ExpertMode,
+    include_mtp_no_shortcut: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1383,6 +1384,14 @@ fn build_m5_fixture(spec: &M5TestSpec) -> Fixture {
                     qcfg.insert(format!("language_model.model.layers.{li}.mlp.switch_mlp.{p}"), v.clone());
                 }
             }
+        }
+    }
+    if spec.include_mtp_no_shortcut {
+        for p in ["w1", "w2"] {
+            qcfg.insert(
+                format!("language_model.mtp.layers.0.mlp.switch_mlp.{p}"),
+                json!({"bits": 4, "group_size": 32, "mode": "mxfp4"}),
+            );
         }
     }
 
@@ -1598,6 +1607,35 @@ fn build_m5_fixture(spec: &M5TestSpec) -> Fixture {
         }
     }
 
+    if spec.include_mtp_no_shortcut {
+        let mtp = "mtp";
+        let l0 = "mtp.layers.0";
+        b.add_f32(&format!("{mtp}.norm_e.weight"), &[hidden], &vec![1.0; hidden]);
+        b.add_f32(&format!("{mtp}.norm_h.weight"), &[hidden], &vec![1.0; hidden]);
+        b.add_f32(&format!("{mtp}.norm.weight"), &[hidden], &vec![1.0; hidden]);
+        let eagle_w: Vec<f32> = (0..hidden * (2 * hidden))
+            .map(|i| (((i * 13 + 5) % 17) as f32 - 8.0) * 0.005)
+            .collect();
+        b.add_bf16(&format!("{mtp}.eagle_linear.weight"), &[hidden, 2 * hidden], &eagle_w);
+        // Intentionally omit `mtp.layers.0.mlp.shortcut_norm.weight` to exercise the non-shortcut path!
+        b.add_f32(&format!("{l0}.input_layernorm.weight"), &[hidden], &vec![1.0; hidden]);
+        b.add_f32(&format!("{l0}.post_attention_layernorm.weight"), &[hidden], &vec![1.0; hidden]);
+        b.add_f32(&format!("{l0}.mlp.routed_expert_norm.weight"), &[latent], &vec![1.0; latent]);
+        b.add_q8(&format!("{l0}.self_attn.qkv_proj"), (heads + 2) * dim, hidden, 30);
+        b.add_q8(&format!("{l0}.self_attn.o_proj"), hidden, heads * dim, 31);
+        let gate_w: Vec<f32> = (0..experts * hidden)
+            .map(|i| (((i * 23 + 3) % 19) as f32 - 9.0) * 0.01)
+            .collect();
+        b.add_bf16(&format!("{l0}.mlp.gate.weight"), &[experts, hidden], &gate_w);
+        b.add_f32(&format!("{l0}.mlp.router_biases"), &[experts], &spec.router_biases);
+        b.add_q8(&format!("{l0}.mlp.routed_expert_down_proj"), latent, hidden, 32);
+        b.add_q8(&format!("{l0}.mlp.routed_expert_up_proj"), hidden, latent, 33);
+        b.add_q8(&format!("{l0}.mlp.shared_experts.w1"), dense_inter, hidden, 34);
+        b.add_q8(&format!("{l0}.mlp.shared_experts.w2"), hidden, dense_inter, 35);
+        b.add_mxfp4_or_f32(&format!("{l0}.mlp.switch_mlp.w1"), experts, moe_inter, latent, 40, false);
+        b.add_mxfp4_or_f32(&format!("{l0}.mlp.switch_mlp.w2"), experts, latent, moe_inter, 41, false);
+    }
+
     f.shard("model.safetensors", Value::Object(b.header), &b.bytes);
     f
 }
@@ -1665,6 +1703,7 @@ fn mistral5_gpu_wide_hidden_and_8_heads_match_host_oracle() {
         dt_bias_val: 0.0,
         router_biases: [0.02, -0.01, 0.03, -0.02, 0.01, 0.0, -0.03, 0.015],
         expert_mode: M5ExpertMode::Affine3,
+        include_mtp_no_shortcut: false,
     });
     assert_m5_gpu_matches_oracle(&f, &f, 8, "wide-hidden-3584-heads-8");
 }
@@ -1684,6 +1723,7 @@ fn mistral5_gpu_logit_router_bias_and_decay_lower_bound_match_host_oracle() {
         dt_bias_val: 50.0,
         router_biases: [-2.0, 2.5, -1.5, 0.8, 1.9, -0.5, 0.4, -1.0],
         expert_mode: M5ExpertMode::Affine3,
+        include_mtp_no_shortcut: false,
     });
     assert_m5_gpu_matches_oracle(&f, &f, 8, "logit-bias-and-decay-bound");
 }
@@ -1701,6 +1741,7 @@ fn mistral5_gpu_mxfp4_moe_matches_dequantized_host_oracle_across_decode_and_pref
         dt_bias_val: 0.0,
         router_biases: [0.1, -0.2, 0.3, -0.1, 0.2, 0.0, -0.3, 0.15],
         expert_mode: M5ExpertMode::Mxfp4,
+        include_mtp_no_shortcut: false,
     };
     let oracle_spec = M5TestSpec { expert_mode: M5ExpertMode::F32DequantMxfp4, ..base };
     let gpu_f = build_m5_fixture(&base);
@@ -1708,3 +1749,62 @@ fn mistral5_gpu_mxfp4_moe_matches_dequantized_host_oracle_across_decode_and_pref
     assert_m5_gpu_matches_oracle(&gpu_f, &oracle_f, 8, "mxfp4-moe");
 }
 
+#[test]
+fn mistral5_gpu_mtp_without_shortcut_norm_drafts_and_matches_greedy() {
+    use inferrax::scheduler::Scheduler;
+
+    let f = build_m5_fixture(&M5TestSpec {
+        hidden: 512,
+        vocab: 128,
+        heads: 8,
+        layer_types: &["full_attention"],
+        ffn_layer_types: &["moe"],
+        router_bias_space: "logit",
+        decay_lower_bound: None,
+        dt_bias_val: 0.0,
+        router_biases: [0.1, -0.2, 0.3, -0.1, 0.2, 0.0, -0.3, 0.15],
+        expert_mode: M5ExpertMode::Mxfp4,
+        include_mtp_no_shortcut: true,
+    });
+    let mut gpu_ckpt = f.open().unwrap();
+    gpu_ckpt.set_shared_cache_bytes(256 << 20);
+    gpu_ckpt.set_expert_cache_bytes(128 << 20).unwrap();
+    gpu_ckpt.preflight_expert_slab().unwrap();
+    assert!(gpu_ckpt.has_mistral5_mtp());
+
+    let prompt: Vec<u32> = (0..12).map(|i| (i * 7) % 128).collect();
+    let max_new = 8usize;
+
+    // Reference non-speculative greedy sequence on GPU.
+    let mut ref_dec = gpu_ckpt.decoder().unwrap();
+    ref_dec.advance(&prompt[..prompt.len() - 1]).unwrap();
+    let mut logits = ref_dec.step(*prompt.last().unwrap()).unwrap();
+    let mut expected = Vec::with_capacity(max_new);
+    for _ in 0..max_new {
+        let tok = inferrax::greedy_token(&logits).unwrap();
+        expected.push(tok);
+        if expected.len() < max_new {
+            logits = ref_dec.step(tok).unwrap();
+        }
+    }
+
+    // Speculative Scheduler with built-in MTP (no shortcut_norm in MTP block).
+    let mut sched = Scheduler::with_lookahead(&gpu_ckpt, 1, 256, 3).unwrap();
+    sched.submit("mtp-no-shortcut", prompt, max_new).unwrap();
+    let mut got = Vec::new();
+    while !sched.is_empty() {
+        for ev in sched.tick().unwrap() {
+            if let Some(error) = ev.error {
+                panic!("unexpected scheduler error: {error}");
+            }
+            if let Some(token) = ev.token {
+                got.push(token);
+            }
+        }
+    }
+    assert_eq!(got, expected, "MTP without shortcut_norm diverged from greedy decoder");
+    assert!(
+        sched.draft_stats().verified > 0,
+        "expected built-in MTP without shortcut_norm to propose and verify draft tokens"
+    );
+}

@@ -836,11 +836,16 @@ impl GpuMtp {
             return Ok(None);
         }
 
+        let shortcut_norm_name = format!("{mlp}.shortcut_norm.weight");
         let mut aux = Vec::new();
         let norm_e_off = push_aux(&mut aux, c, &format!("{mtp}.norm_e.weight"), cfg.hidden)?;
         let norm_h_off = push_aux(&mut aux, c, &format!("{mtp}.norm_h.weight"), cfg.hidden)?;
         let input_norm_off = push_aux(&mut aux, c, &format!("{l0}.input_layernorm.weight"), cfg.hidden)?;
-        let shortcut_norm_off = push_aux(&mut aux, c, &format!("{mlp}.shortcut_norm.weight"), cfg.hidden)?;
+        let shortcut_norm_off = if c.entry_id(&shortcut_norm_name).is_some() {
+            push_aux(&mut aux, c, &shortcut_norm_name, cfg.hidden)?
+        } else {
+            u32::MAX
+        };
         let post_norm_off = push_aux(&mut aux, c, &format!("{l0}.post_attention_layernorm.weight"), cfg.hidden)?;
         let routed_norm_off = push_aux(&mut aux, c, &format!("{mlp}.routed_expert_norm.weight"), cfg.latent)?;
         let out_norm_off = push_aux(&mut aux, c, &format!("{mtp}.norm.weight"), cfg.hidden)?;
