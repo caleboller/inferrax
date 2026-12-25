@@ -14,6 +14,10 @@
 
 use crate::{
     ActQuantMode, Checkpoint, DFlash2, QuantFormat,
+    harness::{
+        Harness, HarnessMessage, HarnessOutput, HarnessProtocol, HarnessServerMeta,
+        HarnessToolCall, resolve_harness,
+    },
     scheduler::{CacheLookup, DraftStats, PrefixCacheStats, Scheduler, SchedulerOptions},
     ui::{self, CompletedReqView, DashboardSample, LiveReqView, RequestLog, log_server_request},
     vision::{
@@ -65,6 +69,8 @@ pub struct ServerConfig {
     pub target_quant: Option<QuantFormat>,
     /// Dynamic activation quantization mode (`--act-quant`).
     pub act_quant: ActQuantMode,
+    /// Active serving harness (`"openai"`, `"chat"`, `"xerxes"`, etc.).
+    pub harness: String,
     /// Emit concise per-request live telemetry lines to `stderr`.
     pub log_requests: bool,
 }
@@ -201,6 +207,7 @@ impl ServerConfig {
             kv_cache: crate::KvCacheMode::Fp16,
             target_quant: None,
             act_quant: ActQuantMode::Auto,
+            harness: "openai".to_owned(),
             log_requests: false,
         }
     }
@@ -365,22 +372,21 @@ struct ChatTokenizer {
 
 impl ChatTokenizer {
     fn load(model_dir: &Path, model_type: &str, eos_ids: Vec<u32>) -> Result<Self, String> {
-        let primary = model_dir.join("tokenizer.json");
-        let compat = model_dir.join("tokenizer-compat").join("tokenizer.json");
-        let tok_path = if primary.is_file() {
-            primary
-        } else if compat.is_file() {
-            compat
-        } else {
-            return Err(format!(
-                "tokenizer.json: not found in {} (also checked tokenizer-compat/tokenizer.json; \
-                 if this checkpoint only ships tiktoken.model, copy tokenizer-compat/tokenizer.json \
-                 from the base model repo)",
-                model_dir.display()
-            ));
+        let mut tokenizer = {
+            let primary = model_dir.join("tokenizer.json");
+            let compat = model_dir.join("tokenizer-compat").join("tokenizer.json");
+            if primary.is_file() {
+                Tokenizer::from_file(&primary)
+                    .map_err(|e| format!("{}: {e}", primary.display()))?
+            } else if compat.is_file() {
+                Tokenizer::from_file(&compat)
+                    .map_err(|e| format!("{}: {e}", compat.display()))?
+            } else {
+                let bytes = crate::rax::load_tokenizer_bytes(model_dir)?;
+                Tokenizer::from_bytes(&bytes)
+                    .map_err(|e| format!("embedded tokenizer.json in {}: {e}", model_dir.display()))?
+            }
         };
-        let mut tokenizer = Tokenizer::from_file(&tok_path)
-            .map_err(|e| format!("{}: {e}", tok_path.display()))?;
         tokenizer.with_padding(None);
         tokenizer
             .with_truncation(None)
@@ -2017,6 +2023,7 @@ impl Drop for QueueCloseGuard {
 
 struct SharedState {
     config: ServerConfig,
+    harness: Arc<dyn Harness>,
     tokenizer: ChatTokenizer,
     queue: Arc<EngineQueue>,
     stats: Arc<Mutex<LiveStats>>,
@@ -2144,6 +2151,7 @@ impl Server {
     /// # Safety
     /// Checkpoint and draft checkpoint files must remain immutable for the lifetime of the server.
     pub unsafe fn start(config: ServerConfig) -> Result<Self, String> {
+        let harness = resolve_harness(&config.harness)?;
         let bind_addr = format!("{}:{}", config.host, config.port);
         let listener = TcpListener::bind(&bind_addr)
             .map_err(|e| format!("failed to bind {bind_addr}: {e}"))?;
@@ -2508,6 +2516,7 @@ impl Server {
 
         let shared = Arc::new(SharedState {
             config,
+            harness,
             tokenizer,
             queue: shared_queue,
             stats: shared_stats,
@@ -2585,6 +2594,16 @@ impl Server {
             TemplateKind::Inkling2 => "inkling2",
             TemplateKind::Raw => "raw",
         }
+    }
+
+    pub fn harness_name(&self) -> &'static str {
+        self.shared.harness.name()
+    }
+
+    pub fn harness_hint(&self) -> Option<String> {
+        self.shared
+            .harness
+            .connection_hint(&self.addr.to_string(), &self.shared.config.model_name)
     }
 
     /// Run the HTTP accept loop until [`shutdown_handle`](Self::shutdown_handle) is set.
@@ -2847,14 +2866,16 @@ fn model_card_json(state: &SharedState, id: &str) -> Value {
         state.tokenizer.kind,
         TemplateKind::Qwen4 | TemplateKind::Qwen35 | TemplateKind::Mistral | TemplateKind::Inkling2
     );
-    build_model_card_with_vision(
+    let mut card = build_model_card_with_vision(
         id,
         state.created_unix,
         state.max_model_len,
         supports_thinking,
         &state.config.default_thinking,
         state.vision_config.is_some(),
-    )
+    );
+    state.harness.decorate_model_card(&mut card);
+    card
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -3017,11 +3038,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
                 TemplateKind::Inkling2 => "inkling2",
                 TemplateKind::Raw => "raw",
             };
-            write_json_response(
-                &mut stream,
-                200,
-                "OK",
-                &json!({
+            let mut health = json!({
                     "status": "ok",
                     "engine": "inferrax",
                     "model": state.config.model_name,
@@ -3063,8 +3080,9 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
                         "metal_allocated_bytes": st.memory.metal_allocated_bytes,
                         "shared_cache_bytes": st.shared_cache_bytes,
                     }
-                }),
-            );
+                });
+            state.harness.decorate_health(&mut health);
+            write_json_response(&mut stream, 200, "OK", &health);
         }
         ("GET", "/v1/models") | ("GET", "/models") | ("GET", "/api/v0/models") | ("GET", "/api/v1/models") => {
             write_json_response(
@@ -3095,6 +3113,30 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
             handle_anthropic_count_tokens(&mut stream, &req.body, &state);
         }
         _ => {
+            let meta = HarnessServerMeta {
+                model_name: state.config.model_name.clone(),
+                template: match state.tokenizer.kind {
+                    TemplateKind::Qwen4 => "qwen4",
+                    TemplateKind::Qwen35 => "qwen35",
+                    TemplateKind::ChatMl => "chatml",
+                    TemplateKind::Mistral => "mistral",
+                    TemplateKind::Inkling2 => "inkling2",
+                    TemplateKind::Raw => "raw",
+                }
+                .to_owned(),
+                default_thinking: state.config.default_thinking.clone(),
+                max_model_len: state.max_model_len,
+                concurrency: state.config.max_sequences,
+                vision: state.vision_config.is_some(),
+                harness_name: state.harness.name().to_owned(),
+            };
+            if let Some(resp) = state
+                .harness
+                .handle_route(&req.method, &req.path, &req.body, &meta)
+            {
+                write_json_response(&mut stream, resp.status, resp.reason, &resp.body);
+                return;
+            }
             openai_error(
                 &mut stream,
                 404,
@@ -3851,6 +3893,81 @@ fn openai_usage_json(prompt_tokens: usize, cached_tokens: usize, completion_toke
     })
 }
 
+fn apply_harness_prepare(
+    harness: &dyn Harness,
+    messages: &mut Vec<ChatMessage>,
+    protocol: HarnessProtocol,
+) {
+    let mut hmsgs: Vec<HarnessMessage> = messages
+        .drain(..)
+        .map(|m| HarnessMessage {
+            role: m.role,
+            content: m.content,
+            reasoning: m.reasoning,
+            tool_calls: m
+                .tool_calls
+                .into_iter()
+                .map(|tc| HarnessToolCall {
+                    id: tc.id,
+                    name: tc.name,
+                    arguments_json: tc.arguments_json,
+                })
+                .collect(),
+        })
+        .collect();
+    harness.prepare_messages(&mut hmsgs, protocol);
+    *messages = hmsgs
+        .into_iter()
+        .map(|m| ChatMessage {
+            role: m.role,
+            content: m.content,
+            reasoning: m.reasoning,
+            tool_calls: m
+                .tool_calls
+                .into_iter()
+                .map(|tc| ToolCall {
+                    id: tc.id,
+                    name: tc.name,
+                    arguments_json: tc.arguments_json,
+                })
+                .collect(),
+        })
+        .collect();
+}
+
+fn apply_harness_postprocess(
+    harness: &dyn Harness,
+    think_out: &mut String,
+    text_out: &mut String,
+    tool_calls: &mut Vec<ToolCall>,
+) {
+    let mut out = HarnessOutput {
+        thinking: std::mem::take(think_out),
+        text: std::mem::take(text_out),
+        tool_calls: tool_calls
+            .drain(..)
+            .map(|tc| HarnessToolCall {
+                id: tc.id,
+                name: tc.name,
+                arguments_json: tc.arguments_json,
+            })
+            .collect(),
+    };
+    let mut seq = 0usize;
+    harness.postprocess_output(&mut out, &mut seq);
+    *think_out = out.thinking;
+    *text_out = out.text;
+    *tool_calls = out
+        .tool_calls
+        .into_iter()
+        .map(|tc| ToolCall {
+            id: tc.id,
+            name: tc.name,
+            arguments_json: tc.arguments_json,
+        })
+        .collect();
+}
+
 // ---- OpenAI: POST /v1/chat/completions ----
 
 fn handle_openai_chat(stream: &mut TcpStream, body: &[u8], state: &SharedState) {
@@ -3862,7 +3979,7 @@ fn handle_openai_chat(stream: &mut TcpStream, body: &[u8], state: &SharedState) 
         }
     };
     let allow_images = state.vision_config.is_some();
-    let (messages, raw_images) = match parse_openai_messages_with_images(
+    let (mut messages, raw_images) = match parse_openai_messages_with_images(
         &val,
         allow_images,
         state.tokenizer.order_qwen4_tools,
@@ -3873,6 +3990,7 @@ fn handle_openai_chat(stream: &mut TcpStream, body: &[u8], state: &SharedState) 
             return;
         }
     };
+    apply_harness_prepare(state.harness.as_ref(), &mut messages, HarnessProtocol::OpenAiChat);
     let encoded_images = match state.encode_images(raw_images) {
         Ok(imgs) => imgs,
         Err(e) => {
@@ -3921,7 +4039,7 @@ fn handle_openai_chat(stream: &mut TcpStream, body: &[u8], state: &SharedState) 
         .get("stream_options")
         .and_then(|o| o.get("include_usage"))
         .and_then(Value::as_bool)
-        .unwrap_or(false);
+        .unwrap_or_else(|| state.harness.always_include_stream_usage());
 
     let seq_num = state.next_id();
     let req_id = format!("chatcmpl-{seq_num}");
@@ -3997,7 +4115,7 @@ fn handle_openai_chat(stream: &mut TcpStream, body: &[u8], state: &SharedState) 
                         saw_thinking = true;
                     }
                     if !emit_openai_sse_chunks(
-                        stream, &req_id, created, &model, &chunks, &mut tool_idx,
+                        stream, &req_id, created, &model, &chunks, &mut tool_idx, state.harness.as_ref(),
                     ) {
                         state.cancel(req_id);
                         return;
@@ -4019,7 +4137,15 @@ fn handle_openai_chat(stream: &mut TcpStream, body: &[u8], state: &SharedState) 
             if chunks.iter().any(|c| matches!(c, OutputChunk::Thinking(_))) {
                 saw_thinking = true;
             }
-            if !emit_openai_sse_chunks(stream, &req_id, created, &model, &chunks, &mut tool_idx) {
+            if !emit_openai_sse_chunks(
+                stream,
+                &req_id,
+                created,
+                &model,
+                &chunks,
+                &mut tool_idx,
+                state.harness.as_ref(),
+            ) {
                 return;
             }
         }
@@ -4122,6 +4248,12 @@ fn handle_openai_chat(stream: &mut TcpStream, body: &[u8], state: &SharedState) 
         let _ = parser.finish(&state.tokenizer, &mut chunks);
         collect_chunks(&chunks, &mut think_out, &mut text_out, &mut tool_calls);
     }
+    apply_harness_postprocess(
+        state.harness.as_ref(),
+        &mut think_out,
+        &mut text_out,
+        &mut tool_calls,
+    );
 
     let finish_reason = if !tool_calls.is_empty() {
         "tool_calls"
@@ -4206,29 +4338,32 @@ fn emit_openai_sse_chunks(
     model: &str,
     chunks: &[OutputChunk],
     tool_idx: &mut usize,
+    harness: &dyn Harness,
 ) -> bool {
     for ch in chunks {
         match ch {
             OutputChunk::Thinking(t) => {
-                let payload = json!({
+                let mut payload = json!({
                     "id": req_id,
                     "object": "chat.completion.chunk",
                     "created": created,
                     "model": model,
                     "choices": [{"index": 0, "delta": {"reasoning_content": t}, "finish_reason": null}]
                 });
+                harness.format_openai_sse_chunk(&mut payload);
                 if write_sse_data(stream, &payload.to_string()).is_err() {
                     return false;
                 }
             }
             OutputChunk::Text(t) => {
-                let payload = json!({
+                let mut payload = json!({
                     "id": req_id,
                     "object": "chat.completion.chunk",
                     "created": created,
                     "model": model,
                     "choices": [{"index": 0, "delta": {"content": t}, "finish_reason": null}]
                 });
+                harness.format_openai_sse_chunk(&mut payload);
                 if write_sse_data(stream, &payload.to_string()).is_err() {
                     return false;
                 }
@@ -4236,8 +4371,14 @@ fn emit_openai_sse_chunks(
             OutputChunk::ToolCall(tc) => {
                 let idx = *tool_idx;
                 *tool_idx += 1;
+                let mut norm = HarnessToolCall {
+                    id: tc.id.clone(),
+                    name: tc.name.clone(),
+                    arguments_json: tc.arguments_json.clone(),
+                };
+                harness.normalize_tool_call(&mut norm, idx + 1);
                 // Standard OpenAI SSE two-step tool call delta: header then arguments.
-                let head = json!({
+                let mut head = json!({
                     "id": req_id,
                     "object": "chat.completion.chunk",
                     "created": created,
@@ -4247,18 +4388,19 @@ fn emit_openai_sse_chunks(
                         "delta": {
                             "tool_calls": [{
                                 "index": idx,
-                                "id": tc.id,
+                                "id": norm.id,
                                 "type": "function",
-                                "function": {"name": tc.name, "arguments": ""}
+                                "function": {"name": norm.name, "arguments": ""}
                             }]
                         },
                         "finish_reason": null
                     }]
                 });
+                harness.format_openai_sse_chunk(&mut head);
                 if write_sse_data(stream, &head.to_string()).is_err() {
                     return false;
                 }
-                let args = json!({
+                let mut args = json!({
                     "id": req_id,
                     "object": "chat.completion.chunk",
                     "created": created,
@@ -4268,12 +4410,13 @@ fn emit_openai_sse_chunks(
                         "delta": {
                             "tool_calls": [{
                                 "index": idx,
-                                "function": {"arguments": tc.arguments_json}
+                                "function": {"arguments": norm.arguments_json}
                             }]
                         },
                         "finish_reason": null
                     }]
                 });
+                harness.format_openai_sse_chunk(&mut args);
                 if write_sse_data(stream, &args.to_string()).is_err() {
                     return false;
                 }
@@ -4569,13 +4712,18 @@ fn handle_anthropic_count_tokens(stream: &mut TcpStream, body: &[u8], state: &Sh
         }
     };
     let allow_images = state.vision_config.is_some();
-    let (messages, raw_images) = match parse_anthropic_messages_with_images(&val, allow_images) {
+    let (mut messages, raw_images) = match parse_anthropic_messages_with_images(&val, allow_images) {
         Ok(m) => m,
         Err(e) => {
             anthropic_error(stream, 400, "Bad Request", "invalid_request_error", &e);
             return;
         }
     };
+    apply_harness_prepare(
+        state.harness.as_ref(),
+        &mut messages,
+        HarnessProtocol::AnthropicMessages,
+    );
     let stub_images: Vec<EncodedImage> = if let Some(vc) = state.vision_config.as_ref() {
         let mut stubs = Vec::with_capacity(raw_images.len());
         for raw in &raw_images {
@@ -4662,7 +4810,7 @@ impl AnthropicSseState {
         .is_ok()
     }
 
-    fn emit(&mut self, stream: &mut TcpStream, chunks: &[OutputChunk]) -> bool {
+    fn emit(&mut self, stream: &mut TcpStream, chunks: &[OutputChunk], harness: &dyn Harness) -> bool {
         for ch in chunks {
             match ch {
                 OutputChunk::Thinking(t) => {
@@ -4758,6 +4906,12 @@ impl AnthropicSseState {
                     let i = self.next_idx;
                     self.next_idx += 1;
                     self.saw_tool_use = true;
+                    let mut norm = HarnessToolCall {
+                        id: tc.id.clone(),
+                        name: tc.name.clone(),
+                        arguments_json: tc.arguments_json.clone(),
+                    };
+                    harness.normalize_tool_call(&mut norm, i + 1);
                     if write_anthropic_sse(
                         stream,
                         "content_block_start",
@@ -4766,8 +4920,8 @@ impl AnthropicSseState {
                             "index": i,
                             "content_block": {
                                 "type": "tool_use",
-                                "id": tc.id,
-                                "name": tc.name,
+                                "id": norm.id,
+                                "name": norm.name,
                                 "input": {}
                             }
                         }),
@@ -4784,7 +4938,7 @@ impl AnthropicSseState {
                             "index": i,
                             "delta": {
                                 "type": "input_json_delta",
-                                "partial_json": tc.arguments_json
+                                "partial_json": norm.arguments_json
                             }
                         }),
                     )
@@ -4817,13 +4971,18 @@ fn handle_anthropic_messages(stream: &mut TcpStream, body: &[u8], state: &Shared
         }
     };
     let allow_images = state.vision_config.is_some();
-    let (messages, raw_images) = match parse_anthropic_messages_with_images(&val, allow_images) {
+    let (mut messages, raw_images) = match parse_anthropic_messages_with_images(&val, allow_images) {
         Ok(m) => m,
         Err(e) => {
             anthropic_error(stream, 400, "Bad Request", "invalid_request_error", &e);
             return;
         }
     };
+    apply_harness_prepare(
+        state.harness.as_ref(),
+        &mut messages,
+        HarnessProtocol::AnthropicMessages,
+    );
     let encoded_images = match state.encode_images(raw_images) {
         Ok(imgs) => imgs,
         Err(e) => {
@@ -4947,7 +5106,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, body: &[u8], state: &Shared
                     if chunks.iter().any(|c| matches!(c, OutputChunk::Thinking(_))) {
                         saw_thinking = true;
                     }
-                    if !sse.emit(stream, &chunks) {
+                    if !sse.emit(stream, &chunks, state.harness.as_ref()) {
                         state.cancel(req_id);
                         return;
                     }
@@ -4968,7 +5127,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, body: &[u8], state: &Shared
             if chunks.iter().any(|c| matches!(c, OutputChunk::Thinking(_))) {
                 saw_thinking = true;
             }
-            if !sse.emit(stream, &chunks) {
+            if !sse.emit(stream, &chunks, state.harness.as_ref()) {
                 return;
             }
         }
@@ -5071,6 +5230,12 @@ fn handle_anthropic_messages(stream: &mut TcpStream, body: &[u8], state: &Shared
         let _ = parser.finish(&state.tokenizer, &mut chunks);
         collect_chunks(&chunks, &mut think_out, &mut text_out, &mut tool_calls);
     }
+    apply_harness_postprocess(
+        state.harness.as_ref(),
+        &mut think_out,
+        &mut text_out,
+        &mut tool_calls,
+    );
 
     let used_thinking = !think_out.is_empty();
     let mut content: Vec<Value> = Vec::new();

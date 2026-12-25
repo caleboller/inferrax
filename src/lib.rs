@@ -1,10 +1,13 @@
 //! Inference-only text decoders and resident MoE kernels for Apple Silicon.
 
 mod checkpoint;
+pub mod cli;
 mod decoder;
 pub mod dflash2;
 mod dspark;
 mod experts;
+pub mod harness;
+pub mod hf;
 mod inkling2;
 mod linear;
 mod prism;
@@ -14,6 +17,7 @@ pub mod ops;
 mod qwen;
 mod qwen35;
 mod qwen4;
+pub mod rax;
 pub mod scheduler;
 pub mod server;
 pub mod ui;

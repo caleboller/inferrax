@@ -987,6 +987,7 @@ impl Drop for TuiGuard {
 pub struct DashboardMeta {
     pub addr: String,
     pub model_name: String,
+    pub harness: String,
     pub template: String,
     pub thinking: String,
     pub weights_fmt: String,
@@ -1214,7 +1215,12 @@ impl DashboardState {
         let hdr_panel = render_hud_panel(
             st,
             &st.cyan_bold("NEURAL TELEMETRY DECK"),
-            &format!("{} {}", st.indigo(&meta.template), st.amber(&format!("◈{}", meta.thinking))),
+            &format!(
+                "{} {} {}",
+                st.magenta(&meta.harness),
+                st.indigo(&meta.template),
+                st.amber(&format!("◈{}", meta.thinking))
+            ),
             &[header_line1, header_line2],
             w,
         );
@@ -1632,24 +1638,30 @@ pub fn print_help(to_stderr: bool) {
         "  {} {} {}\n\n",
         st.white_bold("Usage:"),
         st.cyan_bold("inferrax"),
-        st.muted("<command> [options]")
+        st.muted("<command> [options]  |  inferrax --model <PATH|ORG/REPO> [serve options]")
     ));
 
     s.push_str(&section("SERVING & INTERACTIVE DECK"));
-    s.push_str(&row("serve", "<DIR> [options]", "Live Cyberpunk HUD + OpenAI/Anthropic HTTP/SSE server"));
-    s.push_str(&row("chat", "<DIR> [options]", "Interactive terminal chat with live speed charts & cache HUD"));
+    s.push_str(&row("serve", "--model <SPEC> [options]", "Live Cyberpunk HUD + OpenAI/Anthropic/Harness HTTP/SSE server"));
+    s.push_str(&row("chat", "--model <SPEC> [options]", "Interactive terminal chat with live speed charts & cache HUD"));
+    s.push('\n');
+
+    s.push_str(&section("RAX PACKING & HUGGING FACE HUB"));
+    s.push_str(&row("pack", "<SRC> --out <DST> [--quant]", "Pack SafeTensors/MLX/HF repo into zero-requant .rax checkpoint"));
+    s.push_str(&row("convert", "<SRC> --out <DST> [--quant]", "Alias for `pack` (single .rax file or sharded .rax directory)"));
+    s.push_str(&row("push", "<LOCAL> <ORG/REPO> [options]", "Create/update HF Hub repo and upload .rax/checkpoint via LFS"));
     s.push('\n');
 
     s.push_str(&section("GENERATION & BATCHING"));
-    s.push_str(&row("generate", "<DIR> <PROMPT> <N>", "Stream greedy text generation from a prompt"));
-    s.push_str(&row("decode", "<DIR> <IDS> <N>", "Run raw comma-separated token IDs"));
-    s.push_str(&row("batch", "<DIR> <N> <CC> <BUDGET> ...", "Continuous-batched generation across multiple prompts"));
+    s.push_str(&row("generate", "<MODEL> <PROMPT> <N>", "Stream greedy text generation from a prompt"));
+    s.push_str(&row("decode", "<MODEL> <IDS> <N>", "Run raw comma-separated token IDs"));
+    s.push_str(&row("batch", "<MODEL> <N> <CC> <BUDGET> ...", "Continuous-batched generation across multiple prompts"));
     s.push('\n');
 
     s.push_str(&section("BENCHMARKS & DIAGNOSTICS"));
-    s.push_str(&row("bench-decode", "<DIR> <PROMPT> <N>", "JSON decode latency, TTFT, and cache telemetry"));
-    s.push_str(&row("bench-batch", "<DIR> <N> <CC> <BUDGET> ...", "JSON batched + speculative throughput benchmark"));
-    s.push_str(&row("inspect", "<DIR> [FILTER]", "Inspect SafeTensors architecture & quantization bar chart"));
+    s.push_str(&row("bench-decode", "<MODEL> <PROMPT> <N>", "JSON decode latency, TTFT, and cache telemetry"));
+    s.push_str(&row("bench-batch", "<MODEL> <N> <CC> <BUDGET> ...", "JSON batched + speculative throughput benchmark"));
+    s.push_str(&row("inspect", "<PATH|FILE.rax|REPO> [--verify]", "Inspect .rax or SafeTensors layout, quantization & SHA-256"));
     s.push_str(&row("bench", "[--small]", "Microbenchmark verified resident Metal MoE block"));
     s.push('\n');
 
@@ -1657,12 +1669,17 @@ pub fn print_help(to_stderr: bool) {
     s.push_str(&format!(
         "    {} {}\n",
         st.magenta_bold("❯"),
-        st.white_bold("inferrax serve <MODEL_DIR> --quant mxfp4 --max-model-len 131072 --cc 4")
+        st.white_bold("inferrax serve --model erfanzar/Qwen4-rax --harness xerxes --cc 4 --max-model-len 131k --quant mxfp4")
     ));
     s.push_str(&format!(
         "    {} {}\n",
         st.magenta_bold("❯"),
-        st.white_bold("inferrax chat  <MODEL_DIR> --draft <DFLASH2_DIR> --thinking high")
+        st.white_bold("inferrax pack  ./model-dir --out ./model-mxfp4.rax --quant mxfp4")
+    ));
+    s.push_str(&format!(
+        "    {} {}\n",
+        st.magenta_bold("❯"),
+        st.white_bold("inferrax push  ./model-mxfp4.rax org/model-rax --private")
     ));
     s.push('\n');
     s.push_str(&format!(
@@ -1694,34 +1711,87 @@ pub fn print_subcommand_help(cmd: &str) {
                 "  {} {} {}\n\n",
                 st.white_bold("Usage:"),
                 st.cyan_bold("inferrax serve"),
-                st.muted("<MODEL_DIR> [options]")
+                st.muted("--model <PATH|FILE.rax|ORG/REPO> [options]  |  inferrax serve <MODEL_DIR> [options]")
             ));
-            s.push_str(&format!("  {} {}\n", st.magenta_bold("◢"), st.indigo_bold("NETWORK & MODEL")));
+            s.push_str(&format!("  {} {}\n", st.magenta_bold("◢"), st.indigo_bold("NETWORK, MODEL & HARNESS")));
+            s.push_str(&flag("--model <SPEC>", "Local dir, .rax file, or HF repo (org/repo[@rev][:subpath])"));
+            s.push_str(&flag("--harness <NAME>", "Serving harness: openai (default), xerxes, chat"));
             s.push_str(&flag("--host <HOST>", "Bind address (default: 127.0.0.1)"));
             s.push_str(&flag("--port <PORT>", "Listen port (default: 8080)"));
-            s.push_str(&flag("--model-name <NAME>", "Advertised model ID (default: directory name)"));
+            s.push_str(&flag("--model-name <NAME>", "Advertised model ID (default: repo or directory name)"));
             s.push_str(&flag("--quant, --model-format <FMT>", "Target weight format: native, nvfp4, mxfp4, int4-row, int8-row, mxfp8, nvfp8, int4, int8, fp16, bf16"));
-            s.push_str(&flag("--act-quant <MODE>", "Activation quant: auto (default), int8 (120T W8A8/90T W4A8), fp8, mxfp4, off"));
-            s.push_str(&flag("--max-model-len <N>", "Max context length (default: 32768 for Qwen4/Mistral5)"));
-            s.push_str(&flag("--concurrency, --cc <N>", "Max concurrent active requests (default: 8)"));
-            s.push_str(&flag("--token-budget <N>", "Scheduled positions per scheduler tick (default: 24576)"));
+            s.push_str(&flag("--act-quant <MODE>", "Activation quant: auto (default), int8, fp8, mxfp4, off"));
+            s.push_str(&flag("--max-model-len <N|32k|131k>", "Max context length (supports k/m suffixes, e.g. 32k=32768, 131k=131072)"));
+            s.push_str(&flag("--cc, --concurrency <N>", "Max concurrent active requests (default: 8)"));
+            s.push_str(&flag("--token-budget <N|24k>", "Scheduled positions per scheduler tick (default: 24576)"));
+            s.push_str(&flag("--revision <REV>", "Hugging Face branch, tag, or commit SHA override"));
+            s.push_str(&flag("--offline", "Use local Hugging Face cache only without network calls"));
             s.push_str(&flag("--plain, --no-tui", "Disable full-screen live chart HUD and print scrolling logs"));
             s.push('\n');
             s.push_str(&format!("  {} {}\n", st.magenta_bold("◢"), st.indigo_bold("SPECULATION & CACHES")));
-            s.push_str(&flag("--draft <PATH>", "DFlash2 draft directory or Inkling-2 mtp.safetensors file/dir"));
+            s.push_str(&flag("--draft <PATH|REPO>", "DFlash2 draft dir/repo or Inkling-2 mtp.safetensors"));
             s.push_str(&flag("--draft-format <FMT>", "Draft quant: mxfp4 (DFlash2) / mxfp8 (DSpark), int4, int8, bf16"));
             s.push_str(&flag("--draft-clip <auto|0..1>", "Adaptive Dinkelbach depth (auto) or fixed probability clip"));
             s.push_str(&flag("--lookahead <N>", "Max draft window (0..15)"));
-            s.push_str(&flag("--shared-cache-mib <MIB>", "Shared GPU weight cache budget (default: auto)"));
-            s.push_str(&flag("--expert-cache-mib <MIB>", "Bounded MoE expert cache budget (default: auto)"));
+            s.push_str(&flag("--shared-cache-mib <MIB|SIZE>", "Shared GPU weight cache budget (default: auto)"));
+            s.push_str(&flag("--expert-cap, --expert-cache-mib", "Bounded MoE expert cache budget (e.g. 16g or 8192)"));
             s.push_str(&flag("--kv-cache <fp16|int8|fp32>", "GQA KV cache precision (default: fp16; int8 halves KV RAM/BW)"));
             s.push_str(&flag("--prefix-cache-entries <N>", "Warm GPU prefix-cache slots (default: 4, 0 disables)"));
-            s.push_str(&flag("--thinking <LEVEL>", "Default reasoning effort: off, low, high, xhigh (default: high)"));
+            s.push_str(&flag("--effort, --thinking <LEVEL>", "Default reasoning effort: off, low, medium, high, xhigh"));
             s.push('\n');
             s.push_str(&format!("  {} {}\n", st.magenta_bold("◢"), st.indigo_bold("ENDPOINTS")));
             s.push_str("    OpenAI:     POST /v1/chat/completions • POST /v1/completions • GET /v1/models\n");
             s.push_str("    Anthropic:  POST /v1/messages • POST /v1/messages/count_tokens\n");
-            s.push_str("    Telemetry:  GET /health\n\n");
+            s.push_str("    Harness:    GET /v1/harness • GET /health\n\n");
+        }
+        "pack" | "convert" => {
+            s.push_str(&format!(
+                "  {} {} {}\n\n",
+                st.white_bold("Usage:"),
+                st.cyan_bold("inferrax pack"),
+                st.muted("<SRC_DIR|FILE.rax|ORG/REPO> --out <DST.rax|DIR> [options]")
+            ));
+            s.push_str(&format!("  {} {}\n", st.magenta_bold("◢"), st.indigo_bold("OPTIONS")));
+            s.push_str(&flag("--out, -o <PATH>", "Output .rax file (single self-contained) or directory (sharded + manifest.rax.json)"));
+            s.push_str(&flag("--quant <FMT>", "Pre-pack eligible 2D weights to quant format (mxfp4, mxfp8, nvfp4, int4, int8, bf16, fp16, native)"));
+            s.push_str(&flag("--quant-lm-head", "Also quantize lm_head under 4-bit target formats"));
+            s.push_str(&flag("--shard-size <SIZE>", "Max shard size for sharded output (e.g. 4g, 2048m; default: 4GiB)"));
+            s.push_str(&flag("--push <ORG/REPO>", "Immediately publish packed output to Hugging Face Hub"));
+            s.push_str(&flag("--private", "Create Hugging Face repo as private when using --push"));
+            s.push_str(&flag("--message <MSG>", "Commit summary when using --push"));
+            s.push_str(&flag("--revision <REV>", "Hugging Face source revision when packing from a repo"));
+            s.push_str(&flag("--offline", "Resolve HF source from local cache only"));
+            s.push('\n');
+        }
+        "push" => {
+            s.push_str(&format!(
+                "  {} {} {}\n\n",
+                st.white_bold("Usage:"),
+                st.cyan_bold("inferrax push"),
+                st.muted("<LOCAL_DIR_OR_RAX> <ORG/REPO> [options]")
+            ));
+            s.push_str(&format!("  {} {}\n", st.magenta_bold("◢"), st.indigo_bold("OPTIONS")));
+            s.push_str(&flag("--private", "Create repository as private if it does not yet exist"));
+            s.push_str(&flag("--quant <FMT>", "Pack source to .rax in <FMT> before uploading"));
+            s.push_str(&flag("--shard-size <SIZE>", "Max shard size when packing with --quant (default: 4GiB)"));
+            s.push_str(&flag("--quant-lm-head", "Also quantize lm_head when packing with 4-bit --quant"));
+            s.push_str(&flag("--message <MSG>", "Commit summary (default: Upload inferrax checkpoint)"));
+            s.push_str(&flag("--revision <BRANCH>", "Target branch on Hugging Face Hub (default: main)"));
+            s.push('\n');
+        }
+        "inspect" => {
+            s.push_str(&format!(
+                "  {} {} {}\n\n",
+                st.white_bold("Usage:"),
+                st.cyan_bold("inferrax inspect"),
+                st.muted("<DIR|FILE.rax|ORG/REPO> [FILTER] [--verify]")
+            ));
+            s.push_str(&format!("  {} {}\n", st.magenta_bold("◢"), st.indigo_bold("OPTIONS")));
+            s.push_str(&flag("--verify", "Verify SHA-256 header, payload, tensor, and asset checksums (.rax)"));
+            s.push_str(&flag("--filter <SUBSTR>", "Only print tensors whose name contains <SUBSTR>"));
+            s.push_str(&flag("--revision <REV>", "Hugging Face revision override"));
+            s.push_str(&flag("--offline", "Use local Hugging Face cache only"));
+            s.push('\n');
         }
         "chat" => {
             s.push_str(&format!(
@@ -1897,6 +1967,7 @@ mod tests {
         let meta = DashboardMeta {
             addr: "127.0.0.1:8085".into(),
             model_name: "Mistral-Large-5-95B-A7B".into(),
+            harness: "xerxes".into(),
             template: "mistral".into(),
             thinking: "high".into(),
             weights_fmt: "mxfp4".into(),

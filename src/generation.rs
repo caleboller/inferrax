@@ -2,15 +2,17 @@
 //! Model execution stays in the library.
 
 use inferrax::{
-    ActQuantMode, Checkpoint, DFlash2, QuantFormat, Server, ServerConfig, greedy_token,
+    ActQuantMode, Checkpoint, DFlash2, QuantFormat, Server, greedy_token,
+    cli::{ChatArgs, ServeArgs},
+    hf::{HfOptions, ModelSpec, ResolvedModel, parse_model_spec, resolve_hf_repo, resolve_model_spec},
+    rax,
     scheduler::{Scheduler, SchedulerOptions},
     server::{ChatDelta, ChatFormatter, ChatTurn},
     ui,
 };
 use serde_json::json;
-use std::ffi::OsString;
 use std::io::{self, BufRead, IsTerminal, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -57,23 +59,40 @@ fn install_sigint_bridge(shutdown: Arc<AtomicBool>) -> thread::JoinHandle<()> {
     })
 }
 
+pub(super) fn resolve_cli_model(
+    spec: &str,
+    revision: Option<&str>,
+    offline: bool,
+    preferred_quant: Option<QuantFormat>,
+) -> Result<ResolvedModel, String> {
+    let mut opts = HfOptions::default();
+    if offline {
+        opts.offline = true;
+    }
+    opts.preferred_quant = preferred_quant;
+    match parse_model_spec(spec)? {
+        ModelSpec::Local(_) => resolve_model_spec(spec, &opts),
+        ModelSpec::HuggingFace(mut repo) => {
+            if let Some(rev) = revision {
+                repo.revision = Some(rev.to_owned());
+            }
+            resolve_hf_repo(&repo, &opts)
+        }
+    }
+}
+
 fn tokenizer(dir: &Path) -> Result<Tokenizer, String> {
     let primary = dir.join("tokenizer.json");
     let compat = dir.join("tokenizer-compat").join("tokenizer.json");
-    let path = if primary.is_file() {
-        primary
+    let mut t = if primary.is_file() {
+        Tokenizer::from_file(&primary).map_err(|e| format!("{}: {e}", primary.display()))?
     } else if compat.is_file() {
-        compat
+        Tokenizer::from_file(&compat).map_err(|e| format!("{}: {e}", compat.display()))?
     } else {
-        return Err(format!(
-            "tokenizer.json: not found in {} (also checked tokenizer-compat/tokenizer.json; \
-             if this checkpoint only ships tiktoken.model, copy tokenizer-compat/tokenizer.json \
-             from the base model repo)",
-            dir.display()
-        ));
+        let bytes = rax::load_tokenizer_bytes(dir)?;
+        Tokenizer::from_bytes(&bytes)
+            .map_err(|e| format!("embedded tokenizer.json in {}: {e}", dir.display()))?
     };
-    let mut t = Tokenizer::from_file(&path)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
     t.with_padding(None);
     t.with_truncation(None)
         .map_err(|e| format!("disabling truncation: {e}"))?;
@@ -99,12 +118,9 @@ fn positive(name: &str, value: &str, max: usize) -> Result<usize, String> {
         .ok_or_else(|| format!("{name} must be between 1 and {max}"))
 }
 
-pub(super) fn run(cmd: &str, dir: &Path, args: &[OsString]) -> Result<(), String> {
-    let args = args
-        .iter()
-        .map(|arg| arg.to_str().ok_or("expected UTF-8 argument"))
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut args = args.as_slice();
+pub(super) fn run(cmd: &str, model_spec: &str, raw_args: &[String]) -> Result<(), String> {
+    let args_vec: Vec<&str> = raw_args.iter().map(String::as_str).collect();
+    let mut args = args_vec.as_slice();
     let is_batch = matches!(cmd, "batch" | "bench-batch");
     let (mut expert, mut shared, mut lookahead) = (None, None, None);
     let (mut draft_dir, mut draft_fmt, mut draft_clip): (
@@ -197,6 +213,13 @@ pub(super) fn run(cmd: &str, dir: &Path, args: &[OsString]) -> Result<(), String
         args = rest;
     }
     let start = Instant::now();
+    let resolved = resolve_cli_model(
+        model_spec,
+        None,
+        false,
+        target_quant.flatten(),
+    )?;
+    let dir = resolved.model_path.as_path();
     // SAFETY: all generation commands require completed, immutable checkpoints.
     let mut model = unsafe { Checkpoint::open(dir) }?;
     let (rec_shared, rec_expert) = inferrax::server::recommended_cache_budgets(&model);
@@ -486,114 +509,30 @@ fn batch(
     Ok(())
 }
 
-pub(super) fn serve(dir: &Path, raw_args: &[OsString]) -> Result<(), String> {
-    let args = raw_args
-        .iter()
-        .map(|arg| arg.to_str().ok_or("expected UTF-8 argument"))
-        .collect::<Result<Vec<_>, _>>()?;
-    if args.iter().any(|&a| a == "-h" || a == "--help") {
-        ui::print_subcommand_help("serve");
-        return Ok(());
-    }
-    let mut cfg = ServerConfig::new(dir.to_path_buf());
-    let mut plain_mode = false;
-    let mut draft_format_explicit = false;
-    let mut i = 0;
-    while i < args.len() {
-        let flag = args[i];
-        if matches!(flag, "--plain" | "--no-tui") {
-            plain_mode = true;
-            i += 1;
-            continue;
-        }
-        let val = *args
-            .get(i + 1)
-            .ok_or_else(|| format!("{flag} requires a value"))?;
-        match flag {
-            "--host" => cfg.host = val.to_owned(),
-            "--port" => {
-                cfg.port = val
-                    .parse()
-                    .map_err(|_| format!("invalid --port value: {val}"))?;
-            }
-            "--model-name" => cfg.model_name = val.to_owned(),
-            "--shared-cache-mib" => {
-                let mib: usize = val
-                    .parse()
-                    .map_err(|_| format!("invalid --shared-cache-mib: {val}"))?;
-                cfg.shared_cache_bytes = mib
-                    .checked_mul(1 << 20)
-                    .ok_or("invalid --shared-cache-mib size")?;
-            }
-            "--expert-cache-mib" => {
-                let mib: usize = val
-                    .parse()
-                    .map_err(|_| format!("invalid --expert-cache-mib: {val}"))?;
-                cfg.expert_cache_bytes = mib
-                    .checked_mul(1 << 20)
-                    .ok_or("invalid --expert-cache-mib size")?;
-            }
-            "--max-sequences" | "--concurrency" | "--cc" => {
-                cfg.max_sequences = positive(flag, val, 4096)?;
-            }
-            "--max-model-len" => {
-                cfg.max_model_len = Some(positive("--max-model-len", val, i32::MAX as usize - 1)?);
-            }
-            "--token-budget" => {
-                cfg.token_budget = positive("--token-budget", val, i32::MAX as usize)?
-            }
-            "--lookahead" => {
-                cfg.lookahead = val
-                    .parse()
-                    .map_err(|_| format!("invalid --lookahead: {val}"))?;
-            }
-            "--draft" => cfg.draft_dir = Some(PathBuf::from(val)),
-            "--draft-format" => {
-                cfg.draft_format = QuantFormat::parse(val)?;
-                draft_format_explicit = true;
-            }
-            "--draft-clip" => {
-                if val.eq_ignore_ascii_case("auto") {
-                    cfg.draft_clip = None;
-                } else {
-                    let v = val
-                        .parse::<f32>()
-                        .ok()
-                        .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
-                        .ok_or_else(|| format!("invalid --draft-clip: {val}"))?;
-                    cfg.draft_clip = Some(v);
-                }
-            }
-            "--thinking" => {
-                if !matches!(val, "off" | "low" | "high" | "xhigh") {
-                    return Err(format!(
-                        "invalid --thinking value: {val} (expected off, low, high, xhigh)"
-                    ));
-                }
-                cfg.default_thinking = val.to_owned();
-            }
-            "--prefix-cache-entries" => {
-                cfg.prefix_cache_entries = val
-                    .parse()
-                    .map_err(|_| format!("invalid --prefix-cache-entries: {val}"))?;
-            }
-            "--kv-cache" => {
-                cfg.kv_cache = inferrax::KvCacheMode::parse(val)?;
-            }
-            "--quant" | "--model-format" => {
-                if val.eq_ignore_ascii_case("native") || val.eq_ignore_ascii_case("auto") {
-                    cfg.target_quant = None;
-                } else {
-                    cfg.target_quant = Some(QuantFormat::parse(val)?);
-                }
-            }
-            "--act-quant" => {
-                cfg.act_quant = ActQuantMode::parse(val)?;
-            }
-            other => return Err(format!("unknown serve option: {other}")),
-        }
-        i += 2;
-    }
+pub(super) fn serve(args: ServeArgs) -> Result<(), String> {
+    let st = ui::Style::stderr();
+    eprint!("{}", ui::banner(st));
+
+    let resolved = resolve_cli_model(
+        &args.model,
+        args.revision.as_deref(),
+        args.offline,
+        args.target_quant,
+    )?;
+    let resolved_draft = if let Some(draft_spec) = &args.draft {
+        let rd = resolve_cli_model(draft_spec, None, args.offline, Some(args.draft_format))?;
+        Some(rd.model_path)
+    } else {
+        resolved.companion_draft.clone()
+    };
+
+    let mut cfg = args.into_server_config(
+        resolved.model_path.clone(),
+        resolved.display_name.clone(),
+        resolved_draft,
+    );
+    let plain_mode = args.plain_mode;
+    let draft_format_explicit = args.draft_format_explicit;
 
     if cfg.draft_dir.is_some() && !draft_format_explicit {
         // Inkling-2 DSpark prefers MXFP8 by default unless the caller chose another format.
@@ -604,18 +543,17 @@ pub(super) fn serve(dir: &Path, raw_args: &[OsString]) -> Result<(), String> {
             }
         }
     }
-    let st = ui::Style::stderr();
     let use_tui = st.tty && st.color && !plain_mode;
     cfg.log_requests = !use_tui;
-    eprint!("{}", ui::banner(st));
     let load_label = if cfg.draft_dir.is_some() {
         format!(
-            "Booting {} + DFlash2 ({})...",
+            "Booting {} [{}] + spec ({})...",
             cfg.model_name,
+            cfg.harness,
             cfg.draft_format.name()
         )
     } else {
-        format!("Booting {}...", cfg.model_name)
+        format!("Booting {} [{}]...", cfg.model_name, cfg.harness)
     };
     let spinner = ui::Spinner::start(load_label);
 
@@ -669,6 +607,7 @@ pub(super) fn serve(dir: &Path, raw_args: &[OsString]) -> Result<(), String> {
         let meta = ui::DashboardMeta {
             addr: addr.to_string(),
             model_name: cfg.model_name.clone(),
+            harness: server.harness_name().to_owned(),
             template: server.template_name().to_owned(),
             thinking: cfg.default_thinking.clone(),
             weights_fmt: cfg.target_quant.map_or("native", QuantFormat::name).to_owned(),
@@ -718,11 +657,13 @@ pub(super) fn serve(dir: &Path, raw_args: &[OsString]) -> Result<(), String> {
         guard.leave();
         r
     } else {
-        let card_lines = vec![
+        let mut card_lines = vec![
             format!(
-                "{}  {}   {} {}   {} {}",
+                "{}  {}   {} {}   {} {}   {} {}",
                 st.muted("Model:     "),
                 st.white_bold(&cfg.model_name),
+                st.muted("harness:"),
+                st.magenta_bold(server.harness_name()),
                 st.muted("template:"),
                 st.indigo(server.template_name()),
                 st.muted("thinking:"),
@@ -768,7 +709,7 @@ pub(super) fn serve(dir: &Path, raw_args: &[OsString]) -> Result<(), String> {
             format!(
                 "{}  {}",
                 st.muted("           "),
-                st.muted("/v1/chat/completions  •  /v1/completions  •  /v1/models")
+                st.muted("/v1/chat/completions  •  /v1/completions  •  /v1/models  •  /v1/harness")
             ),
             format!(
                 "{}  {}",
@@ -789,6 +730,13 @@ pub(super) fn serve(dir: &Path, raw_args: &[OsString]) -> Result<(), String> {
                 ))
             ),
         ];
+        if let Some(hint) = server.harness_hint() {
+            card_lines.push(format!(
+                "{}  {}",
+                st.magenta_bold("Harness:   "),
+                st.dim(&hint)
+            ));
+        }
         eprint!(
             "\n{}",
             ui::render_card(
@@ -859,117 +807,39 @@ pub(super) fn serve(dir: &Path, raw_args: &[OsString]) -> Result<(), String> {
     res
 }
 
-pub(super) fn chat(dir: &Path, raw_args: &[OsString]) -> Result<(), String> {
-    let args = raw_args
-        .iter()
-        .map(|arg| arg.to_str().ok_or("expected UTF-8 argument"))
-        .collect::<Result<Vec<_>, _>>()?;
-    if args.iter().any(|&a| a == "-h" || a == "--help") {
-        ui::print_subcommand_help("chat");
-        return Ok(());
-    }
-
-    let mut shared_bytes: usize = 2048 << 20;
-    let mut expert_bytes: usize = inferrax::server::default_expert_cache_bytes();
-    let mut kv_cache = inferrax::KvCacheMode::Fp16;
-    let mut max_model_len: Option<usize> = None;
-    let mut max_tokens: usize = 2048;
-    let mut lookahead: usize = 0;
-    let mut draft_dir: Option<PathBuf> = None;
-    let mut draft_format = QuantFormat::MxFp4;
-    let mut draft_format_explicit = false;
-    let mut draft_clip: Option<f32> = None;
-    let mut thinking = "high".to_owned();
-    let mut system_prompt: Option<String> = None;
-    let mut target_quant: Option<QuantFormat> = None;
-    let mut act_quant = ActQuantMode::Auto;
-
-    let mut i = 0;
-    while i < args.len() {
-        let flag = args[i];
-        let val = *args
-            .get(i + 1)
-            .ok_or_else(|| format!("{flag} requires a value"))?;
-        match flag {
-            "--shared-cache-mib" => {
-                let mib: usize = val
-                    .parse()
-                    .map_err(|_| format!("invalid --shared-cache-mib: {val}"))?;
-                shared_bytes = mib
-                    .checked_mul(1 << 20)
-                    .ok_or("invalid --shared-cache-mib size")?;
-            }
-            "--expert-cache-mib" => {
-                let mib: usize = val
-                    .parse()
-                    .map_err(|_| format!("invalid --expert-cache-mib: {val}"))?;
-                expert_bytes = mib
-                    .checked_mul(1 << 20)
-                    .ok_or("invalid --expert-cache-mib size")?;
-            }
-            "--max-model-len" => {
-                max_model_len = Some(positive("--max-model-len", val, i32::MAX as usize - 1)?);
-            }
-            "--max-tokens" => {
-                max_tokens = positive("--max-tokens", val, 65536)?;
-            }
-            "--lookahead" => {
-                lookahead = val
-                    .parse()
-                    .map_err(|_| format!("invalid --lookahead: {val}"))?;
-            }
-            "--draft" => draft_dir = Some(PathBuf::from(val)),
-            "--draft-format" => {
-                draft_format = QuantFormat::parse(val)?;
-                draft_format_explicit = true;
-            }
-            "--draft-clip" => {
-                if val.eq_ignore_ascii_case("auto") {
-                    draft_clip = None;
-                } else {
-                    let v = val
-                        .parse::<f32>()
-                        .ok()
-                        .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
-                        .ok_or_else(|| format!("invalid --draft-clip: {val}"))?;
-                    draft_clip = Some(v);
-                }
-            }
-            "--thinking" => {
-                if !matches!(val, "off" | "low" | "high" | "xhigh") {
-                    return Err(format!(
-                        "invalid --thinking value: {val} (expected off, low, high, xhigh)"
-                    ));
-                }
-                thinking = val.to_owned();
-            }
-            "--system" => system_prompt = Some(val.to_owned()),
-            "--kv-cache" => {
-                kv_cache = inferrax::KvCacheMode::parse(val)?;
-            }
-            "--quant" | "--model-format" => {
-                if val.eq_ignore_ascii_case("native") || val.eq_ignore_ascii_case("auto") {
-                    target_quant = None;
-                } else {
-                    target_quant = Some(QuantFormat::parse(val)?);
-                }
-            }
-            "--act-quant" => {
-                act_quant = ActQuantMode::parse(val)?;
-            }
-            other => return Err(format!("unknown chat option: {other}")),
-        }
-        i += 2;
-    }
-
-    let model_name = dir
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("model")
-        .to_owned();
+pub(super) fn chat(args: ChatArgs) -> Result<(), String> {
     let st = ui::Style::stderr();
     let out_st = ui::Style::stdout();
     eprint!("{}", ui::banner(st));
+
+    let resolved = resolve_cli_model(
+        &args.model,
+        args.revision.as_deref(),
+        args.offline,
+        args.target_quant,
+    )?;
+    let dir = resolved.model_path.as_path();
+    let draft_dir = if let Some(dspec) = &args.draft {
+        let rd = resolve_cli_model(dspec, None, args.offline, Some(args.draft_format))?;
+        Some(rd.model_path)
+    } else {
+        resolved.companion_draft.clone()
+    };
+
+    let shared_bytes = args.shared_cache_bytes;
+    let expert_bytes = args.expert_cache_bytes;
+    let kv_cache = args.kv_cache;
+    let max_model_len = args.max_model_len;
+    let max_tokens = args.max_tokens;
+    let lookahead = args.lookahead;
+    let draft_format = args.draft_format;
+    let draft_format_explicit = args.draft_format_explicit;
+    let draft_clip = args.draft_clip;
+    let mut thinking = args.thinking;
+    let system_prompt = args.system_prompt;
+    let target_quant = args.target_quant;
+    let act_quant = args.act_quant;
+    let model_name = resolved.display_name;
     let spinner = ui::Spinner::start(if draft_dir.is_some() {
         format!("Loading {model_name} + DFlash2 ({})...", draft_format.name())
     } else {

@@ -29,6 +29,7 @@ struct Entry {
     range: Range<usize>,
     dtype: Dtype,
     shape: Vec<usize>,
+    rax_quant: Option<crate::rax::RaxQuantMeta>,
     affine: OnceCell<Box<AffineLayout>>,
     native_quant: OnceCell<Box<NativeQuantLayout>>,
     packed: OnceCell<Packed>,
@@ -111,6 +112,8 @@ pub struct Checkpoint {
     dspark_model: RefCell<Option<Rc<crate::dspark::DsparkModel>>>,
     prism: Option<Prism>,
     gpu: OnceCell<Linear>,
+    is_rax: bool,
+    rax_default_quant: Option<String>,
 }
 
 fn json(path: &Path) -> Result<Value, String> {
@@ -195,6 +198,9 @@ impl Checkpoint {
     /// SafeTensors files during this call or until the checkpoint is dropped.
     /// A private file mapping does not give a snapshot of the underlying files.
     pub unsafe fn open(dir: &Path) -> Result<Self, String> {
+        if crate::rax::is_rax_path(dir) {
+            return unsafe { Self::open_rax(dir) };
+        }
         let config = json(&dir.join("config.json"))?;
         let index = dir.join("model.safetensors.index.json");
         let mut files = BTreeSet::new();
@@ -244,7 +250,8 @@ impl Checkpoint {
                 let start = data.as_ptr() as usize - mmap.as_ptr() as usize;
                 let entry = Entry {
                     shard: shards.len(), range: start..start + data.len(),
-                    dtype: tensor.dtype(), shape: tensor.shape().to_vec(), packed: OnceCell::new(),
+                    dtype: tensor.dtype(), shape: tensor.shape().to_vec(), rax_quant: None,
+                    packed: OnceCell::new(),
                     quant_meta: OnceCell::new(), native_quant: OnceCell::new(),
                     affine: OnceCell::new(), decoded: OnceCell::new(),
                 };
@@ -289,7 +296,99 @@ impl Checkpoint {
             shards, sources, prefetched_pages: RefCell::new(Vec::new()), experts: None, prism, gpu: OnceCell::new(),
             shared_budget: 0, shared_used: Cell::new(0),
             shared_id: NEXT_SHARED_ID.fetch_add(1, Ordering::Relaxed), shared_generation: 0,
-            kv_cache: KvCacheMode::Fp32, target_quant: None, quant_lm_head: false, act_quant: ActQuantMode::Auto })
+            kv_cache: KvCacheMode::Fp32, target_quant: None, quant_lm_head: false, act_quant: ActQuantMode::Auto,
+            is_rax: false, rax_default_quant: None })
+    }
+
+    unsafe fn open_rax(path: &Path) -> Result<Self, String> {
+        // SAFETY: caller upholds immutability contract on mapped .rax shards.
+        let reader = unsafe { crate::rax::RaxReader::open(path) }?;
+        let parts = reader.into_checkpoint_parts()?;
+        let config = parts.config;
+        let gen_cfg = parts.generation_config;
+        let dir = parts.dir;
+        let eos = [&gen_cfg, &config, &config["text_config"]]
+            .into_iter()
+            .find_map(|v| v.get("eos_token_id").filter(|item| !item.is_null()));
+        let eos = match eos {
+            Some(Value::Array(ids)) => ids.as_slice(),
+            Some(id) => std::slice::from_ref(id),
+            None => &[],
+        }
+        .iter()
+        .map(|v| {
+            v.as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or("invalid eos_token_id")
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+        let mut entries = Vec::with_capacity(parts.entries.len());
+        let mut entry_index = HashMap::with_capacity(parts.entries.len());
+        let mut entry_names = Vec::with_capacity(parts.entries.len());
+        for e in parts.entries {
+            let idx = entries.len();
+            if entry_index.insert(e.name.clone(), idx).is_some() {
+                return Err(format!("duplicate tensor {}", e.name));
+            }
+            entry_names.push(e.name);
+            entries.push(Entry {
+                shard: e.shard,
+                range: e.range,
+                dtype: e.dtype,
+                shape: e.shape,
+                rax_quant: e.rax_quant,
+                affine: OnceCell::new(),
+                native_quant: OnceCell::new(),
+                packed: OnceCell::new(),
+                quant_meta: OnceCell::new(),
+                decoded: OnceCell::new(),
+            });
+        }
+        if entries.is_empty() {
+            return Err("empty .rax checkpoint".into());
+        }
+        let prism = (config["model_type"] == "prism_hadamard_qwen35")
+            .then(|| Prism::load(&dir))
+            .transpose()?;
+        let auto_mtp = config
+            .get("mtp_config")
+            .is_some_and(Value::is_object)
+            .then(|| crate::dspark::resolve_mtp_file(&dir))
+            .flatten();
+        Ok(Self {
+            dir,
+            config,
+            eos,
+            entries,
+            entry_index,
+            entry_names,
+            aux_buffers: RefCell::new(HashMap::new()),
+            qwen4_template: RefCell::new(None),
+            mtp_path: auto_mtp,
+            dspark_format: QuantFormat::MxFp8,
+            dspark_model: RefCell::new(None),
+            mmap_metal: RefCell::new(HashMap::new()),
+            shards: parts.shards,
+            sources: parts.sources,
+            prefetched_pages: RefCell::new(Vec::new()),
+            experts: None,
+            prism,
+            gpu: OnceCell::new(),
+            shared_budget: 0,
+            shared_used: Cell::new(0),
+            shared_id: NEXT_SHARED_ID.fetch_add(1, Ordering::Relaxed),
+            shared_generation: 0,
+            kv_cache: KvCacheMode::Fp32,
+            target_quant: None,
+            quant_lm_head: false,
+            act_quant: ActQuantMode::Auto,
+            is_rax: true,
+            rax_default_quant: parts.default_quant,
+        })
+    }
+
+    pub fn is_rax(&self) -> bool {
+        self.is_rax
     }
 
     /// Configure GQA / attention KV cache precision (`Fp32`, `Fp16`, or `Int8`).
@@ -524,11 +623,18 @@ impl Checkpoint {
 
     pub fn summary(&self) -> String {
         let cfg = self.text();
-        format!("model_type={} text={} layers={} width={} shards={} tensors={} bits={} group={}",
+        let mut s = format!("model_type={} text={} layers={} width={} shards={} tensors={} bits={} group={}",
             self.config["model_type"].as_str().unwrap_or("unknown"),
             cfg["model_type"].as_str().unwrap_or("unknown"), cfg["num_hidden_layers"],
             cfg["hidden_size"], self.shards.len(), self.entries.len(),
-            self.config["quantization"]["bits"], self.config["quantization"]["group_size"])
+            self.config["quantization"]["bits"], self.config["quantization"]["group_size"]);
+        if self.is_rax {
+            s.push_str(" format=rax");
+            if let Some(q) = &self.rax_default_quant {
+                s.push_str(&format!(" quant={q}"));
+            }
+        }
+        s
     }
 
     pub fn tensors(&self) -> impl Iterator<Item = (&str, Dtype, &[usize])> {
@@ -571,6 +677,19 @@ impl Checkpoint {
     pub(crate) fn raw_tensor(&self, name: &str) -> Result<(Dtype, &[usize], &[u8]), String> {
         let t = self.entry(name)?;
         Ok((t.dtype, &t.shape, self.data(t)))
+    }
+
+    pub(crate) fn inspect_matrix(&self, base: &str) -> Result<Matrix<'_>, String> {
+        self.matrix(base, None).map(|(_, m)| m)
+    }
+
+    pub(crate) fn existing_rax_quant_matrix(&self, name: &str) -> Result<Option<QuantMatrix>, String> {
+        let t = self.entry(name)?;
+        let Some(rq) = t.rax_quant else {
+            return Ok(None);
+        };
+        QuantMatrix::from_packed_bytes(rq.format, rq.rows, rq.cols, self.data(t), rq.tensor_scale)
+            .map(Some)
     }
 
     pub(crate) fn values(&self, name: &str) -> Result<Vec<f32>, String> {
@@ -738,6 +857,12 @@ impl Checkpoint {
             quant: None,
             native_quant: None,
         };
+        if let Some(rq) = t.rax_quant {
+            matrix.rows = rq.rows;
+            matrix.width = rq.cols;
+            matrix.quant = Some((rq.format, rq.tensor_scale));
+            return Ok(matrix);
+        }
         if matches!(t.dtype, Dtype::F16 | Dtype::BF16 | Dtype::F32) {
             return Ok(matrix);
         }
@@ -906,6 +1031,25 @@ impl Checkpoint {
             return Err(format!("row {row} outside {base} ({} rows)", m.rows));
         }
         let start = dst.len();
+        if let Some((fmt, tensor_scale)) = m.quant {
+            QuantMatrix::dequantize_row_from_packed(
+                fmt,
+                m.rows,
+                m.width,
+                m.data,
+                tensor_scale,
+                row,
+                dst,
+            )?;
+            let slice = &mut dst[start..];
+            if let Some(prism) = &self.prism {
+                prism.embedding(&format!("{base}.weight"), slice)?;
+            }
+            if !slice.iter().all(|v| v.is_finite()) {
+                return Err(format!("non-finite embedding row {row} in {base}"));
+            }
+            return Ok(slice.len());
+        }
         let bytes = row_bytes(m.data, m.rows, row);
         if let Some(q) = m.affine {
             if q.bits == 4 && q.group == 64 && q.dtype == Dtype::BF16 && m.width.is_multiple_of(64) {
@@ -1087,6 +1231,42 @@ impl Checkpoint {
     fn projection_matrix_entry<'a>(&'a self, entry: &'a Entry, mut matrix: Matrix<'a>, base: &str, expert: Option<usize>)
         -> Result<Matrix<'a>, String>
     {
+        // 0) Pre-packed `.rax` QuantMatrix payload: direct zero-requant Metal buffer upload.
+        if let Some(rq) = entry.rax_quant {
+            if entry.packed.get().is_none() {
+                let (fmt, tensor_scale, owned_bytes);
+                let upload_slice: &[u8] = if let Some(override_fmt) = self.target_quant.filter(|&tq| tq != rq.format) {
+                    let qm = QuantMatrix::from_packed_bytes(
+                        rq.format,
+                        rq.rows,
+                        rq.cols,
+                        matrix.data,
+                        rq.tensor_scale,
+                    )?;
+                    let deq = qm.dequantize_f32();
+                    let req = QuantMatrix::from_f32(override_fmt, rq.rows, rq.cols, &deq)?;
+                    fmt = override_fmt;
+                    tensor_scale = req.tensor_scale();
+                    owned_bytes = req.into_bytes();
+                    &owned_bytes
+                } else {
+                    fmt = rq.format;
+                    tensor_scale = rq.tensor_scale;
+                    matrix.data
+                };
+                if let Some(buffer) = self.gpu()?.upload_quant_packed(upload_slice, fmt, tensor_scale) {
+                    let bytes = buffer.bytes;
+                    entry.packed.set(buffer).map_err(|_| "duplicate .rax projection")?;
+                    let _ = entry.quant_meta.set((fmt, tensor_scale));
+                    if self.shared_budget > 0 {
+                        self.shared_used.set(self.shared_used.get().saturating_add(bytes));
+                    }
+                }
+            }
+            matrix.packed = entry.packed.get();
+            matrix.quant = entry.quant_meta.get().copied().or(matrix.quant);
+            return Ok(matrix);
+        }
         if self.shared_budget == 0 || expert.is_some() || base.contains(".experts.") {
             return Ok(matrix);
         }
