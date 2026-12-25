@@ -11,7 +11,8 @@
 mod lookahead;
 
 use crate::{Checkpoint, DFlash2, Decoder, dflash2, qwen4::Qwen4, vision::{ImageSpanKey, PromptMultimodal}};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::Rc;
 use std::sync::Arc;
 use surgecore::{
     engine::{
@@ -42,7 +43,7 @@ struct Sequence<'a> {
     fed_tokens: Vec<u32>,
     image_keys: Vec<ImageSpanKey>,
     multimodal: Option<Arc<PromptMultimodal>>,
-    snapshots: Vec<crate::decoder::PromptSnapshot>,
+    snapshots: Vec<Rc<crate::decoder::PromptSnapshot>>,
     pending_checkpoints: Vec<usize>,
     resume_drafting: usize,
     mtp_acc_ewma: f32,
@@ -53,7 +54,7 @@ struct PrefixEntry<'a> {
     image_keys: Vec<ImageSpanKey>,
     decoder: Decoder<'a>,
     dflash: Option<dflash2::Session>,
-    snapshots: Vec<crate::decoder::PromptSnapshot>,
+    snapshots: Vec<Rc<crate::decoder::PromptSnapshot>>,
 }
 
 fn multimodal_lcp(
@@ -361,7 +362,7 @@ impl<'a> Scheduler<'a> {
             return Err(format!("token {token} outside vocabulary of size {}", self.vocab));
         }
         let max_tokens = i64::try_from(max_new).map_err(|_| "max_new exceeds i64::MAX")?;
-        let mut matched: Option<(PrefixEntry<'a>, bool)> = None;
+        let mut matched: Option<(PrefixEntry<'a>, bool, bool)> = None;
         let mut best_miss_lcp = 0usize;
         let mut best_miss_len = 0usize;
         let mut best_miss_entry_idx: Option<usize> = None;
@@ -407,7 +408,42 @@ impl<'a> Scheduler<'a> {
                 }
             }
             if let Some((idx, _, rewind_snap)) = best {
-                if let Some(mut entry) = self.prefix_cache.remove(idx) {
+                // Prefer non-destructive cloning so concurrent subagents sharing a system/tools/repo
+                // prefix all hit the cache instead of evicting one another. Fall back to destructive
+                // pop when a backend doesn't support cloning or when DFlash needs its live session.
+                let can_clone = self.dflash.is_none() || rewind_snap.is_some();
+                let cloned = if can_clone {
+                    let entry = &self.prefix_cache[idx];
+                    let snap_ref = rewind_snap.map(|sidx| entry.snapshots[sidx].as_ref());
+                    entry.decoder.clone_prefix(snap_ref).map(|decoder| {
+                        let target_pos = rewind_snap.map_or(entry.tokens.len(), |sidx| entry.snapshots[sidx].pos());
+                        let tokens = entry.tokens[..target_pos].to_vec();
+                        let image_keys = entry.image_keys.iter()
+                            .filter(|k| k.start + k.n_tokens <= target_pos)
+                            .cloned()
+                            .collect();
+                        let snapshots = entry.snapshots.iter()
+                            .filter(|s| s.pos() <= target_pos)
+                            .cloned()
+                            .collect();
+                        let dflash = self.dflash.and_then(|df| {
+                            df.session().ok().map(|mut s| {
+                                s.skip_context(target_pos);
+                                s
+                            })
+                        });
+                        PrefixEntry { tokens, image_keys, decoder, dflash, snapshots }
+                    })
+                } else {
+                    None
+                };
+                if let Some(cloned_entry) = cloned {
+                    // Touch the shared cached entry in LRU order without removing it.
+                    if let Some(touched) = self.prefix_cache.remove(idx) {
+                        self.prefix_cache.push_back(touched);
+                    }
+                    matched = Some((cloned_entry, rewind_snap.is_some(), true));
+                } else if let Some(mut entry) = self.prefix_cache.remove(idx) {
                     if let Some(sidx) = rewind_snap {
                         let snap_pos = entry.snapshots[sidx].pos();
                         let ok = entry.decoder.restore_prompt_snapshot(&entry.snapshots[sidx]);
@@ -421,17 +457,17 @@ impl<'a> Scheduler<'a> {
                                     s
                                 });
                             }
-                            matched = Some((entry, true));
+                            matched = Some((entry, true, false));
                         } else {
                             self.prefix_cache.push_back(entry);
                         }
                     } else {
-                        matched = Some((entry, false));
+                        matched = Some((entry, false, false));
                     }
                 }
             }
         }
-        let cached_len = matched.as_ref().map_or(0, |(e, _)| e.tokens.len());
+        let cached_len = matched.as_ref().map_or(0, |(e, _, _)| e.tokens.len());
         if std::env::var_os("EMLX_CACHE_DEBUG").is_some() {
             if cached_len == 0 && best_miss_len > 0 {
                 if let Some(idx) = best_miss_entry_idx {
@@ -447,7 +483,7 @@ impl<'a> Scheduler<'a> {
                         &tokens[lo..hi_t]
                     );
                 }
-            } else if let Some((e, true)) = &matched {
+            } else if let Some((e, true, _)) = &matched {
                 eprintln!(
                     "EMLX_CACHE_DEBUG rollback id={id} restored={} lcp={best_miss_lcp}/{best_miss_len} new_len={} kept_snaps={:?}",
                     e.tokens.len(),
@@ -473,15 +509,17 @@ impl<'a> Scheduler<'a> {
         }]) {
             Ok(h) => h,
             Err(e) => {
-                if let Some((entry, _)) = matched {
-                    self.prefix_cache.push_back(entry);
+                if let Some((entry, _, was_cloned)) = matched {
+                    if !was_cloned {
+                        self.prefix_cache.push_back(entry);
+                    }
                 }
                 return Err(e.to_string());
             }
         };
         let handle = handles[0];
         let (decoder, mut dflash, fed_tokens, snapshots) = match matched {
-            Some((entry, _)) => {
+            Some((entry, _, _)) => {
                 self.prefix_hits += 1;
                 self.prefix_tokens_read += entry.tokens.len();
                 (Some(entry.decoder), entry.dflash, entry.tokens, entry.snapshots)
@@ -541,9 +579,16 @@ impl<'a> Scheduler<'a> {
         let retained_keys: Vec<ImageSpanKey> = seq.image_keys.into_iter()
             .filter(|k| k.start + k.n_tokens <= seq.computed)
             .collect();
-        if let Some(pos) = self.prefix_cache.iter().position(|e| e.tokens == seq.fed_tokens && e.image_keys == retained_keys) {
-            self.prefix_cache.remove(pos);
-        }
+        self.prefix_cache.retain(|e| {
+            if e.tokens == seq.fed_tokens && e.image_keys == retained_keys {
+                return false;
+            }
+            let extends = e.tokens.len() < seq.fed_tokens.len()
+                && seq.fed_tokens.starts_with(&e.tokens)
+                && retained_keys.iter().filter(|k| k.start + k.n_tokens <= e.tokens.len()).eq(e.image_keys.iter())
+                && e.snapshots.iter().all(|es| seq.snapshots.iter().any(|ss| ss.pos() == es.pos()));
+            !extends
+        });
         while self.prefix_cache.len() >= self.prefix_cache_cap {
             self.prefix_cache.pop_front();
         }
@@ -554,15 +599,23 @@ impl<'a> Scheduler<'a> {
             dflash: seq.dflash,
             snapshots: seq.snapshots,
         });
-        // Bound total rolling snapshots across the prefix cache (<= 12 total -> ~380 MiB max
-        // on Mistral 5 GDP) by keeping snapshots on the 2 most recent entries first.
-        let mut budget = 12usize;
+        // Bound total unique rolling snapshots across the prefix cache (<= 12 unique -> ~380 MiB
+        // max on Mistral 5 GDP); shared Rc snapshots inherited across subagents cost 0 extra bytes.
+        let mut seen_snaps: HashSet<*const crate::decoder::PromptSnapshot> = HashSet::new();
         for (rev_idx, e) in self.prefix_cache.iter_mut().rev().enumerate() {
-            if rev_idx >= 2 || budget == 0 {
-                e.snapshots.clear();
+            if rev_idx >= 2 {
+                e.snapshots.retain(|s| seen_snaps.contains(&Rc::as_ptr(s)));
             } else {
-                trim_entry_snapshots(&mut e.snapshots, budget.min(6));
-                budget = budget.saturating_sub(e.snapshots.len());
+                trim_entry_snapshots(&mut e.snapshots, 6);
+                let mut kept = Vec::with_capacity(e.snapshots.len());
+                for s in e.snapshots.drain(..) {
+                    let p = Rc::as_ptr(&s);
+                    if seen_snaps.contains(&p) || seen_snaps.len() < 12 {
+                        seen_snaps.insert(p);
+                        kept.push(s);
+                    }
+                }
+                e.snapshots = kept;
             }
         }
     }
@@ -773,7 +826,7 @@ impl<'a> Scheduler<'a> {
                             if !verify {
                                 if !mid_snaps.is_empty() && i == first {
                                     for s in mid_snaps.drain(..) {
-                                        push_snapshot(&mut sequence.snapshots, s);
+                                        push_snapshot(&mut sequence.snapshots, Rc::new(s));
                                     }
                                 }
                                 sequence.pending_checkpoints.retain(|&cp| cp > sequence.computed);
@@ -783,7 +836,7 @@ impl<'a> Scheduler<'a> {
                                     && !sequence.snapshots.iter().any(|s| s.pos() == sequence.computed)
                                 {
                                     if let Some(s) = decoder.snapshot_prompt() {
-                                        push_snapshot(&mut sequence.snapshots, s);
+                                        push_snapshot(&mut sequence.snapshots, Rc::new(s));
                                     }
                                 }
                                 trim_entry_snapshots(&mut sequence.snapshots, 6);
@@ -1051,7 +1104,7 @@ impl<'a> Scheduler<'a> {
     }
 }
 
-fn push_snapshot(snaps: &mut Vec<crate::decoder::PromptSnapshot>, snap: crate::decoder::PromptSnapshot) {
+fn push_snapshot(snaps: &mut Vec<Rc<crate::decoder::PromptSnapshot>>, snap: Rc<crate::decoder::PromptSnapshot>) {
     let pos = snap.pos();
     if let Some(existing) = snaps.iter_mut().find(|s| s.pos() == pos) {
         *existing = snap;
@@ -1061,7 +1114,7 @@ fn push_snapshot(snaps: &mut Vec<crate::decoder::PromptSnapshot>, snap: crate::d
     snaps.sort_by_key(|s| s.pos());
 }
 
-fn trim_entry_snapshots(snaps: &mut Vec<crate::decoder::PromptSnapshot>, max_keep: usize) {
+fn trim_entry_snapshots(snaps: &mut Vec<Rc<crate::decoder::PromptSnapshot>>, max_keep: usize) {
     if max_keep == 0 {
         snaps.clear();
         return;

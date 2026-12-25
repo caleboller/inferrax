@@ -168,6 +168,33 @@ impl Decoder<'_> {
         ok
     }
 
+    /// Non-destructively clone this decoder's prefix state (either at its current position or
+    /// rewound to `snap`) into a fresh independent decoder so concurrent requests sharing a
+    /// prefix can all hit the prefix cache without evicting one another.
+    pub(crate) fn clone_prefix(&self, snap: Option<&PromptSnapshot>) -> Option<Self> {
+        let cur_pos = self.position?;
+        let target_pos = snap.map_or(cur_pos, PromptSnapshot::pos);
+        let state = match (&self.state, snap) {
+            (State::Mistral5(s), None) => State::Mistral5(s.clone_prefix(self.checkpoint, cur_pos, None)?),
+            (State::Mistral5(s), Some(PromptSnapshot::Mistral5(ms))) => {
+                State::Mistral5(s.clone_prefix(self.checkpoint, cur_pos, Some(ms))?)
+            }
+            (State::Qwen35(s), None) => State::Qwen35(s.clone_prefix(self.checkpoint, cur_pos, None)?),
+            (State::Qwen35(s), Some(PromptSnapshot::Qwen35(qs))) => {
+                State::Qwen35(s.clone_prefix(self.checkpoint, cur_pos, Some(qs))?)
+            }
+            _ => return None,
+        };
+        Some(Self {
+            checkpoint: self.checkpoint,
+            state,
+            vocab: self.vocab,
+            position: Some(target_pos),
+            limit: self.limit,
+            multimodal: None,
+        })
+    }
+
     /// Advance the recurrent, convolution and KV caches by one token. The result
     /// contains a finite logit for each vocabulary entry, before sampling.
     pub fn step(&mut self, token: u32) -> Result<Vec<f32>, String> {

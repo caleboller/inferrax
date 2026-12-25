@@ -660,6 +660,25 @@ impl Qwen35 {
         true
     }
 
+    pub(crate) fn clone_prefix(
+        &self,
+        c: &Checkpoint,
+        pos: usize,
+        snap: Option<&Qwen35PromptSnap>,
+    ) -> Option<Self> {
+        if self.gpu.is_some() {
+            return None;
+        }
+        let mut dst = Self::new(c).ok()?;
+        let ok = if let Some(qs) = snap {
+            dst.restore_prompt_snapshot(c, qs)
+        } else {
+            let full = self.snapshot_prompt(c, pos)?;
+            dst.restore_prompt_snapshot(c, &full)
+        };
+        ok.then_some(dst)
+    }
+
     pub(crate) fn forward_chunk(
         &mut self,
         c: &Checkpoint,

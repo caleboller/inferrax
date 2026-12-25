@@ -469,3 +469,58 @@ fn scheduler_multi_checkpoint_rollback_preserves_earlier_snapshots_and_cancel_ca
     assert!(l6.miss_cached_len >= 5);
     let _ = drain(&mut s);
 }
+
+#[test]
+fn scheduler_concurrent_shared_prefix_clones_all_hit_and_match_fresh() {
+    let f = Fixture::new(64, &[], false);
+    let c = f.open();
+    let mut s = Scheduler::new(&c, 4, 32).unwrap();
+    s.set_prefix_cache_capacity(4);
+
+    // Seed cache with a shared 4-token system+tools prefix [0, 1, 0, 1].
+    let seed_prompt = vec![0, 1, 0, 1, 0, 0];
+    let l0 = s.submit_with_checkpoints("seed", seed_prompt, 2, &[4]).unwrap();
+    assert_eq!(l0.cached_tokens, 0);
+    let _ = drain(&mut s);
+    assert_eq!(s.prefix_cache_stats().entries, 1);
+
+    // Submit 4 concurrent subagents sharing [0, 1, 0, 1] with distinct suffixes before ticking.
+    let prompts = [
+        vec![0, 1, 0, 1, 1, 0],
+        vec![0, 1, 0, 1, 0, 1],
+        vec![0, 1, 0, 1, 1, 1],
+        vec![0, 1, 0, 1, 0, 1, 0],
+    ];
+    let mut expected = Vec::new();
+    for (idx, p) in prompts.iter().enumerate() {
+        let mut fresh = Scheduler::new(&c, 1, 32).unwrap();
+        fresh.submit(&format!("ref{idx}"), p.clone(), 4).unwrap();
+        expected.push(drain(&mut fresh).into_iter().filter_map(|e| e.token).collect::<Vec<_>>());
+    }
+
+    for (idx, p) in prompts.iter().enumerate() {
+        let lk = s.submit_with_checkpoints(&format!("a{idx}"), p.clone(), 4, &[4]).unwrap();
+        assert_eq!(lk.cached_tokens, 4, "subagent {idx} must non-destructively hit shared prefix");
+    }
+    let stats_mid = s.prefix_cache_stats();
+    assert_eq!(stats_mid.hits, 4);
+    assert_eq!(stats_mid.misses, 1);
+
+    let events = drain(&mut s);
+    for idx in 0..4 {
+        let id = format!("a{idx}");
+        let got: Vec<u32> = events.iter().filter(|e| e.id == id).filter_map(|e| e.token).collect();
+        assert_eq!(got, expected[idx], "subagent {idx} output must match fresh decoder bit-for-bit");
+    }
+
+    // Even after all 4 subagents finish and evict the original seed entry (cap=4),
+    // inherited Rc<PromptSnapshot> keeps checkpoint 4 warm for subsequent bursts!
+    let p5 = vec![0, 1, 0, 1, 1, 0, 1];
+    let mut fresh5 = Scheduler::new(&c, 1, 32).unwrap();
+    fresh5.submit("ref5", p5.clone(), 3).unwrap();
+    let expected5: Vec<u32> = drain(&mut fresh5).into_iter().filter_map(|e| e.token).collect();
+    let l5 = s.submit_with_checkpoints("a5", p5, 3, &[4]).unwrap();
+    assert_eq!(l5.cached_tokens, 4, "shared prefix checkpoint must survive seed eviction");
+    let got5: Vec<u32> = drain(&mut s).into_iter().filter_map(|e| e.token).collect();
+    assert_eq!(got5, expected5);
+}

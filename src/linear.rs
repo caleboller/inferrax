@@ -379,6 +379,14 @@ unsafe extern "C" {
         count: usize,
     ) -> bool;
     fn emlx_drop_snapshot(snapshot: *mut c_void);
+    fn emlx_snapshot_ptrs(snapshot: *mut c_void, out_ptrs: *mut *mut c_void, cap: usize) -> usize;
+    fn emlx_clone_buffers_out(
+        handle: *mut c_void,
+        srcs: *const *mut c_void,
+        copy_bytes: *const usize,
+        out_bufs: *mut *mut c_void,
+        count: usize,
+    ) -> bool;
     fn emlx_memory_stats(
         handle: *mut c_void,
         phys_cur: *mut u64,
@@ -390,6 +398,21 @@ unsafe extern "C" {
 
 pub(crate) struct BufferSnapshot {
     handle: *mut c_void,
+}
+
+impl BufferSnapshot {
+    /// Borrowed raw `MTLBuffer` pointers for every buffer in this snapshot (valid while `&self` lives).
+    pub(crate) fn raw_ptrs(&self) -> Vec<*mut c_void> {
+        if self.handle.is_null() {
+            return Vec::new();
+        }
+        let n = unsafe { emlx_snapshot_ptrs(self.handle, ptr::null_mut(), 0) };
+        let mut ptrs = vec![ptr::null_mut(); n];
+        if n > 0 {
+            unsafe { emlx_snapshot_ptrs(self.handle, ptrs.as_mut_ptr(), n) };
+        }
+        ptrs
+    }
 }
 
 impl Drop for BufferSnapshot {
@@ -451,6 +474,28 @@ impl Linear {
         }
         // SAFETY: `snap.handle` and `dsts` are valid Metal objects; synchronous blit completes before return.
         unsafe { emlx_restore_buffers(self.handle.as_ptr(), snap.handle, dsts.as_ptr(), dsts.len()) }
+    }
+
+    pub(crate) fn clone_buffers_out(
+        &self,
+        srcs: &[*mut c_void],
+        copy_bytes: &[usize],
+    ) -> Option<Vec<*mut c_void>> {
+        if srcs.is_empty() || srcs.len() != copy_bytes.len() || srcs.iter().any(|p| p.is_null()) {
+            return None;
+        }
+        let mut out = vec![ptr::null_mut(); srcs.len()];
+        // SAFETY: `self.handle` is live and every element of `srcs` is a valid MTLBuffer.
+        let ok = unsafe {
+            emlx_clone_buffers_out(
+                self.handle.as_ptr(),
+                srcs.as_ptr(),
+                copy_bytes.as_ptr(),
+                out.as_mut_ptr(),
+                srcs.len(),
+            )
+        };
+        ok.then_some(out)
     }
 
     pub(crate) fn memory_stats(&self) -> MemoryStats {
