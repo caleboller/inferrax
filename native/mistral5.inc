@@ -1355,7 +1355,7 @@ static id<MTLBuffer> m5_ensure_q2_head(EmlxLinear *linear, EmlxM5State *m5,
     uint32_t rows = (uint32_t)lm_head->rows;
     uint32_t cols = lm_head->layout.cols;
     uint32_t qfmt_tag = lm_head->layout.quant_fmt;
-    if (!lm_head->packed || rows == 0 || (rows % 128u) != 0u || (cols % 1024u) != 0u) {
+    if (!lm_head->packed || rows == 0 || (rows % 128u) != 0u || (cols % 512u) != 0u) {
         return nil;
     }
     if (m5->q2_head_buf && m5->q2_src_packed == lm_head->packed &&
@@ -3434,7 +3434,7 @@ bool emlx_m5_prefill_layer_pre(void *handle, const M5RunConfig *cfg, const M5Lay
                     }
                 }
 
-                if (cfg->kv_fp16 && cfg->heads == 16u && cfg->dim == 256u &&
+                if (cfg->kv_fp16 && (cfg->heads % 8u == 0u) && cfg->heads > 0u && cfg->dim == 256u &&
                     !slab_sparse && a->pso_mqa_repack_q && a->pso_mqa_dense_nax) {
                     // Dense prefix (<= 2048): 8-Q-head x 8-token hardware Metal 4.1 NAX FlashAttention (64x KV reuse!)
                     uint32_t q_blocks = (m + 7u) / 8u;

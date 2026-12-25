@@ -55,11 +55,11 @@ kernel void m5_wide_read_norm(constant M5ReadNormShape &s [[buffer(0)]],
     device const float4 *w4 = reinterpret_cast<device const float4 *>(aux + s.norm_off);
     device float4 *o4 = reinterpret_cast<device float4 *>(out + ulong(token) * s.hidden);
 
-    if (h4 <= 768u) {
-        float4 vals[3];
+    if (h4 <= 1536u) {
+        float4 vals[6];
         float sum_sq = 0.0f;
         #pragma clang loop unroll(full)
-        for (uint k = 0; k < 3u; ++k) {
+        for (uint k = 0; k < 6u; ++k) {
             uint i = tid + k * 256u;
             if (i < h4) {
                 float4 v = g0 * s0[i] + g1 * s1[i] + g2 * s2[i];
@@ -81,7 +81,7 @@ kernel void m5_wide_read_norm(constant M5ReadNormShape &s [[buffer(0)]],
         float inv_v = inv;
         bool bad = false;
         #pragma clang loop unroll(full)
-        for (uint k = 0; k < 3u; ++k) {
+        for (uint k = 0; k < 6u; ++k) {
             uint i = tid + k * 256u;
             if (i < h4) {
                 float4 y = vals[k] * inv_v * w4[i];
@@ -242,11 +242,11 @@ kernel void m5_wide_write_read_norm(constant M5WriteReadShape &s [[buffer(0)]],
     device const float4 *w4 = reinterpret_cast<device const float4 *>(aux + s.norm_off);
     device float4 *o4 = reinterpret_cast<device float4 *>(out + ulong(token) * s.hidden);
 
-    float4 vals[3];
+    float4 vals[6];
     float sum_sq = 0.0f;
     bool bad = false;
     #pragma clang loop unroll(full)
-    for (uint k = 0; k < 3u; ++k) {
+    for (uint k = 0; k < 6u; ++k) {
         uint i = tid + k * 256u;
         if (i < h4) {
             float4 u = u4[i];
@@ -274,7 +274,7 @@ kernel void m5_wide_write_read_norm(constant M5WriteReadShape &s [[buffer(0)]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float inv_v = inv;
     #pragma clang loop unroll(full)
-    for (uint k = 0; k < 3u; ++k) {
+    for (uint k = 0; k < 6u; ++k) {
         uint i = tid + k * 256u;
         if (i < h4) {
             float4 y = vals[k] * inv_v * w4[i];
@@ -1035,10 +1035,10 @@ kernel void m5_idx_qnorm(constant M5IdxShape &s [[buffer(0)]],
     device const float4 *b4 = reinterpret_cast<device const float4 *>(aux + s.q_norm_b_off);
     device float4 *o4 = reinterpret_cast<device float4 *>(out + ulong(token) * s.hidden);
 
-    float4 vals[3];
+    float4 vals[6];
     float ls = 0.0f;
     #pragma clang loop unroll(full)
-    for (uint k = 0; k < 3u; ++k) {
+    for (uint k = 0; k < 6u; ++k) {
         uint i = tid + k * 256u;
         if (i < h4) {
             float4 v = x4[i];
@@ -1057,7 +1057,7 @@ kernel void m5_idx_qnorm(constant M5IdxShape &s [[buffer(0)]],
     float m = mu;
     float lv = 0.0f;
     #pragma clang loop unroll(full)
-    for (uint k = 0; k < 3u; ++k) {
+    for (uint k = 0; k < 6u; ++k) {
         uint i = tid + k * 256u;
         if (i < h4) {
             float4 d = vals[k] - m;
@@ -1075,7 +1075,7 @@ kernel void m5_idx_qnorm(constant M5IdxShape &s [[buffer(0)]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float iv = inv;
     #pragma clang loop unroll(full)
-    for (uint k = 0; k < 3u; ++k) {
+    for (uint k = 0; k < 6u; ++k) {
         uint i = tid + k * 256u;
         if (i < h4) {
             o4[i] = vals[k] * iv * w4[i] + b4[i];
@@ -1968,10 +1968,10 @@ kernel void m5_mtp_fuse_cat(constant M5MtpFuseShape &s [[buffer(0)]],
     device float4 *dst = reinterpret_cast<device float4 *>(
         cat + ulong(token) * (2u * s.hidden) + ulong(half_idx) * s.hidden);
 
-    float4 vals[3];
+    float4 vals[6];
     float sum_sq = 0.0f;
     #pragma clang loop unroll(full)
-    for (uint k = 0; k < 3u; ++k) {
+    for (uint k = 0; k < 6u; ++k) {
         uint i = tid + k * 256u;
         if (i < h4) {
             float4 v = src[i];
@@ -1993,7 +1993,7 @@ kernel void m5_mtp_fuse_cat(constant M5MtpFuseShape &s [[buffer(0)]],
     float iv = inv;
     bool bad = false;
     #pragma clang loop unroll(full)
-    for (uint k = 0; k < 3u; ++k) {
+    for (uint k = 0; k < 6u; ++k) {
         uint i = tid + k * 256u;
         if (i < h4) {
             float4 y = vals[k] * iv * wt[i];
@@ -2021,11 +2021,11 @@ kernel void m5_rms_norm_out(constant M5RmsShape &s [[buffer(0)]],
     device const float4 *x4 = reinterpret_cast<device const float4 *>(x + ulong(token) * s.width);
     device const float4 *wt4 = reinterpret_cast<device const float4 *>(aux + s.norm_off);
     device float4 *o4 = reinterpret_cast<device float4 *>(out + ulong(token) * s.width);
-    float4 vals[3];
+    float4 vals[6];
     float sum_sq = 0.0f;
-    if (w4 <= 768u) {
+    if (w4 <= 1536u) {
         #pragma clang loop unroll(full)
-        for (uint k = 0; k < 3u; ++k) {
+        for (uint k = 0; k < 6u; ++k) {
             uint i = tid + k * 256u;
             if (i < w4) {
                 float4 v = x4[i];
@@ -2047,7 +2047,7 @@ kernel void m5_rms_norm_out(constant M5RmsShape &s [[buffer(0)]],
         float iv = inv;
         bool bad = false;
         #pragma clang loop unroll(full)
-        for (uint k = 0; k < 3u; ++k) {
+        for (uint k = 0; k < 6u; ++k) {
             uint i = tid + k * 256u;
             if (i < w4) {
                 float4 y = vals[k] * iv * wt4[i];
@@ -2355,7 +2355,36 @@ kernel void m5_q2_lm_head_topk(constant M5Q2Shape &s [[buffer(0)]],
         auto br0 = b2 + ulong(row) * p_stride;
 
         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-        for (uint col = 0u; col < s.cols; col += 1024u) {
+        uint col_end = s.cols & ~1023u;
+        for (uint col = 0u; col < col_end; col += 1024u) {
+            uint xoff4 = (col >> 2) + lane * 8u;
+            float4 x0 = x4[xoff4 + 0u], x1 = x4[xoff4 + 1u], x2 = x4[xoff4 + 2u], x3 = x4[xoff4 + 3u];
+            float4 x4v = x4[xoff4 + 4u], x5 = x4[xoff4 + 5u], x6 = x4[xoff4 + 6u], x7 = x4[xoff4 + 7u];
+            float sx = ((x0.x + x0.y) + (x0.z + x0.w)) + ((x1.x + x1.y) + (x1.z + x1.w))
+                     + ((x2.x + x2.y) + (x2.z + x2.w)) + ((x3.x + x3.y) + (x3.z + x3.w))
+                     + ((x4v.x + x4v.y) + (x4v.z + x4v.w)) + ((x5.x + x5.y) + (x5.z + x5.w))
+                     + ((x6.x + x6.y) + (x6.z + x6.w)) + ((x7.x + x7.y) + (x7.z + x7.w));
+            uint wi = (col >> 5) + lane;
+            uint gi = (col >> 6) + lg;
+
+            uint2 p0 = w0[wi];
+            float d0 = m5_dot_q2_16(p0.x, x0, x1, x2, x3) + m5_dot_q2_16(p0.y, x4v, x5, x6, x7);
+            a0 = fma(d0, unpack_bf16_1(sr0[gi]), fma(sx, unpack_bf16_1(br0[gi]), a0));
+
+            uint2 p1 = w1[wi];
+            float d1 = m5_dot_q2_16(p1.x, x0, x1, x2, x3) + m5_dot_q2_16(p1.y, x4v, x5, x6, x7);
+            a1 = fma(d1, unpack_bf16_1(sr0[p_stride + gi]), fma(sx, unpack_bf16_1(br0[p_stride + gi]), a1));
+
+            uint2 p2 = w2r[wi];
+            float d2 = m5_dot_q2_16(p2.x, x0, x1, x2, x3) + m5_dot_q2_16(p2.y, x4v, x5, x6, x7);
+            a2 = fma(d2, unpack_bf16_1(sr0[2u * p_stride + gi]), fma(sx, unpack_bf16_1(br0[2u * p_stride + gi]), a2));
+
+            uint2 p3 = w3[wi];
+            float d3 = m5_dot_q2_16(p3.x, x0, x1, x2, x3) + m5_dot_q2_16(p3.y, x4v, x5, x6, x7);
+            a3 = fma(d3, unpack_bf16_1(sr0[3u * p_stride + gi]), fma(sx, unpack_bf16_1(br0[3u * p_stride + gi]), a3));
+        }
+        if ((s.cols & 512u) != 0u && lane < 16u) {
+            uint col = col_end;
             uint xoff4 = (col >> 2) + lane * 8u;
             float4 x0 = x4[xoff4 + 0u], x1 = x4[xoff4 + 1u], x2 = x4[xoff4 + 2u], x3 = x4[xoff4 + 3u];
             float4 x4v = x4[xoff4 + 4u], x5 = x4[xoff4 + 5u], x6 = x4[xoff4 + 6u], x7 = x4[xoff4 + 7u];
