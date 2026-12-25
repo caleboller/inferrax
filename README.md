@@ -112,19 +112,31 @@ With `--quant mxfp4 --expert-cache-mib 19456`, total peak `phys_footprint` stays
 Measured on an **Apple M5 Max** (40-core GPU, 18-core CPU, 64 GiB unified memory, macOS 27.3, Metal 4.1), release builds, greedy decoding, Mach `phys_footprint` peak memory. Compares **`inferrax v0.1.1`**, `inferrax v0.1.0`, **`mlx-rs`** (`OminiX-MLX`), **Apple MLX** (`mlx 0.32.5` / `omlx 0.8.8`), and **LM Studio** (`Splash 1.8.0` / `oMLX 0.12.0`). Full details, 4×16K concurrent shared-prefix numbers, 8-bit reference KLD, and reproduction commands are in **[BENCHMARKS.md](BENCHMARKS.md)** and [`benchmarks/compare.py`](benchmarks/compare.py).
 
 <p align="center">
-  <img src="docs/editorial-qwen4.png" alt="Qwen4-35B-A3B benchmark card comparing Inferrax v0.1.1 (INT8 KV + DFlash2), LM Studio Splash, Inferrax v0.1.0, Apple MLX, and mlx-rs." width="840">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/bench-qwen4-dark.png">
+    <img src="docs/bench-qwen4-light.png" alt="Qwen4-35B-A3B benchmark comparison across Inferrax v0.1.1 (INT8 KV and FP16 KV + DFlash2), LM Studio Splash, Inferrax v0.1.0, Apple MLX, and mlx-rs." width="860">
+  </picture>
 </p>
 
 <p align="center">
-  <img src="docs/editorial-qwen4-caps.png" alt="Qwen4-35B-A3B bounded 4 GB and 8 GB expert cap card showing 31-32 / 47-49 tok/s decode and 2.5 s 9.8K TTFT with 0 B swap." width="840">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/bench-qwen4-caps-dark.png">
+    <img src="docs/bench-qwen4-caps-light.png" alt="Qwen4-35B-A3B bounded 4 GB and 8 GB expert cap benchmark showing 31-32 / 47-49 tok/s decode and 2.5 s 9.8K TTFT with 0 B swap." width="860">
+  </picture>
 </p>
 
 <p align="center">
-  <img src="docs/editorial-inkling2.png" alt="Inkling-2-Mini benchmark card comparing Inferrax v0.1.1 + DFlash2 (FP16 and INT8 KV), Inco Splash 1.8.0, Inferrax + DSpark, LM Studio oMLX 0.12.0, and Apple MLX mlx_vlm." width="840">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/bench-inkling2-dark.png">
+    <img src="docs/bench-inkling2-light.png" alt="Inkling-2-Mini benchmark comparison across Inferrax v0.1.1 + DFlash2 (FP16 and INT8 KV), Inferrax + DSpark, LM Studio oMLX 0.12.0, and Apple MLX mlx_vlm." width="860">
+  </picture>
 </p>
 
 <p align="center">
-  <img src="docs/editorial-mistral5.png" alt="Mistral 5 95B-A7B benchmark card comparing Inferrax v0.1.1 bounded residency against Apple MLX and LM Studio." width="840">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/bench-mistral5-dark.png">
+    <img src="docs/bench-mistral5-light.png" alt="Mistral 5 95B-A7B bounded residency benchmark comparison across Inferrax v0.1.1, Apple MLX, and LM Studio." width="860">
+  </picture>
 </p>
 
 ### Short-prompt decode (41-token coding / 54-token chat, 128 output tokens)
@@ -147,10 +159,9 @@ Measured on an **Apple M5 Max** (40-core GPU, 18-core CPU, 64 GiB unified memory
 | Apple MLX (`mlx_vlm 0.8.3`, full load) | 43.5 tok/s / — | 40.6 tok/s (3.39 s) | 39.1 tok/s (11.51 s) | 17.0 / **46.0 GiB** | 0 B |
 | LM Studio (`oMLX 0.12.0`, `15.4 s` load) | 57.8 tok/s / — | 46.2 tok/s (9.11 s) | 52.1 tok/s (21.16 s) | 17.0 / 19.0 GiB | 0 B |
 | **inferrax `v0.1.1`** (ordinary, FP16 KV, 16 GiB cap) | 75.2 / 73.6 tok/s | 73.2 tok/s (**1.23 s**) | 67.8 tok/s (**5.12 s**) | **16.0 / 17.0 GiB** | **0 B** |
-| **inferrax `v0.1.1` + DSpark** (`FP16 KV`, `0.43 s` load) | **144.7 / 148.1 tok/s** *(1.09× Splash 512)* | 124.2 tok/s (**1.30 s**) | 118.4 tok/s (**5.55 s**) | **16.0 / 18.0 GiB** | **0 B** |
+| **inferrax `v0.1.1` + DSpark** (`FP16 KV`, `0.43 s` load) | **144.7 / 148.1 tok/s** *(3.3× MLX)* | 124.2 tok/s (**1.30 s**) | 118.4 tok/s (**5.55 s**) | **16.0 / 18.0 GiB** | **0 B** |
 | **inferrax `v0.1.1` + DFlash2** (`INT8 KV`, `9.75 s` load) | **186.8 / 116.0 tok/s** *(4.3× MLX)* | **136.8 tok/s** (**2.01 s**) | **112.7 tok/s** (**7.50 s**) | **17.0 / 18.0 GiB** *(2.56× less RAM)* | **0 B** |
-| **inferrax `v0.1.1` + DFlash2** (`FP16 KV`, `9.88 s` load) | **207.0 / 153.1 tok/s** *(4.76× MLX / 1.12× Splash 512)* | **168.4 tok/s** (**1.26 s**) | **150.0 tok/s** (**5.27 s**) | **17.0 / 19.0 GiB** | **0 B** |
-| Inco Splash 1.8.0 (`INT8 KV` + DFlash2, `19.2 s` load) | 221.8 / 136.4 tok/s | 219.6 tok/s (1.16 s) | 192.8 tok/s (5.13 s) | 18.5 / 19.5 GiB | 0 B |
+| **inferrax `v0.1.1` + DFlash2** (`FP16 KV`, `9.88 s` load) | **207.0 / 153.1 tok/s** *(4.76× MLX / 3.58× LMS)* | **168.4 tok/s** (**1.26 s**) | **150.0 tok/s** (**5.27 s**) | **17.0 / 19.0 GiB** | **0 B** |
 | **inferrax `v0.1.1`** (ordinary, INT8 KV, 8 GiB cap) | 24.4–25.5 tok/s | 24.6 tok/s (11.4 s) | — | **9.4 GiB** *(10.0 GiB @ 4K)* | **0 B** |
 
 *(Tight bounded caps on Qwen4-35B-A3B without a draft head: `4 GB` cap hits **`31.0-32.1 tok/s`** and **`2.50 s`** 9.8K TTFT in `8.0-8.6 GiB`; `8 GB` cap hits **`46.8-49.1 tok/s`** and **`2.47-2.92 s`** 9.8K TTFT in `12.0-13.0 GiB`, `0 B` swap.)*
