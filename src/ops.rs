@@ -314,6 +314,51 @@ pub(crate) struct OpsMoeBucket {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct OpsTreeMeta {
+    pub tree_mode: u32,
+    pub parents: [i8; 16],
+    pub depths: [u8; 16],
+    pub anc_mask: [u16; 16],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct OpsConvRestoreItem {
+    pub state_addr: u64,
+    pub hist_addr: u64,
+    pub ch4: u32,
+    pub pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct OpsTreeKvLayerItem {
+    pub k_addr: u64,
+    pub v_addr: u64,
+    pub ks_addr: u64,
+    pub vs_addr: u64,
+    pub nk: u32,
+    pub head_dim: u32,
+    pub kv_cap: u32,
+    pub sliding: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct OpsTreeKvParams {
+    pub base_pos: u32,
+    pub keep: u32,
+    pub nk: u32,
+    pub head_dim: u32,
+    pub kv_cap: u32,
+    pub sliding: u32,
+    pub kv_int8: u32,
+    pub pad0: u32,
+    pub path: [u8; 16],
+}
+
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) union OpsParamsUnion {
     pub norm: OpsNormParams,
@@ -330,6 +375,7 @@ pub(crate) union OpsParamsUnion {
     pub conv_hist: OpsConvHistParams,
     pub batch_head: OpsBatchHeadParams,
     pub dspark: OpsDsparkStepParams,
+    pub tree_kv: OpsTreeKvParams,
 }
 
 #[repr(C)]
@@ -375,6 +421,9 @@ const OP_ADD_RESID: u32 = 26;
 const OP_CONV_HIST: u32 = 27;
 const OP_LM_HEAD_BATCH: u32 = 28;
 const OP_DSPARK_STEP: u32 = 29;
+const OP_TREE_ACCEPT_KV: u32 = 30;
+const OP_CONV_HIST_RESTORE_BATCH: u32 = 31;
+const OP_TREE_ACCEPT_KV_BATCH: u32 = 32;
 
 unsafe extern "C" {
     fn emlx_ops_buf_new(handle: *mut c_void, bytes: usize, shared: bool) -> *mut c_void;
@@ -486,8 +535,23 @@ impl OpsTape {
         count: usize,
         use_nax: bool,
     ) {
+        self.project_with_prepped_xh(proj, x_f32, x_h, x_sum, out, count, use_nax, false);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn project_with_prepped_xh(
+        &mut self,
+        proj: NativeProjection,
+        x_f32: OpsBuf,
+        x_h: OpsBuf,
+        x_sum: OpsBuf,
+        out: OpsBuf,
+        count: usize,
+        use_nax: bool,
+        xh_prepped: bool,
+    ) {
         let mut c = Self::blank(OP_PROJECT);
-        c.flags = u32::from(use_nax);
+        c.flags = u32::from(use_nax) | (u32::from(xh_prepped) << 2);
         c.count = count as u32;
         c.proj = proj;
         c.b[0] = x_f32;
@@ -585,6 +649,8 @@ impl OpsTape {
         &mut self,
         proj: NativeProjection,
         x_f32: OpsBuf,
+        x_h: OpsBuf,
+        x_sum: OpsBuf,
         out: OpsBuf,
         conv_w: OpsBuf,
         conv_state: OpsBuf,
@@ -599,6 +665,8 @@ impl OpsTape {
         c.count = 1;
         c.aux_u32 = ((pstart as u32) << 8) | 1;
         c.bytes = bstart as u64;
+        c.b[1] = x_h;
+        c.b[2] = x_sum;
         self.extra_projs.push(proj);
         self.extra_bufs.push(x_f32);
         self.extra_bufs.push(OpsBuf::NULL);
@@ -639,11 +707,36 @@ impl OpsTape {
         log_floor: f32,
         log_alpha: f32,
     ) {
+        self.qr_clip_scale_tree(
+            q_buf, q_scale, r_buf, r_scale, None,
+            count, nq, q_hd, r_hd, base_pos, q_thresh, r_thresh, log_floor, log_alpha,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qr_clip_scale_tree(
+        &mut self,
+        q_buf: OpsBuf,
+        q_scale: OpsBuf,
+        r_buf: OpsBuf,
+        r_scale: OpsBuf,
+        tree_meta: Option<OpsBuf>,
+        count: usize,
+        nq: usize,
+        q_hd: usize,
+        r_hd: usize,
+        base_pos: usize,
+        q_thresh: f32,
+        r_thresh: f32,
+        log_floor: f32,
+        log_alpha: f32,
+    ) {
         let mut c = Self::blank(OP_QR_CLIP_SCALE);
         c.b[0] = q_buf;
         c.b[1] = q_scale;
         c.b[2] = r_buf;
         c.b[3] = r_scale;
+        c.b[4] = tree_meta.unwrap_or(OpsBuf::NULL);
         c.p = OpsParamsUnion {
             qr_clip: OpsQrClipParams {
                 count: count as u32,
@@ -660,7 +753,54 @@ impl OpsTape {
         self.cmds.push(c);
     }
 
-    /// Fused decode (count == 1) K/V static or dynamic k=4 ShortConv + K L2-clip + V RMSNorm + KV cache write.
+    /// Fused decode / verify (count = 1..=16, linear & tree) K/V static or dynamic k=4 ShortConv
+    /// + optional conv_hist save + K L2-clip + V RMSNorm + KV cache write in ONE single kernel!
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_conv_write_tree(
+        &mut self,
+        k_in: OpsBuf,
+        v_in: OpsBuf,
+        k_cache: OpsBuf,
+        v_cache: OpsBuf,
+        k_scales: Option<OpsBuf>,
+        v_scales: Option<OpsBuf>,
+        k_w: OpsBuf,
+        v_w: OpsBuf,
+        k_state: OpsBuf,
+        v_state: OpsBuf,
+        dyn_kw: Option<OpsBuf>,
+        dyn_vw: Option<OpsBuf>,
+        k_hist: Option<OpsBuf>,
+        v_hist: Option<OpsBuf>,
+        tree_meta: Option<OpsBuf>,
+        mut params: OpsAttnParams,
+    ) {
+        let save_hist = k_hist.is_some() && v_hist.is_some();
+        params.splits = u32::from(dyn_kw.is_some()) | (u32::from(save_hist) << 1);
+        let mut c = Self::blank(OP_KV_CONV_WRITE);
+        c.b[0] = k_in;
+        c.b[1] = v_in;
+        c.b[2] = k_cache;
+        c.b[3] = v_cache;
+        c.b[4] = k_scales.unwrap_or(OpsBuf::NULL);
+        c.b[5] = v_scales.unwrap_or(OpsBuf::NULL);
+        c.b[6] = k_w;
+        c.b[7] = v_w;
+        c.b[8] = k_state;
+        c.b[9] = v_state;
+        c.b[10] = dyn_kw.unwrap_or(OpsBuf::NULL);
+        c.b[11] = dyn_vw.unwrap_or(OpsBuf::NULL);
+        if save_hist || tree_meta.is_some() {
+            c.flags = 1;
+            c.bytes = self.extra_bufs.len() as u64;
+            self.extra_bufs.push(k_hist.unwrap_or(OpsBuf::NULL));
+            self.extra_bufs.push(v_hist.unwrap_or(OpsBuf::NULL));
+            self.extra_bufs.push(tree_meta.unwrap_or(OpsBuf::NULL));
+        }
+        c.p = OpsParamsUnion { attn: params };
+        self.cmds.push(c);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn kv_conv_write(
         &mut self,
@@ -676,24 +816,12 @@ impl OpsTape {
         v_state: OpsBuf,
         dyn_kw: Option<OpsBuf>,
         dyn_vw: Option<OpsBuf>,
-        mut params: OpsAttnParams,
+        params: OpsAttnParams,
     ) {
-        params.splits = u32::from(dyn_kw.is_some());
-        let mut c = Self::blank(OP_KV_CONV_WRITE);
-        c.b[0] = k_in;
-        c.b[1] = v_in;
-        c.b[2] = k_cache;
-        c.b[3] = v_cache;
-        c.b[4] = k_scales.unwrap_or(OpsBuf::NULL);
-        c.b[5] = v_scales.unwrap_or(OpsBuf::NULL);
-        c.b[6] = k_w;
-        c.b[7] = v_w;
-        c.b[8] = k_state;
-        c.b[9] = v_state;
-        c.b[10] = dyn_kw.unwrap_or(OpsBuf::NULL);
-        c.b[11] = dyn_vw.unwrap_or(OpsBuf::NULL);
-        c.p = OpsParamsUnion { attn: params };
-        self.cmds.push(c);
+        self.kv_conv_write_tree(
+            k_in, v_in, k_cache, v_cache, k_scales, v_scales, k_w, v_w, k_state, v_state,
+            dyn_kw, dyn_vw, None, None, None, params,
+        );
     }
 
     /// Multi-TG decode Block AttentionResidual with optional per-query outputs & fused RMSNorm!
@@ -911,9 +1039,30 @@ impl OpsTape {
         log_floor: f32,
         log_alpha: f32,
     ) {
+        self.l2_clip_scale_tree(
+            buf, scale, None, count, n_heads, head_dim, base_pos, threshold, eps, log_floor, log_alpha,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn l2_clip_scale_tree(
+        &mut self,
+        buf: OpsBuf,
+        scale: Option<OpsBuf>,
+        tree_meta: Option<OpsBuf>,
+        count: usize,
+        n_heads: usize,
+        head_dim: usize,
+        base_pos: usize,
+        threshold: f32,
+        eps: f32,
+        log_floor: f32,
+        log_alpha: f32,
+    ) {
         let mut c = Self::blank(OP_L2_CLIP_SCALE);
         c.b[0] = buf;
         c.b[1] = scale.unwrap_or(OpsBuf::NULL);
+        c.b[2] = tree_meta.unwrap_or(OpsBuf::NULL);
         c.p = OpsParamsUnion {
             l2clip: OpsL2ClipParams {
                 count: count as u32,
@@ -941,7 +1090,7 @@ impl OpsTape {
         channels: usize,
         inv_scale: f32,
     ) {
-        self.short_conv_with_hist(x, weight, state, resid, out, None, count, channels, inv_scale);
+        self.short_conv_tree(x, weight, state, resid, out, None, None, count, channels, inv_scale);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -957,6 +1106,23 @@ impl OpsTape {
         channels: usize,
         inv_scale: f32,
     ) {
+        self.short_conv_tree(x, weight, state, resid, out, hist, None, count, channels, inv_scale);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn short_conv_tree(
+        &mut self,
+        x: OpsBuf,
+        weight: OpsBuf,
+        state: OpsBuf,
+        resid: Option<OpsBuf>,
+        out: OpsBuf,
+        hist: Option<OpsBuf>,
+        tree_meta: Option<OpsBuf>,
+        count: usize,
+        channels: usize,
+        inv_scale: f32,
+    ) {
         let mut c = Self::blank(OP_SHORT_CONV);
         c.b[0] = x;
         c.b[1] = weight;
@@ -964,6 +1130,7 @@ impl OpsTape {
         c.b[3] = resid.unwrap_or(OpsBuf::NULL);
         c.b[4] = out;
         c.b[5] = hist.unwrap_or(OpsBuf::NULL);
+        c.b[6] = tree_meta.unwrap_or(OpsBuf::NULL);
         c.p = OpsParamsUnion {
             conv: OpsConvParams {
                 count: count as u32,
@@ -989,7 +1156,7 @@ impl OpsTape {
         n_heads: usize,
         inv_scale: f32,
     ) {
-        self.dyn_short_conv_with_hist(x, static_w, dyn_w, state, out, None, count, channels, n_heads, inv_scale);
+        self.dyn_short_conv_tree(x, static_w, dyn_w, state, out, None, None, count, channels, n_heads, inv_scale);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1006,6 +1173,24 @@ impl OpsTape {
         n_heads: usize,
         inv_scale: f32,
     ) {
+        self.dyn_short_conv_tree(x, static_w, dyn_w, state, out, hist, None, count, channels, n_heads, inv_scale);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dyn_short_conv_tree(
+        &mut self,
+        x: OpsBuf,
+        static_w: OpsBuf,
+        dyn_w: OpsBuf,
+        state: OpsBuf,
+        out: OpsBuf,
+        hist: Option<OpsBuf>,
+        tree_meta: Option<OpsBuf>,
+        count: usize,
+        channels: usize,
+        n_heads: usize,
+        inv_scale: f32,
+    ) {
         let mut c = Self::blank(OP_DYN_SHORT_CONV);
         c.b[0] = x;
         c.b[1] = static_w;
@@ -1013,6 +1198,7 @@ impl OpsTape {
         c.b[3] = state;
         c.b[4] = out;
         c.b[5] = hist.unwrap_or(OpsBuf::NULL);
+        c.b[6] = tree_meta.unwrap_or(OpsBuf::NULL);
         c.p = OpsParamsUnion {
             conv: OpsConvParams {
                 count: count as u32,
@@ -1187,6 +1373,55 @@ impl OpsTape {
         part_o: Option<OpsBuf>,
         params: OpsAttnParams,
     ) {
+        self.attn_flash_tree(
+            q_buf, k_cache, v_cache, k_scales, v_scales, rel_q, rel_proj, sinks, gate,
+            out, part_ml, part_o, None, params,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_flash_tree(
+        &mut self,
+        q_buf: OpsBuf,
+        k_cache: OpsBuf,
+        v_cache: OpsBuf,
+        k_scales: Option<OpsBuf>,
+        v_scales: Option<OpsBuf>,
+        rel_q: Option<OpsBuf>,
+        rel_proj: Option<OpsBuf>,
+        sinks: Option<OpsBuf>,
+        gate: Option<OpsBuf>,
+        out: OpsBuf,
+        part_ml: Option<OpsBuf>,
+        part_o: Option<OpsBuf>,
+        tree_meta: Option<OpsBuf>,
+        params: OpsAttnParams,
+    ) {
+        self.attn_flash_tree_with_xh(
+            q_buf, k_cache, v_cache, k_scales, v_scales, rel_q, rel_proj, sinks, gate,
+            out, None, part_ml, part_o, tree_meta, params,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_flash_tree_with_xh(
+        &mut self,
+        q_buf: OpsBuf,
+        k_cache: OpsBuf,
+        v_cache: OpsBuf,
+        k_scales: Option<OpsBuf>,
+        v_scales: Option<OpsBuf>,
+        rel_q: Option<OpsBuf>,
+        rel_proj: Option<OpsBuf>,
+        sinks: Option<OpsBuf>,
+        gate: Option<OpsBuf>,
+        out: OpsBuf,
+        out_h: Option<OpsBuf>,
+        part_ml: Option<OpsBuf>,
+        part_o: Option<OpsBuf>,
+        tree_meta: Option<OpsBuf>,
+        params: OpsAttnParams,
+    ) {
         let mut c = Self::blank(OP_ATTN_FLASH);
         c.b[0] = q_buf;
         c.b[1] = k_cache;
@@ -1200,6 +1435,17 @@ impl OpsTape {
         c.b[9] = out;
         c.b[10] = part_ml.unwrap_or(OpsBuf::NULL);
         c.b[11] = part_o.unwrap_or(OpsBuf::NULL);
+        if tree_meta.is_some() || out_h.is_some() {
+            c.bytes = self.extra_bufs.len() as u64;
+            if tree_meta.is_some() {
+                c.flags |= 1;
+            }
+            if out_h.is_some() {
+                c.flags |= 2;
+            }
+            self.extra_bufs.push(tree_meta.unwrap_or(OpsBuf::NULL));
+            self.extra_bufs.push(out_h.unwrap_or(OpsBuf::NULL));
+        }
         c.p = OpsParamsUnion { attn: params };
         self.cmds.push(c);
     }
@@ -1253,16 +1499,19 @@ impl OpsTape {
         self.cmds.push(c);
     }
 
-    /// Grouped small-batch MoE (`count = 2..=8`) with pre-converted FP16 `x_h`, optional fused
-    /// deterministic RMSNorm (`gamma`), FP32 `slot_out` butterfly combine, and optional fused
-    /// static k=4 `short_conv` + `resid` + `conv_hist` save (bit-exact with `count == 1`).
+    /// Grouped small-batch MoE (`count = 1..=63`) with pre-converted FP16 `x_h`, optional fused
+    /// deterministic RMSNorm (`gamma`), optional fused 1-TG sigmoid top-K router (`route_logits`,
+    /// `router_bias`, `route_scale`), FP32 `slot_out` butterfly combine, and optional fused
+    /// static k=4 `short_conv` + `resid` + `conv_hist` save + optional speculative `tree_meta`.
     #[allow(clippy::too_many_arguments)]
     pub fn moe_run_grouped_small(
         &mut self,
         x: OpsBuf,
         x_h: OpsBuf,
         norm: Option<(OpsBuf, f32)>,
+        route: Option<(OpsBuf, Option<OpsBuf>, f32)>,
         conv: Option<(OpsBuf, OpsBuf, Option<OpsBuf>, Option<OpsBuf>, f32)>,
+        tree_meta: Option<OpsBuf>,
         top_ids: OpsBuf,
         top_wts: OpsBuf,
         planes: OpsBuf,
@@ -1293,20 +1542,42 @@ impl OpsTape {
             params.norm_eps = eps;
             c.b[11] = gamma;
         }
-        if let Some((cw, cs, resid, hist, inv_sc)) = conv {
+        if conv.is_some() || route.is_some() {
             let bstart = self.extra_bufs.len();
-            self.extra_bufs.push(cw);
-            self.extra_bufs.push(cs);
-            self.extra_bufs.push(resid.unwrap_or(OpsBuf::NULL));
-            self.extra_bufs.push(hist.unwrap_or(OpsBuf::NULL));
             c.bytes = bstart as u64;
-            params.fuse_flags |= 2;
-            params.conv_inv_scale = inv_sc;
-            if resid.is_some() {
-                params.fuse_flags |= 4;
+            if let Some((cw, cs, resid, hist, inv_sc)) = conv {
+                self.extra_bufs.push(cw);
+                self.extra_bufs.push(cs);
+                self.extra_bufs.push(resid.unwrap_or(OpsBuf::NULL));
+                self.extra_bufs.push(hist.unwrap_or(OpsBuf::NULL));
+                self.extra_bufs.push(tree_meta.unwrap_or(OpsBuf::NULL));
+                params.fuse_flags |= 2;
+                params.conv_inv_scale = inv_sc;
+                if resid.is_some() {
+                    params.fuse_flags |= 4;
+                }
+                if hist.is_some() {
+                    params.fuse_flags |= 256;
+                }
+                if tree_meta.is_some() {
+                    params.fuse_flags |= 512;
+                }
+            } else {
+                for _ in 0..5 {
+                    self.extra_bufs.push(OpsBuf::NULL);
+                }
             }
-            if hist.is_some() {
-                params.fuse_flags |= 256;
+            if let Some((rlogits, rbias, rscale)) = route {
+                self.extra_bufs.push(rlogits);
+                self.extra_bufs.push(rbias.unwrap_or(OpsBuf::NULL));
+                params.fuse_flags |= 8;
+                if rbias.is_some() {
+                    params.fuse_flags |= 16;
+                }
+                params.pad0 = rscale.to_bits();
+            } else {
+                self.extra_bufs.push(OpsBuf::NULL);
+                self.extra_bufs.push(OpsBuf::NULL);
             }
         }
         c.p = OpsParamsUnion { moe: params };
@@ -1479,6 +1750,95 @@ impl OpsTape {
                 pad0: 0,
             },
         };
+        self.cmds.push(c);
+    }
+
+    /// Restore ShortConv / DynShortConv rolling `[3, channels]` state from 3 arbitrary history rows
+    /// `rows = [r0, r1, r2]` (used for speculative tree acceptance!).
+    pub fn conv_hist_rows(
+        &mut self,
+        state: OpsBuf,
+        hist: OpsBuf,
+        channels: usize,
+        rows: [u8; 3],
+    ) {
+        let mut c = Self::blank(OP_CONV_HIST);
+        c.b[0] = state;
+        c.b[2] = hist;
+        let packed = u32::from(rows[0]) | (u32::from(rows[1]) << 8) | (u32::from(rows[2]) << 16);
+        c.p = OpsParamsUnion {
+            conv_hist: OpsConvHistParams {
+                count: 3,
+                channels: channels as u32,
+                mode: 2,
+                pad0: packed,
+            },
+        };
+        self.cmds.push(c);
+    }
+
+    /// Single-dispatch batched ConvHist rollback across ALL conv states (192 dispatches -> 1!).
+    pub fn conv_hist_restore_batch(
+        &mut self,
+        items_tbl: OpsBuf,
+        n_items: usize,
+        max_channels: usize,
+        rows: [u8; 3],
+        resident_bufs: &[OpsBuf],
+    ) {
+        let mut c = Self::blank(OP_CONV_HIST_RESTORE_BATCH);
+        c.count = n_items as u32;
+        c.b[0] = items_tbl;
+        c.bytes = self.extra_bufs.len() as u64;
+        c.aux_u32 = resident_bufs.len() as u32;
+        self.extra_bufs.extend_from_slice(resident_bufs);
+        let packed = u32::from(rows[0]) | (u32::from(rows[1]) << 8) | (u32::from(rows[2]) << 16);
+        c.p = OpsParamsUnion {
+            conv_hist: OpsConvHistParams {
+                count: 3,
+                channels: max_channels as u32,
+                mode: 2,
+                pad0: packed,
+            },
+        };
+        self.cmds.push(c);
+    }
+
+    /// Single-dispatch batched tree KV compaction across ALL layers (48 dispatches -> 1!).
+    pub fn tree_accept_kv_batch(
+        &mut self,
+        items_tbl: OpsBuf,
+        n_layers: usize,
+        max_nk: usize,
+        mut params: OpsTreeKvParams,
+        resident_bufs: &[OpsBuf],
+    ) {
+        params.nk = max_nk as u32;
+        params.pad0 = n_layers as u32;
+        let mut c = Self::blank(OP_TREE_ACCEPT_KV_BATCH);
+        c.b[0] = items_tbl;
+        c.bytes = self.extra_bufs.len() as u64;
+        c.aux_u32 = resident_bufs.len() as u32;
+        self.extra_bufs.extend_from_slice(resident_bufs);
+        c.p = OpsParamsUnion { tree_kv: params };
+        self.cmds.push(c);
+    }
+
+    /// Compact accepted speculative tree KV slots in-place: `slot(base_pos + path[j]) -> slot(base_pos + j)`.
+    pub fn tree_accept_kv(
+        &mut self,
+        k_cache: OpsBuf,
+        v_cache: OpsBuf,
+        k_scales: Option<OpsBuf>,
+        v_scales: Option<OpsBuf>,
+        params: OpsTreeKvParams,
+    ) {
+        let mut c = Self::blank(OP_TREE_ACCEPT_KV);
+        c.b[0] = k_cache;
+        c.b[1] = v_cache;
+        c.b[2] = k_scales.unwrap_or(OpsBuf::NULL);
+        c.b[3] = v_scales.unwrap_or(OpsBuf::NULL);
+        c.p = OpsParamsUnion { tree_kv: params };
         self.cmds.push(c);
     }
 
@@ -2455,5 +2815,347 @@ mod tests {
         }
         let ddiff = max_abs_diff(dy_b.as_slice::<f32>(drows), &ref_dy);
         assert!(ddiff < 2e-3, "dense_bf16_decode_k4 diff={ddiff}");
+    }
+
+    #[test]
+    fn ops_attn_split_nax_serial_vs_tree_exact_parity() {
+        let gpu = Linear::new().expect("Metal device");
+        // Exact Inkling-2-Mini geometry: nq=24, nk=8, hd=128, d_rel=16, rel_t=true (has_sink=5),
+        // testing BOTH n_splits==1 (base_pos=46, matches short_code_128!) AND n_splits>1 (base_pos=3827, matches long_4k_hi!)
+        // AND branching 15-node tree (q_tiles=2!) vs serial count=1!
+        let nq = 24usize;
+        let nk = 8usize;
+        let hd = 128usize;
+        let d_rel = 16usize;
+        let rel_extent = 1024usize;
+        let count = 15usize;
+        let scale = (hd as f32).sqrt().recip();
+
+        // Branching 15-node tree (matches real DFlash2 tree with depths 0..5 and forks!)
+        let parents: [i8; 16] = [-1, 0, 0, 1, 1, 2, 3, 3, 4, 5, 6, 6, 7, 8, 10, -1];
+        let mut depths = [0u8; 16];
+        let mut anc_mask = [0u16; 16];
+        for i in 0..count {
+            let mut cur = i as i32;
+            let mut d = 0u8;
+            let mut m = 0u16;
+            while cur >= 0 {
+                m |= 1u16 << (cur as u32);
+                let p = parents[cur as usize];
+                if p >= 0 {
+                    d += 1;
+                }
+                cur = p as i32;
+            }
+            depths[i] = d;
+            anc_mask[i] = m;
+        }
+        let mut tm_buf = OpsBuffer::new(&gpu, std::mem::size_of::<OpsTreeMeta>(), true).unwrap();
+        tm_buf.as_mut_slice::<OpsTreeMeta>(1)[0] = OpsTreeMeta {
+            tree_mode: 1,
+            parents,
+            depths,
+            anc_mask,
+        };
+
+        for &base_pos in &[46usize, 60, 78, 124, 252, 1020, 1036, 3826, 3835, 4092] {
+            let total = base_pos + count;
+            let q_new = det_vec(count * nq * hd, 101 + base_pos as u32, 3.0);
+            let k_all = det_vec(total * nk * hd, 102 + base_pos as u32, 3.0);
+            let v_all = det_vec(total * nk * hd, 103 + base_pos as u32, 1.5);
+            let rq_new = det_vec(count * nq * d_rel, 104 + base_pos as u32, 2.0);
+            let rp = det_vec(rel_extent * d_rel, 105 + base_pos as u32, 1.0);
+            let mut sk_new = det_vec(count * nq, 106 + base_pos as u32, 2.0);
+            // Exercise large dominant attention sinks (like Inkling-2-Mini +12.0 sinks across n_splits=1 vs 2!)
+            for (idx, s) in sk_new.iter_mut().enumerate() {
+                if (idx & 1) == 0 {
+                    *s += 12.0;
+                }
+            }
+            let gt_new = det_vec(count * nq * hd, 107 + base_pos as u32, 1.0);
+
+            let k_b = upload_f32(&gpu, &k_all);
+            let v_b = upload_f32(&gpu, &v_all);
+            let rp_b = upload_f32(&gpu, &rp);
+            let q_b = upload_f32(&gpu, &q_new);
+            let rq_b = upload_f32(&gpu, &rq_new);
+            let sk_b = upload_f32(&gpu, &sk_new);
+            let gt_b = upload_f32(&gpu, &gt_new);
+
+            for &(sliding, kv_int8) in &[(0usize, 0u32), (1024usize, 0u32), (0usize, 1u32), (1024usize, 1u32)] {
+                let kv_cap = if sliding > 0 { 4096usize } else { total + 16 };
+                let eb = if kv_int8 == 0 { 2usize } else { 1usize };
+                let kc = OpsBuffer::new(&gpu, kv_cap * nk * hd * eb, false).unwrap();
+                let vc = OpsBuffer::new(&gpu, kv_cap * nk * hd * eb, false).unwrap();
+                let ks = OpsBuffer::new(&gpu, kv_cap * nk * 2, false).unwrap();
+                let vs = OpsBuffer::new(&gpu, kv_cap * nk * 2, false).unwrap();
+                let pml = OpsBuffer::new(&gpu, 16 * nq * 32 * 8, false).unwrap();
+                let po = OpsBuffer::new(&gpu, 16 * nq * 32 * hd * 4, false).unwrap();
+
+                // 1) Tree execution (15 nodes in ONE call; write KV in <=2048 chunks like real prefill so ring buffer never races!)
+                let mut tape = OpsTape::default();
+                let mut written = 0usize;
+                while written < total {
+                    let chunk = (total - written).min(2048);
+                    tape.kv_write(
+                        k_b.at(written * nk * hd * 4), v_b.at(written * nk * hd * 4),
+                        kc.as_buf(), vc.as_buf(),
+                        Some(ks.as_buf()), Some(vs.as_buf()),
+                        OpsAttnParams {
+                            count: chunk as u32, base_pos: written as u32, nq: nq as u32, nk: nk as u32,
+                            head_dim: hd as u32, kv_cap: kv_cap as u32, sliding: sliding as u32,
+                            d_rel: d_rel as u32, rel_extent: rel_extent as u32,
+                            has_sink: 5, has_gate: 1, kv_int8, scale, splits: 32,
+                            k_clip_thresh: 0.0, v_norm_eps: 0.0,
+                        },
+                    );
+                    written += chunk;
+                }
+                let out_tree = OpsBuffer::new(&gpu, count * nq * hd * 4, true).unwrap();
+                tape.attn_flash_tree(
+                    q_b.as_buf(), kc.as_buf(), vc.as_buf(),
+                    Some(ks.as_buf()), Some(vs.as_buf()),
+                    Some(rq_b.as_buf()), Some(rp_b.as_buf()),
+                    Some(sk_b.as_buf()), Some(gt_b.as_buf()),
+                    out_tree.as_buf(), Some(pml.as_buf()), Some(po.as_buf()),
+                    Some(tm_buf.as_buf()),
+                    OpsAttnParams {
+                        count: count as u32, base_pos: base_pos as u32, nq: nq as u32, nk: nk as u32,
+                        head_dim: hd as u32, kv_cap: kv_cap as u32, sliding: sliding as u32,
+                        d_rel: d_rel as u32, rel_extent: rel_extent as u32,
+                        has_sink: 5, has_gate: 1, kv_int8, scale, splits: 32,
+                        k_clip_thresh: 0.0, v_norm_eps: 0.0,
+                    },
+                );
+                tape.execute(&gpu, &[]).unwrap();
+                let got_tree = out_tree.as_slice::<f32>(count * nq * hd).to_vec();
+
+                // 2) Verify EVERY branch path serially with count=1 (writing each path's exact KV!)
+                let paths: [&[usize]; 4] = [&[0, 1, 3, 6, 10, 14], &[0, 1, 3, 7, 12], &[0, 1, 4, 8, 13], &[0, 2, 5, 9]];
+                let out1 = OpsBuffer::new(&gpu, nq * hd * 4, true).unwrap();
+                let mut max_d = 0.0f32;
+                let mut worst = (0usize, 0usize);
+                for path in paths {
+                    for (step, &node) in path.iter().enumerate() {
+                        tape.clear();
+                        tape.kv_write(
+                            k_b.at((base_pos + node) * nk * hd * 4),
+                            v_b.at((base_pos + node) * nk * hd * 4),
+                            kc.as_buf(), vc.as_buf(),
+                            Some(ks.as_buf()), Some(vs.as_buf()),
+                            OpsAttnParams {
+                                count: 1, base_pos: (base_pos + step) as u32, nq: nq as u32, nk: nk as u32,
+                                head_dim: hd as u32, kv_cap: kv_cap as u32, sliding: sliding as u32,
+                                d_rel: d_rel as u32, rel_extent: rel_extent as u32,
+                                has_sink: 5, has_gate: 1, kv_int8, scale, splits: 32,
+                                k_clip_thresh: 0.0, v_norm_eps: 0.0,
+                            },
+                        );
+                        tape.attn_flash(
+                            q_b.at(node * nq * hd * 4), kc.as_buf(), vc.as_buf(),
+                            Some(ks.as_buf()), Some(vs.as_buf()),
+                            Some(rq_b.at(node * nq * d_rel * 4)), Some(rp_b.as_buf()),
+                            Some(sk_b.at(node * nq * 4)), Some(gt_b.at(node * nq * hd * 4)),
+                            out1.as_buf(), Some(pml.as_buf()), Some(po.as_buf()),
+                            OpsAttnParams {
+                                count: 1, base_pos: (base_pos + step) as u32, nq: nq as u32, nk: nk as u32,
+                                head_dim: hd as u32, kv_cap: kv_cap as u32, sliding: sliding as u32,
+                                d_rel: d_rel as u32, rel_extent: rel_extent as u32,
+                                has_sink: 5, has_gate: 1, kv_int8, scale, splits: 32,
+                                k_clip_thresh: 0.0, v_norm_eps: 0.0,
+                            },
+                        );
+                        tape.execute(&gpu, &[]).unwrap();
+                        let d = max_abs_diff(
+                            out1.as_slice::<f32>(nq * hd),
+                            &got_tree[node * nq * hd..(node + 1) * nq * hd],
+                        );
+                        if d > max_d {
+                            max_d = d;
+                            worst = (node, step);
+                        }
+                    }
+                }
+                eprintln!("tree split_nax pos={base_pos} sl={sliding} int8={kv_int8} max_diff={max_d:.3e} worst={worst:?}");
+                assert!(
+                    max_d == 0.0,
+                    "tree split_nax mismatch pos={base_pos} sl={sliding} int8={kv_int8} worst={worst:?} diff={max_d:.3e}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn moe_nax16_f32_parity_and_accuracy() {
+        let gpu = Linear::new().expect("Metal device");
+        let count = 16usize;
+        let n_experts = 16usize;
+        let top_k = 8usize;
+        let hidden = 2304usize;
+        let inter = 1152usize;
+        let x_data = det_vec(count * hidden, 301, 1.5);
+        let r_logits = det_vec(count * n_experts, 302, 2.0);
+        let r_bias = det_vec(n_experts, 303, 0.5);
+
+        for &(fmt, w_scale) in &[(0u32, 0.05f32), (1u32, 0.05f32), (1u32, 0.002f32)] {
+            let qfmt = if fmt == 0 { QuantFormat::NvFp4 } else { QuantFormat::MxFp8 };
+            let mut gate_bufs = Vec::new();
+            let mut up_bufs = Vec::new();
+            let mut down_bufs = Vec::new();
+            let mut gate_deq = Vec::new();
+            let mut up_deq = Vec::new();
+            let mut down_deq = Vec::new();
+            let mut planes_cpu = Vec::new();
+            for e in 0..n_experts {
+                let gw = det_vec(inter * hidden, 400 + e as u32 * 3, w_scale);
+                let uw = det_vec(inter * hidden, 401 + e as u32 * 3, w_scale);
+                let dw = det_vec(hidden * inter, 402 + e as u32 * 3, w_scale);
+                let gq = QuantMatrix::from_f32(qfmt, inter, hidden, &gw).unwrap();
+                let uq = QuantMatrix::from_f32(qfmt, inter, hidden, &uw).unwrap();
+                let dq = QuantMatrix::from_f32(qfmt, hidden, inter, &dw).unwrap();
+                let gs2 = 0.8f32 + 0.03 * e as f32;
+                let us2 = 0.9f32 + 0.02 * e as f32;
+                let ds2 = 0.7f32 + 0.04 * e as f32;
+                gate_deq.push(gq.dequantize_f32().into_iter().map(|v| v * gs2).collect::<Vec<_>>());
+                up_deq.push(uq.dequantize_f32().into_iter().map(|v| v * us2).collect::<Vec<_>>());
+                down_deq.push(dq.dequantize_f32().into_iter().map(|v| v * ds2).collect::<Vec<_>>());
+                let mut gb = OpsBuffer::new(&gpu, gq.as_bytes().len(), true).unwrap();
+                gb.as_mut_slice::<u8>(gq.as_bytes().len()).copy_from_slice(gq.as_bytes());
+                let mut ub = OpsBuffer::new(&gpu, uq.as_bytes().len(), true).unwrap();
+                ub.as_mut_slice::<u8>(uq.as_bytes().len()).copy_from_slice(uq.as_bytes());
+                let mut db = OpsBuffer::new(&gpu, dq.as_bytes().len(), true).unwrap();
+                db.as_mut_slice::<u8>(dq.as_bytes().len()).copy_from_slice(dq.as_bytes());
+                planes_cpu.push(OpsMoePlanePtr {
+                    gate_addr: gb.gpu_address(),
+                    up_addr: ub.gpu_address(),
+                    down_addr: db.gpu_address(),
+                    gate_scale2: gq.tensor_scale() * gs2,
+                    up_scale2: uq.tensor_scale() * us2,
+                    down_scale2: dq.tensor_scale() * ds2,
+                    pad: 0,
+                });
+                gate_bufs.push(gb);
+                up_bufs.push(ub);
+                down_bufs.push(db);
+            }
+            let mut slabs: Vec<*mut c_void> = Vec::new();
+            for b in gate_bufs.iter().chain(up_bufs.iter()).chain(down_bufs.iter()) {
+                slabs.push(b.raw());
+            }
+
+            let x_b = upload_f32(&gpu, &x_data);
+            let rl_b = upload_f32(&gpu, &r_logits);
+            let rb_b = upload_f32(&gpu, &r_bias);
+            let mut pl_b = OpsBuffer::new(&gpu, planes_cpu.len() * std::mem::size_of::<OpsMoePlanePtr>(), true).unwrap();
+            pl_b.as_mut_slice::<OpsMoePlanePtr>(planes_cpu.len()).copy_from_slice(&planes_cpu);
+
+            let ids_ref = OpsBuffer::new(&gpu, count * top_k * 4, true).unwrap();
+            let wts_ref = OpsBuffer::new(&gpu, count * top_k * 4, true).unwrap();
+            let ids_fus = OpsBuffer::new(&gpu, count * top_k * 4, true).unwrap();
+            let wts_fus = OpsBuffer::new(&gpu, count * top_k * 4, true).unwrap();
+            let xh_b = OpsBuffer::new(&gpu, count * hidden * 2, false).unwrap();
+            let mid_b = OpsBuffer::new(&gpu, count * top_k * inter * 2, false).unwrap();
+            let sout_b = OpsBuffer::new(&gpu, count * top_k * hidden * 4, false).unwrap();
+            let ss_b = OpsBuffer::new(&gpu, count * top_k * 8, true).unwrap();
+            let bk_b = OpsBuffer::new(&gpu, count * top_k * std::mem::size_of::<OpsMoeBucket>(), true).unwrap();
+            let meta_b = OpsBuffer::new(&gpu, 16, true).unwrap();
+            let out16 = OpsBuffer::new(&gpu, count * hidden * 4, true).unwrap();
+            let out1 = OpsBuffer::new(&gpu, hidden * 4, true).unwrap();
+
+            let route_scale = 8.0f32;
+            let gate_cap = 4.0f32;
+            let up_cap = 25.0f32;
+            let moe_p = OpsMoeParams {
+                count: count as u32, top_k: top_k as u32, hidden: hidden as u32, inter: inter as u32,
+                fmt, act_mode: 1, gate_cap, up_cap,
+                n_experts: n_experts as u32, fixed_buckets: 0, tile_m: 0,
+                fuse_flags: 0, norm_eps: 0.0, conv_inv_scale: 0.0, pad0: 0, pad1: 0,
+            };
+
+            // Reference routing
+            let mut tape = OpsTape::default();
+            tape.moe_route(
+                rl_b.as_buf(), Some(rb_b.as_buf()), ids_ref.as_buf(), wts_ref.as_buf(),
+                OpsRouteParams { count: count as u32, n_experts: n_experts as u32, top_k: top_k as u32, use_sigmoid: 1, has_bias: 1, route_scale },
+            );
+            tape.execute(&gpu, &[]).unwrap();
+
+            // Batch count=16 with fused route_128_buckets + nax16_f32
+            tape.clear();
+            tape.moe_run_grouped_small(
+                x_b.as_buf(), xh_b.as_buf(), None,
+                Some((rl_b.as_buf(), Some(rb_b.as_buf()), route_scale)),
+                None, None,
+                ids_fus.as_buf(), wts_fus.as_buf(), pl_b.as_buf(),
+                mid_b.as_buf(), sout_b.as_buf(), out16.as_buf(),
+                ss_b.as_buf(), bk_b.as_buf(), Some(meta_b.as_buf()),
+                (count * top_k).min(n_experts), moe_p,
+            );
+            tape.execute(&gpu, &slabs).unwrap();
+
+            assert_eq!(ids_ref.as_slice::<u32>(count * top_k), ids_fus.as_slice::<u32>(count * top_k), "fmt={fmt} fused route top_ids mismatch");
+            let wts_diff = max_abs_diff(wts_ref.as_slice::<f32>(count * top_k), wts_fus.as_slice::<f32>(count * top_k));
+            assert_eq!(wts_diff, 0.0, "fmt={fmt} fused route top_wts diff={wts_diff:.3e}");
+
+            let got16 = out16.as_slice::<f32>(count * hidden).to_vec();
+            let top_ids = ids_fus.as_slice::<u32>(count * top_k);
+            let top_wts = wts_fus.as_slice::<f32>(count * top_k);
+
+            // CPU reference
+            let mut ref_out = vec![0.0f32; count * hidden];
+            for t in 0..count {
+                let xt = &x_data[t * hidden..(t + 1) * hidden];
+                for k in 0..top_k {
+                    let e = top_ids[t * top_k + k] as usize;
+                    let wt = top_wts[t * top_k + k];
+                    let mut mid = vec![0.0f32; inter];
+                    for r in 0..inter {
+                        let g: f32 = gate_deq[e][r * hidden..(r + 1) * hidden].iter().zip(xt.iter()).map(|(a, b)| a * b).sum();
+                        let u: f32 = up_deq[e][r * hidden..(r + 1) * hidden].iter().zip(xt.iter()).map(|(a, b)| a * b).sum();
+                        let sg = 1.0 / (1.0 + (-g).exp());
+                        mid[r] = ((g / gate_cap).tanh() * gate_cap * sg) * ((u / up_cap).tanh() * up_cap);
+                    }
+                    for r in 0..hidden {
+                        let d: f32 = down_deq[e][r * inter..(r + 1) * inter].iter().zip(mid.iter()).map(|(a, b)| a * b).sum();
+                        ref_out[t * hidden + r] += d * wt;
+                    }
+                }
+            }
+            let cpu_diff = max_abs_diff(&got16, &ref_out);
+            let ref_max = ref_out.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
+            // Compare against old SIMT decode path too
+            let out_simt = OpsBuffer::new(&gpu, count * hidden * 4, true).unwrap();
+            tape.clear();
+            tape.moe_run(
+                x_b.as_buf(), ids_ref.as_buf(), wts_ref.as_buf(), pl_b.as_buf(),
+                mid_b.as_buf(), None, out_simt.as_buf(), None, None, None, 0, moe_p,
+            );
+            tape.execute(&gpu, &slabs).unwrap();
+            let simt_vs_cpu = max_abs_diff(out_simt.as_slice::<f32>(count * hidden), &ref_out);
+            let nax_vs_simt = max_abs_diff(&got16, out_simt.as_slice::<f32>(count * hidden));
+
+            // Serial count=1 parity against count=16 (using moe_run_decode_fused just like real ordinary decode!)
+            let mut max_c1_diff = 0.0f32;
+            for t in 0..count {
+                let mut mp1 = moe_p;
+                mp1.count = 1;
+                tape.clear();
+                tape.moe_run_decode_fused(
+                    x_b.at(t * hidden * 4),
+                    ids_fus.as_buf(), wts_fus.as_buf(), pl_b.as_buf(),
+                    mid_b.as_buf(), out1.as_buf(),
+                    None,
+                    Some((rl_b.at(t * n_experts * 4), Some(rb_b.as_buf()), route_scale)),
+                    None,
+                    mp1,
+                );
+                tape.execute(&gpu, &slabs).unwrap();
+                let d = max_abs_diff(out1.as_slice::<f32>(hidden), &got16[t * hidden..(t + 1) * hidden]);
+                max_c1_diff = max_c1_diff.max(d);
+            }
+            eprintln!("moe_nax16_f32 fmt={fmt} w_scale={w_scale} ref_max={ref_max:.4} cpu_diff={cpu_diff:.3e} simt_vs_cpu={simt_vs_cpu:.3e} nax_vs_simt={nax_vs_simt:.3e} c1_vs_c16={max_c1_diff:.3e}");
+            assert!(cpu_diff < ref_max * 5e-3 + 1e-3, "fmt={fmt} w_scale={w_scale} cpu_diff={cpu_diff:.3e} ref_max={ref_max:.4}");
+            assert_eq!(max_c1_diff, 0.0, "fmt={fmt} count=1 vs count=16 not bit-exact: {max_c1_diff:.3e}");
+        }
     }
 }

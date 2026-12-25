@@ -995,6 +995,13 @@ impl<'a> Scheduler<'a> {
                                         session.observe_verify_timing(count, hits, ms);
                                     }
                                 }
+                                if std::env::var_os("EMLX_DFLASH_DEBUG").is_some() {
+                                    eprintln!(
+                                        "[df-dbg] pos={} tree={} ver={} acc={} target_ms={:.2} draft_ms={:.2} sharp={:.2} misses={}",
+                                        sequence.computed, used_tree, count, hits,
+                                        target_ms.unwrap_or(-1.0), session.debug_draft_ms(), session.debug_sharp(), misses_delta
+                                    );
+                                }
                             }
                             if self.builtin_mtp && count > 0 {
                                 sequence.mtp_acc_ewma = 0.7 * sequence.mtp_acc_ewma + 0.3 * (hits as f32);
@@ -1083,7 +1090,7 @@ impl<'a> Scheduler<'a> {
                                 let sequence = self.sequences.get_mut(&handle).ok_or("scheduled decoder disappeared")?;
                                 if let (Some(df), Some(session)) = (self.dflash, &mut sequence.dflash) {
                                     let anchor = *ids.last().expect("nonempty ids");
-                                    let use_tree = seq_count == 1 && cap >= 2;
+                                    let use_tree = seq_count == 1 && cap >= 2 && decoder.supports_tree_verify();
                                     if use_tree {
                                         let tree = df.propose_tree(
                                             session, self.checkpoint, &self.head, anchor, cap, &self.stop_ids,

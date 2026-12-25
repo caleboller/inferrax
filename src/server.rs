@@ -2195,7 +2195,7 @@ impl Server {
                     let chat_tok =
                         ChatTokenizer::load(&cfg_for_thread.model_dir, &model_type, eos_ids)?;
                     let draft = if let Some(dpath) = &cfg_for_thread.draft_dir {
-                        if model.is_inkling2_mtp_target() {
+                        if model.is_inkling2_mtp_target() && !Checkpoint::is_dflash2_dir(dpath) {
                             model.set_mtp_path(dpath, cfg_for_thread.draft_format)?;
                             None
                         } else {
@@ -2243,10 +2243,11 @@ impl Server {
                 let mut builtin_mtp_depth = 0usize;
                 let sched_res = match &draft {
                     Some(df) => {
+                        let draft_limit = df.max_tree_drafts();
                         let max_d = if cfg_for_thread.lookahead > 0 {
-                            cfg_for_thread.lookahead.min(df.max_tree_drafts())
+                            cfg_for_thread.lookahead.min(draft_limit)
                         } else {
-                            df.max_tree_drafts()
+                            draft_limit
                         };
                         Scheduler::with_options(
                             &model,

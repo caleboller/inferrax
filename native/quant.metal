@@ -1781,7 +1781,7 @@ inline void quant_nax_mx_wa16_impl(device half *A, device uchar *W, device uchar
     auto tC = tensor<device float, dextents<int, 2>, tensor_inline>(
         dst + ulong(m0) * N + n0, dextents<int, 2>(n_rem, m_rem), array<int, 2>{1, N});
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-        BM, BN, static_cast<int>(dynamic_extent), false, true, false,
+        BM, BN, static_cast<int>(dynamic_extent), false, true, true,
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
     mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
     op.run(tA, tB, tC);
@@ -2152,7 +2152,7 @@ inline void quant_nax_swiglu_mx_impl(device half *A, device uchar *WG, device uc
                      tensor_blockwise<tensor_plane_scales, device metal_fp8_ue8m0_format, 32, 1>>(
         reinterpret_cast<WPtr>(WU + ulong(n0) * rb), dextents<int, 2>(K, n_rem), su_sc);
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-        BM, BN, static_cast<int>(dynamic_extent), false, true, false,
+        BM, BN, static_cast<int>(dynamic_extent), false, true, true,
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
     mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
     auto cG = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tG), float>();
@@ -2276,7 +2276,7 @@ inline void quant_nax_swiglu_mx_sk_impl(device half *A, device uchar *WG, device
     auto tC = tensor<device float, dextents<int, 2>, tensor_inline>(
         dst + ulong(m0) * N + n0, dextents<int, 2>(n_rem, m_rem), array<int, 2>{1, N});
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-        16, 64, static_cast<int>(dynamic_extent), false, true, false,
+        16, 64, static_cast<int>(dynamic_extent), false, true, true,
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
     mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
     op.run(tA, tB, tC);

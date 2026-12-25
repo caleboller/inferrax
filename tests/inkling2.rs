@@ -1376,3 +1376,103 @@ fn inkling2_dspark_speculative_and_conv_rollback_bit_exact_parity() {
         );
     }
 }
+
+#[test]
+fn inkling2_branching_tree_verify_conv_kv_bit_exact_parity() {
+    let (dir, oracle) = build_fixture(true, 0x55aa_1234);
+    let prompt = vec![3u32, 7, 12, 1, 9, 4, 15, 0, 6, 11, 2, 8];
+    let gen_steps = 24usize;
+    let vocab = oracle.unpadded_vocab as u32;
+
+    for mode in [KvCacheMode::Fp16, KvCacheMode::Int8] {
+        let mut ckpt = unsafe { Checkpoint::open(&dir.0) }.unwrap();
+        ckpt.set_shared_cache_bytes(64 << 20);
+        ckpt.set_kv_cache(mode);
+
+        // 1) Ordinary step-by-step greedy reference
+        let mut dec_ord = ckpt.decoder().unwrap();
+        let mut ref_toks = Vec::with_capacity(gen_steps);
+        let mut tok = dec_ord.greedy(&prompt).unwrap();
+        ref_toks.push(tok);
+        while ref_toks.len() < gen_steps {
+            tok = dec_ord.greedy(&[tok]).unwrap();
+            ref_toks.push(tok);
+        }
+
+        // 2) Branching tree verify exercising non-trunk acceptance, mid-tree fork,
+        //    all-reject, sliding+global KV compaction, and non-contiguous conv_hist rollback.
+        let mut dec_tree = ckpt.decoder().unwrap();
+        let mut tree_toks = Vec::with_capacity(gen_steps);
+        let mut cur = dec_tree.greedy(&prompt).unwrap();
+        tree_toks.push(cur);
+
+        let wrong = |t: u32, delta: u32| (t + delta) % vocab;
+        let mut round = 0usize;
+        while tree_toks.len() + 6 < gen_steps {
+            let pos = tree_toks.len();
+            let r0 = ref_toks[pos];
+            let r1 = ref_toks.get(pos + 1).copied().unwrap_or(0);
+            let r2 = ref_toks.get(pos + 2).copied().unwrap_or(0);
+            let (toks, parents): (Vec<u32>, Vec<i8>) = match round % 4 {
+                // Non-trunk branch: 0 -> 6 -> 7 (skips indices 1..5 completely!)
+                0 => (
+                    vec![
+                        cur,
+                        wrong(r0, 1), wrong(r1, 2), wrong(r2, 3),
+                        wrong(r1, 4), wrong(r2, 5),
+                        r0, r1,
+                    ],
+                    vec![-1, 0, 1, 2, 1, 4, 0, 6],
+                ),
+                // Mid-tree fork: 0 -> 1 -> 4 -> 5 (skips 2, 3 and 6..9!)
+                1 => (
+                    vec![
+                        cur,
+                        r0, wrong(r1, 1), wrong(r2, 2),
+                        r1, r2,
+                        wrong(r0, 3), wrong(r1, 4), wrong(r2, 5), wrong(r2, 6),
+                    ],
+                    vec![-1, 0, 1, 2, 1, 4, 0, 6, 6, 7],
+                ),
+                // All-reject on branching tree (emits only bonus token at root 0)
+                2 => (
+                    vec![
+                        cur,
+                        wrong(r0, 1), wrong(r1, 2),
+                        wrong(r0, 3), wrong(r1, 4),
+                        wrong(r0, 5),
+                    ],
+                    vec![-1, 0, 1, 0, 3, 0],
+                ),
+                // Trunk chain with sibling decoys: 0 -> 1 -> 2 -> 3
+                _ => (
+                    vec![
+                        cur,
+                        r0, r1, r2,
+                        wrong(r0, 2), wrong(r1, 3), wrong(r2, 4),
+                    ],
+                    vec![-1, 0, 1, 2, 0, 1, 2],
+                ),
+            };
+            let emitted = dec_tree.verify_tree_greedy(&toks, &parents).unwrap();
+            assert!(!emitted.is_empty(), "empty tree verify emission (mode={mode:?} round={round})");
+            for &t in &emitted {
+                cur = t;
+                tree_toks.push(t);
+                if tree_toks.len() >= gen_steps {
+                    break;
+                }
+            }
+            round += 1;
+        }
+        // Finish with ordinary step-by-step greedy to verify post-tree conv + KV state integrity!
+        while tree_toks.len() < gen_steps {
+            cur = dec_tree.greedy(&[cur]).unwrap();
+            tree_toks.push(cur);
+        }
+        assert_eq!(
+            tree_toks, ref_toks,
+            "Branching tree verify diverged from ordinary greedy (mode={mode:?})"
+        );
+    }
+}

@@ -11,8 +11,8 @@ use crate::checkpoint::{Checkpoint, KvCacheMode};
 use crate::dspark::DsparkSession;
 use crate::linear::{Linear, NativeProjection};
 use crate::ops::{
-    build_moe_buckets, OpsAttnParams, OpsBuf, OpsBuffer, OpsMoeBucket, OpsMoeParams,
-    OpsMoePlanePtr, OpsRouteParams, OpsTape,
+    OpsAttnParams, OpsBuf, OpsBuffer, OpsConvRestoreItem, OpsMoeBucket, OpsMoeParams,
+    OpsMoePlanePtr, OpsRouteParams, OpsTape, OpsTreeKvLayerItem, OpsTreeKvParams, OpsTreeMeta,
 };
 use crate::quant::QuantFormat;
 use serde_json::Value;
@@ -20,7 +20,7 @@ use std::collections::HashSet;
 use std::ffi::c_void;
 use std::rc::Rc;
 
-const PREFILL_CHUNK: usize = 1024;
+const PREFILL_CHUNK: usize = 2048;
 const SPLIT_K_PARTS: u32 = 32;
 
 #[derive(Clone, Debug)]
@@ -382,8 +382,10 @@ struct Scratch {
     attn_proj_out: OpsBuffer,
     dyn_kw: OpsBuffer,
     dyn_vw: OpsBuffer,
+    part_splits: usize,
     part_ml: OpsBuffer,
     part_o: OpsBuffer,
+    tree_meta: OpsBuffer,
     resid: OpsBuffer,
     mlp_in: OpsBuffer,
     mlp_out: OpsBuffer,
@@ -441,8 +443,8 @@ impl Scratch {
                 OpsBuffer::new(gpu, cap * h * 4, false)?,
                 OpsBuffer::new(gpu, cap * h * 4, false)?,
             ],
-            x_h: OpsBuffer::new(gpu, cap.max(24) * max_dim * 2, false)?,
-            x_sum: OpsBuffer::new(gpu, cap.max(24) * (max_dim / 64).max(1) * 4, false)?,
+            x_h: OpsBuffer::new(gpu, cap.max(48) * max_dim * 2, false)?,
+            x_sum: OpsBuffer::new(gpu, cap.max(48) * (max_dim / 64).max(1) * 4, false)?,
             mixed: OpsBuffer::new(gpu, 3 * cap * h * 4, false)?,
             q_in: OpsBuffer::new(gpu, cap * h * 4, false)?,
             k_in: OpsBuffer::new(gpu, cap * h * 4, false)?,
@@ -459,8 +461,10 @@ impl Scratch {
             attn_proj_out: OpsBuffer::new(gpu, cap * h * 4, false)?,
             dyn_kw: OpsBuffer::new(gpu, cap * max_nk * 4 * 4, false)?,
             dyn_vw: OpsBuffer::new(gpu, cap * max_nk * 4 * 4, false)?,
-            part_ml: OpsBuffer::new(gpu, 8 * max_nq * (SPLIT_K_PARTS as usize) * 8, false)?,
-            part_o: OpsBuffer::new(gpu, 8 * max_nq * (SPLIT_K_PARTS as usize) * max_hd * 4, false)?,
+            part_splits: 64,
+            part_ml: OpsBuffer::new(gpu, 16 * max_nq * 64 * 8, false)?,
+            part_o: OpsBuffer::new(gpu, 16 * max_nq * 64 * max_hd * 4, false)?,
+            tree_meta: OpsBuffer::new(gpu, 256, true)?,
             resid: OpsBuffer::new(gpu, cap * h * 4, false)?,
             mlp_in: OpsBuffer::new(gpu, cap * h * 4, false)?,
             mlp_out: OpsBuffer::new(gpu, cap * h * 4, false)?,
@@ -496,11 +500,11 @@ impl Scratch {
             route_logits: OpsBuffer::new(gpu, cap * cfg.n_experts * 4, false)?,
             top_ids: OpsBuffer::new(gpu, cap * cfg.top_k * 4, true)?,
             top_wts: OpsBuffer::new(gpu, cap * cfg.top_k * 4, true)?,
-            moe_x_h: OpsBuffer::new(gpu, 8 * h * 2, false)?,
+            moe_x_h: OpsBuffer::new(gpu, cap.min(64).max(16) * h * 2, false)?,
             moe_mid: OpsBuffer::new(gpu, cap * cfg.top_k * cfg.inter * 2, false)?,
             moe_slot_out: OpsBuffer::new(
                 gpu,
-                (cap * cfg.top_k * h * 2).max(8 * cfg.top_k * h * 4),
+                (cap * cfg.top_k * h * 2).max(cap.min(64).max(16) * cfg.top_k * h * 4),
                 false,
             )?,
             moe_sorted: OpsBuffer::new(gpu, cap * cfg.top_k * 8, true)?,
@@ -512,10 +516,31 @@ impl Scratch {
             moe_bucket_meta: OpsBuffer::new(gpu, 16, false)?,
             moe_planes,
             logits: OpsBuffer::new(gpu, cfg.vocab * 4, true)?,
-            win_ids: OpsBuffer::new(gpu, 8 * n_tiles * 4, true)?,
-            win_vals: OpsBuffer::new(gpu, 8 * n_tiles * 4, true)?,
+            win_ids: OpsBuffer::new(gpu, 16 * n_tiles * 4, true)?,
+            win_vals: OpsBuffer::new(gpu, 16 * n_tiles * 4, true)?,
         })
     }
+
+    fn ensure_part_splits(&mut self, gpu: &Linear, cfg: &Inkling2Config, need_splits: usize) -> Result<(), String> {
+        if need_splits <= self.part_splits {
+            return Ok(());
+        }
+        let next = need_splits.next_power_of_two().min(128);
+        let max_nq = cfg.n_heads.max(cfg.swa_n_heads);
+        let max_hd = cfg.head_dim.max(cfg.swa_head_dim);
+        self.part_ml = OpsBuffer::new(gpu, 16 * max_nq * next * 8, false)?;
+        self.part_o = OpsBuffer::new(gpu, 16 * max_nq * next * max_hd * 4, false)?;
+        self.part_splits = next;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PendingTreeAccept {
+    base_pos: usize,
+    path: Vec<u8>,
+    conv_rows: [u8; 3],
+    need_kv_compact: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -557,12 +582,16 @@ pub(crate) struct Inkling2 {
     scratch: Scratch,
     dspark: Option<DsparkSession>,
     pending_mtp_commit: Option<PendingMtpCommit>,
+    pending_tree_accept: Option<PendingTreeAccept>,
     taps: Option<OpsBuffer>,
+    taps_shared: bool,
+    taps_count: usize,
     conv_hist: Vec<[OpsBuffer; 4]>,
+    conv_restore_tbl: Option<OpsBuffer>,
+    tree_kv_tbl: OpsBuffer,
+    tree_kv_dirty: bool,
     tape: OpsTape,
     emb_scratch: Vec<f32>,
-    sorted_scratch: Vec<u32>,
-    buckets_scratch: Vec<OpsMoeBucket>,
     cached_resident_key: Option<(usize, usize, usize)>,
     cached_resident_slabs: Vec<*mut c_void>,
 }
@@ -721,7 +750,20 @@ impl Inkling2 {
             let sink_proj = c.native_projection(&format!("{ap}.sink_proj"))?;
             let q_scale = upload_f32_tensor(c, gpu, &format!("{ap}.q_scale"))?;
             let rel_scale = upload_f32_tensor(c, gpu, &format!("{ap}.rel_scale"))?;
-            let rel_proj = upload_f32_tensor(c, gpu, &format!("{ap}.rel_proj"))?;
+            let rel_proj = {
+                let raw = c.values(&format!("{ap}.rel_proj"))?;
+                if cfg.d_rel > 0 && raw.len() == cfg.d_rel * rel_extent {
+                    let mut trans = vec![0.0f32; raw.len()];
+                    for rd in 0..cfg.d_rel {
+                        for dist in 0..rel_extent {
+                            trans[dist * cfg.d_rel + rd] = raw[rd * rel_extent + dist];
+                        }
+                    }
+                    upload_f32_slice(gpu, &trans)?
+                } else {
+                    upload_f32_slice(gpu, &raw)?
+                }
+            };
 
             let kv_conv = if is_sliding {
                 KvConvWeights::Static {
@@ -918,6 +960,11 @@ impl Inkling2 {
             OpsBuffer::zero_many(gpu, &zero_refs);
         }
         let scratch = Scratch::new(gpu, &cfg, 1)?;
+        let tree_kv_tbl = OpsBuffer::new(
+            gpu,
+            visits.len().max(1) * std::mem::size_of::<OpsTreeKvLayerItem>(),
+            true,
+        )?;
         let limit = cfg.max_pos.min(131_072);
 
         Ok(Self {
@@ -937,12 +984,16 @@ impl Inkling2 {
             scratch,
             dspark: None,
             pending_mtp_commit: None,
+            pending_tree_accept: None,
             taps: None,
+            taps_shared: false,
+            taps_count: 0,
             conv_hist: Vec::new(),
+            conv_restore_tbl: None,
+            tree_kv_tbl,
+            tree_kv_dirty: true,
             tape: OpsTape::default(),
             emb_scratch: Vec::new(),
-            sorted_scratch: Vec::new(),
-            buckets_scratch: Vec::new(),
             cached_resident_key: None,
             cached_resident_slabs: Vec::new(),
         })
@@ -963,8 +1014,8 @@ impl Inkling2 {
         let h = self.cfg.hidden;
         let mut hist = Vec::with_capacity(self.visits.len());
         for vc in &self.visits {
-            let kv_b = 11 * vc.nk * vc.hd * 4;
-            let h_b = 11 * h * 4;
+            let kv_b = 19 * vc.nk * vc.hd * 4;
+            let h_b = 19 * h * 4;
             hist.push([
                 OpsBuffer::new(gpu, kv_b, false)?,
                 OpsBuffer::new(gpu, kv_b, false)?,
@@ -973,6 +1024,43 @@ impl Inkling2 {
             ]);
         }
         self.conv_hist = hist;
+        let h4 = (h >> 2) as u32;
+        let mut tbl = OpsBuffer::new(
+            gpu,
+            (self.visits.len() * 4).max(1) * std::mem::size_of::<OpsConvRestoreItem>(),
+            true,
+        )?;
+        {
+            let items = tbl.as_mut_slice::<OpsConvRestoreItem>(self.visits.len() * 4);
+            for (i, (vc, ch)) in self.visits.iter().zip(&self.conv_hist).enumerate() {
+                let kv4 = ((vc.nk * vc.hd) >> 2) as u32;
+                items[i * 4 + 0] = OpsConvRestoreItem {
+                    state_addr: vc.convs[0].gpu_address(),
+                    hist_addr: ch[0].gpu_address(),
+                    ch4: kv4,
+                    pad: 0,
+                };
+                items[i * 4 + 1] = OpsConvRestoreItem {
+                    state_addr: vc.convs[1].gpu_address(),
+                    hist_addr: ch[1].gpu_address(),
+                    ch4: kv4,
+                    pad: 0,
+                };
+                items[i * 4 + 2] = OpsConvRestoreItem {
+                    state_addr: vc.convs[2].gpu_address(),
+                    hist_addr: ch[2].gpu_address(),
+                    ch4: h4,
+                    pad: 0,
+                };
+                items[i * 4 + 3] = OpsConvRestoreItem {
+                    state_addr: vc.convs[3].gpu_address(),
+                    hist_addr: ch[3].gpu_address(),
+                    ch4: h4,
+                    pad: 0,
+                };
+            }
+        }
+        self.conv_restore_tbl = Some(tbl);
         Ok(())
     }
 
@@ -990,6 +1078,8 @@ impl Inkling2 {
                 n_taps * self.scratch.cap * self.cfg.hidden * 4,
                 false,
             )?);
+            self.taps_shared = false;
+            self.taps_count = n_taps;
             self.dspark = Some(session);
         }
         self.ensure_conv_hist(gpu)?;
@@ -998,17 +1088,109 @@ impl Inkling2 {
     }
 
     fn encode_conv_restore(&mut self, keep: usize) {
+        let rows = [keep as u8, (keep + 1) as u8, (keep + 2) as u8];
+        self.encode_conv_restore_rows(rows);
+    }
+
+    fn encode_conv_restore_rows(&mut self, rows: [u8; 3]) {
         let h = self.cfg.hidden;
+        if let Some(tbl) = &self.conv_restore_tbl {
+            let mut max_ch = h;
+            let mut res: Vec<OpsBuf> = Vec::with_capacity(self.visits.len() * 8);
+            for (vc, ch) in self.visits.iter().zip(&self.conv_hist) {
+                max_ch = max_ch.max(vc.nk * vc.hd);
+                for k in 0..4 {
+                    res.push(vc.convs[k].as_buf());
+                    res.push(ch[k].as_buf());
+                }
+            }
+            self.tape.conv_hist_restore_batch(
+                tbl.as_buf(),
+                self.visits.len() * 4,
+                max_ch,
+                rows,
+                &res,
+            );
+            return;
+        }
         for (vc, ch) in self.visits.iter().zip(&self.conv_hist) {
             let kv_ch = vc.nk * vc.hd;
-            self.tape.conv_hist(vc.convs[0].as_buf(), None, ch[0].as_buf(), keep, kv_ch, true);
-            self.tape.conv_hist(vc.convs[1].as_buf(), None, ch[1].as_buf(), keep, kv_ch, true);
-            self.tape.conv_hist(vc.convs[2].as_buf(), None, ch[2].as_buf(), keep, h, true);
-            self.tape.conv_hist(vc.convs[3].as_buf(), None, ch[3].as_buf(), keep, h, true);
+            self.tape.conv_hist_rows(vc.convs[0].as_buf(), ch[0].as_buf(), kv_ch, rows);
+            self.tape.conv_hist_rows(vc.convs[1].as_buf(), ch[1].as_buf(), kv_ch, rows);
+            self.tape.conv_hist_rows(vc.convs[2].as_buf(), ch[2].as_buf(), h, rows);
+            self.tape.conv_hist_rows(vc.convs[3].as_buf(), ch[3].as_buf(), h, rows);
+        }
+    }
+
+    fn sync_tree_kv_tbl(&mut self) {
+        if !self.tree_kv_dirty {
+            return;
+        }
+        let items = self.tree_kv_tbl.as_mut_slice::<OpsTreeKvLayerItem>(self.visits.len());
+        for (it, vc) in items.iter_mut().zip(&self.visits) {
+            *it = OpsTreeKvLayerItem {
+                k_addr: vc.k_cache.gpu_address(),
+                v_addr: vc.v_cache.gpu_address(),
+                ks_addr: vc.k_scales.as_ref().map_or(0, OpsBuffer::gpu_address),
+                vs_addr: vc.v_scales.as_ref().map_or(0, OpsBuffer::gpu_address),
+                nk: vc.nk as u32,
+                head_dim: vc.hd as u32,
+                kv_cap: vc.kv_cap as u32,
+                sliding: u32::from(vc.is_sliding),
+            };
+        }
+        self.tree_kv_dirty = false;
+    }
+
+    fn encode_tree_accept(&mut self, acc: &PendingTreeAccept) {
+        self.encode_conv_restore_rows(acc.conv_rows);
+        if acc.need_kv_compact {
+            self.sync_tree_kv_tbl();
+            let mut path_arr = [0u8; 16];
+            for (j, &p) in acc.path.iter().enumerate().take(16) {
+                path_arr[j] = p;
+            }
+            let mut max_nk = 1usize;
+            let mut res: Vec<OpsBuf> = Vec::with_capacity(self.visits.len() * 4);
+            for vc in &self.visits {
+                max_nk = max_nk.max(vc.nk);
+                res.push(vc.k_cache.as_buf());
+                res.push(vc.v_cache.as_buf());
+                if let Some(ks) = &vc.k_scales {
+                    res.push(ks.as_buf());
+                }
+                if let Some(vs) = &vc.v_scales {
+                    res.push(vs.as_buf());
+                }
+            }
+            let p = OpsTreeKvParams {
+                base_pos: acc.base_pos as u32,
+                keep: acc.path.len() as u32,
+                nk: max_nk as u32,
+                head_dim: 0,
+                kv_cap: 0,
+                sliding: 0,
+                kv_int8: u32::from(self.kv_int8),
+                pad0: self.visits.len() as u32,
+                path: path_arr,
+            };
+            self.tape.tree_accept_kv_batch(
+                self.tree_kv_tbl.as_buf(),
+                self.visits.len(),
+                max_nk,
+                p,
+                &res,
+            );
         }
     }
 
     fn flush_pending_mtp(&mut self, gpu: &Linear) -> Result<(), String> {
+        if let Some(acc) = self.pending_tree_accept.take() {
+            self.tape.clear();
+            self.encode_tree_accept(&acc);
+            self.tape.execute(gpu, &[])?;
+            self.tape.clear();
+        }
         let Some(commit) = self.pending_mtp_commit.take() else {
             return Ok(());
         };
@@ -1091,34 +1273,44 @@ impl Inkling2 {
         Ok(drafts)
     }
 
-    pub(crate) fn verify_greedy_mtp(
+    pub(crate) fn verify_greedy_capturing(
         &mut self,
         c: &Checkpoint,
         tokens: &[u32],
         start: usize,
-    ) -> Result<(Vec<u32>, usize), String> {
-        if tokens.is_empty() || tokens.len() > 8 {
-            return Err(format!("inkling2 verify window {} out of 1..=8", tokens.len()));
+        capture_layers: Option<&[usize]>,
+    ) -> Result<(Vec<u32>, usize, Vec<Vec<f32>>), String> {
+        if tokens.is_empty() || tokens.len() > 16 {
+            return Err(format!("inkling2 verify window {} out of 1..=16", tokens.len()));
         }
         let gpu = c.gpu()?;
-        self.flush_pending_mtp(gpu)?;
+        if self.pending_mtp_commit.is_some() {
+            self.flush_pending_mtp(gpu)?;
+        }
         if tokens.len() == 1 {
-            let (_, ids) = self.forward_chunk(
+            let (_, ids, captured) = self.forward_chunk(
                 c,
                 tokens,
                 start,
                 ChunkMode::EmitLast { need_logits: false },
+                capture_layers,
+                None,
+                0,
             )?;
-            return Ok((ids, 0));
+            return Ok((ids, 0, captured));
         }
         self.ensure_conv_hist(gpu)?;
-        let (_, target_ids) = self.forward_chunk(c, tokens, start, ChunkMode::VerifyAll)?;
+        let (_, target_ids, mut captured) =
+            self.forward_chunk(c, tokens, start, ChunkMode::VerifyAll, capture_layers, None, 0)?;
         let accepted = target_ids
             .iter()
             .zip(&tokens[1..])
             .take_while(|(a, b)| a == b)
             .count();
         let keep = accepted + 1;
+        if capture_layers.is_some() {
+            captured.truncate(keep);
+        }
         if self.mtp_active && self.dspark.is_some() {
             self.pending_mtp_commit = Some(PendingMtpCommit {
                 base_pos: start,
@@ -1126,12 +1318,100 @@ impl Inkling2 {
                 keep,
             });
         } else if keep < tokens.len() {
-            self.tape.clear();
-            self.encode_conv_restore(keep);
-            self.tape.execute(gpu, &[])?;
-            self.tape.clear();
+            // Defer conv rollback to the start of the next forward_chunk CB (zero extra wait!).
+            self.pending_tree_accept = Some(PendingTreeAccept {
+                base_pos: start,
+                path: (0..keep as u8).collect(),
+                conv_rows: [keep as u8, (keep + 1) as u8, (keep + 2) as u8],
+                need_kv_compact: false,
+            });
         }
-        Ok((target_ids[..keep].to_vec(), 0))
+        Ok((target_ids[..keep].to_vec(), 0, captured))
+    }
+
+    /// Speculative tree verification (`tokens.len() <= 16`, `parents[0] = -1`, `0 <= parents[i] < i`),
+    /// returning `(accepted_plus_bonus_ids, 0, path_captured)` with deferred GPU conv+KV commit.
+    pub(crate) fn verify_tree_capturing(
+        &mut self,
+        c: &Checkpoint,
+        tokens: &[u32],
+        parents: &[i8],
+        start: usize,
+        capture_layers: Option<&[usize]>,
+    ) -> Result<(Vec<u32>, usize, Vec<Vec<f32>>), String> {
+        let n = tokens.len();
+        if n != parents.len() || !(2..=16).contains(&n) || parents[0] != -1 {
+            return Err(format!("inkling2 invalid tree verify window len={n}"));
+        }
+        let mut meta = OpsTreeMeta {
+            tree_mode: 1,
+            parents: [-1i8; 16],
+            depths: [0u8; 16],
+            anc_mask: [0u16; 16],
+        };
+        meta.anc_mask[0] = 1u16;
+        for i in 1..n {
+            let p = parents[i];
+            if p < 0 || (p as usize) >= i {
+                return Err(format!("inkling2 invalid tree parent {p} at node {i}"));
+            }
+            meta.parents[i] = p;
+            meta.depths[i] = meta.depths[p as usize] + 1;
+            meta.anc_mask[i] = meta.anc_mask[p as usize] | (1u16 << i);
+        }
+        let gpu = c.gpu()?;
+        if self.pending_mtp_commit.is_some() {
+            self.flush_pending_mtp(gpu)?;
+        }
+        self.ensure_conv_hist(gpu)?;
+        self.scratch.tree_meta.as_mut_slice::<OpsTreeMeta>(1)[0] = meta;
+        let tree_buf = self.scratch.tree_meta.as_buf();
+        let (_, target_ids, mut captured) = self.forward_chunk(
+            c,
+            tokens,
+            start,
+            ChunkMode::VerifyAll,
+            capture_layers,
+            Some(tree_buf),
+            0,
+        )?;
+        let mut path: Vec<u8> = Vec::with_capacity(n);
+        let mut emitted: Vec<u32> = Vec::with_capacity(n);
+        let mut cur = 0usize;
+        path.push(0);
+        loop {
+            let pred = target_ids[cur];
+            emitted.push(pred);
+            if let Some(child) =
+                (cur + 1..n).find(|&j| parents[j] as usize == cur && tokens[j] == pred)
+            {
+                path.push(child as u8);
+                cur = child;
+            } else {
+                break;
+            }
+        }
+        let keep = path.len();
+        let path_captured = if capture_layers.is_some() && captured.len() == n {
+            path.iter()
+                .map(|&idx| std::mem::take(&mut captured[idx as usize]))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let conv_rows = match keep {
+            1 => [1u8, 2u8, 3u8 + path[0]],
+            2 => [2u8, 3u8 + path[0], 3u8 + path[1]],
+            _ => [3u8 + path[keep - 3], 3u8 + path[keep - 2], 3u8 + path[keep - 1]],
+        };
+        let need_kv_compact = path.iter().enumerate().any(|(j, &p)| p as usize != j);
+        self.pending_tree_accept = Some(PendingTreeAccept {
+            base_pos: start,
+            path,
+            conv_rows,
+            need_kv_compact,
+        });
+        Ok((emitted, 0, path_captured))
     }
 
     pub(crate) fn context_limit(&self) -> usize {
@@ -1150,16 +1430,25 @@ impl Inkling2 {
         if count > self.scratch.cap {
             let new_cap = count.next_power_of_two();
             self.scratch = Scratch::new(gpu, &self.cfg, new_cap)?;
-            if let Some(ds) = &self.dspark {
-                let n_taps = ds.target_layer_ids().len();
+            if self.taps.is_some() && self.taps_count > 0 {
                 self.taps = Some(OpsBuffer::new(
                     gpu,
-                    n_taps * new_cap * self.cfg.hidden * 4,
-                    false,
+                    self.taps_count * new_cap * self.cfg.hidden * 4,
+                    self.taps_shared,
                 )?);
             }
             self.cached_resident_key = None;
             self.cached_resident_slabs.clear();
+        }
+        Ok(())
+    }
+
+    fn ensure_external_taps(&mut self, gpu: &Linear, n_taps: usize) -> Result<(), String> {
+        let need_bytes = n_taps * self.scratch.cap * self.cfg.hidden * 4;
+        if self.taps.is_none() || !self.taps_shared || self.taps_count < n_taps {
+            self.taps = Some(OpsBuffer::new(gpu, need_bytes, true)?);
+            self.taps_shared = true;
+            self.taps_count = n_taps;
         }
         Ok(())
     }
@@ -1182,11 +1471,11 @@ impl Inkling2 {
     ) {
         tape.message_pair_norm(x, msg, pair, count, hidden, eps);
         tape.project(ctrl.down, pair, OpsBuf::NULL, OpsBuf::NULL, hid, count, false);
-        if count <= 8 {
+        if count <= 8 || count >= 32 {
             if let (Some((fb, fo, frows, fcols)), Some((gb, go, grows, gcols))) =
                 (ctrl.forget.bf16_dense_raw(), ctrl.gain.bf16_dense_raw())
             {
-                if frows == hidden && grows == hidden && fcols == gcols && fcols <= 128 && fcols % 4 == 0 {
+                if frows == hidden && grows == hidden && fcols == gcols && fcols <= 128 && fcols % 4 == 0 && (count <= 8 || fcols % 32 == 0) {
                     tape.message_gate_proj_apply(
                         x,
                         msg,
@@ -1233,7 +1522,7 @@ impl Inkling2 {
                 return Err("interrupted".into());
             }
             let take = (tokens.len() - off).min(PREFILL_CHUNK);
-            let _ = self.forward_chunk(c, &tokens[off..off + take], cur_pos, ChunkMode::Advance)?;
+            let _ = self.forward_chunk(c, &tokens[off..off + take], cur_pos, ChunkMode::Advance, None, None, 0)?;
             cur_pos += take;
             off += take;
         }
@@ -1249,6 +1538,20 @@ impl Inkling2 {
         pos: usize,
         need_logits: bool,
     ) -> Result<(Vec<f32>, u32), String> {
+        let (logits, tok, _) =
+            self.forward_tokens_capturing(c, tokens, pos, need_logits, true, None)?;
+        Ok((logits, tok.unwrap_or(0)))
+    }
+
+    pub(crate) fn forward_tokens_capturing(
+        &mut self,
+        c: &Checkpoint,
+        tokens: &[u32],
+        pos: usize,
+        need_logits: bool,
+        emit: bool,
+        capture_layers: Option<&[usize]>,
+    ) -> Result<(Vec<f32>, Option<u32>, Vec<Vec<f32>>), String> {
         if tokens.is_empty() {
             return Err("inkling2: empty token slice".into());
         }
@@ -1260,11 +1563,16 @@ impl Inkling2 {
             ));
         }
         let gpu = c.gpu()?;
-        self.flush_pending_mtp(gpu)?;
+        if self.pending_mtp_commit.is_some() {
+            self.flush_pending_mtp(gpu)?;
+        }
         let mut last_logits = Vec::new();
-        let mut last_tok = 0u32;
+        let mut last_tok = None;
+        let mut captured_all = Vec::new();
         let mut cur_pos = pos;
         let total = tokens.len();
+        // DFlash2 sliding window is <= 2048; only materialize tail captures on long prompts.
+        let cap_keep_from = total.saturating_sub(2048);
         let mut off = 0usize;
         while off < total {
             if crate::interrupted() {
@@ -1272,20 +1580,26 @@ impl Inkling2 {
             }
             let take = (total - off).min(PREFILL_CHUNK);
             let is_last = off + take == total;
-            let mode = if is_last {
+            let mode = if is_last && emit {
                 ChunkMode::EmitLast { need_logits }
             } else {
                 ChunkMode::Advance
             };
-            let (lg, ids) = self.forward_chunk(c, &tokens[off..off + take], cur_pos, mode)?;
-            if is_last {
+            let chunk_cap = capture_layers.filter(|_| off + take > cap_keep_from);
+            let cap_skip = if chunk_cap.is_some() { cap_keep_from.saturating_sub(off) } else { 0 };
+            let (lg, ids, cap) =
+                self.forward_chunk(c, &tokens[off..off + take], cur_pos, mode, chunk_cap, None, cap_skip)?;
+            if chunk_cap.is_some() {
+                captured_all.extend(cap);
+            }
+            if is_last && emit {
                 last_logits = lg;
-                last_tok = ids[0];
+                last_tok = ids.first().copied();
             }
             cur_pos += take;
             off += take;
         }
-        Ok((last_logits, last_tok))
+        Ok((last_logits, last_tok, captured_all))
     }
 
     fn forward_chunk(
@@ -1294,25 +1608,60 @@ impl Inkling2 {
         tokens: &[u32],
         base_pos: usize,
         mode: ChunkMode,
-    ) -> Result<(Vec<f32>, Vec<u32>), String> {
+        external_taps: Option<&[usize]>,
+        tree_meta: Option<OpsBuf>,
+        capture_skip: usize,
+    ) -> Result<(Vec<f32>, Vec<u32>, Vec<Vec<f32>>), String> {
         let gpu = c.gpu()?;
         let count = tokens.len();
         let h = self.cfg.hidden;
         let eps = self.cfg.eps;
-        let use_nax = count >= 16;
+        let use_nax = count > 16;
         let verify_mode = mode == ChunkMode::VerifyAll;
         let inv_s5 = 5.0f32.sqrt().recip();
         let inv_s9 = 1.0f32 / 3.0f32;
 
         self.ensure_scratch(gpu, count)?;
-        for vc in &mut self.visits {
-            vc.ensure_cap(gpu, base_pos + count, base_pos)?;
+        if count <= 16 {
+            let k_hi = base_pos + count;
+            let mut need_splits = if k_hi <= 256 {
+                k_hi.div_ceil(64)
+            } else if k_hi <= 8192 {
+                4 + (k_hi - 256).div_ceil(256)
+            } else if k_hi <= 32768 {
+                35 + (k_hi - 8192).div_ceil(512)
+            } else {
+                83 + (k_hi - 32768).div_ceil(1024)
+            };
+            // Sliding layers use 128-key blocks (sliding/128 + 2 splits) for 2x GPU occupancy!
+            if self.cfg.sliding_window > 0 {
+                need_splits = need_splits.max(self.cfg.sliding_window.div_ceil(128) + 2);
+            }
+            self.scratch.ensure_part_splits(gpu, &self.cfg, need_splits.max(1))?;
         }
-        let capture_taps = self.mtp_active && self.dspark.is_some() && self.taps.is_some();
-        if capture_taps && !verify_mode {
+        for vc in &mut self.visits {
+            let old_cap = vc.kv_cap;
+            vc.ensure_cap(gpu, base_pos + count, base_pos)?;
+            if vc.kv_cap != old_cap {
+                self.tree_kv_dirty = true;
+            }
+        }
+        let dspark_taps = external_taps.is_none()
+            && self.mtp_active
+            && self.dspark.is_some()
+            && self.taps.is_some();
+        if let Some(ext) = external_taps {
+            if !ext.is_empty() {
+                self.ensure_external_taps(gpu, ext.len())?;
+            }
+        }
+        let capture_taps = dspark_taps || external_taps.is_some_and(|e| !e.is_empty());
+        if dspark_taps && !verify_mode {
             self.dspark.as_mut().unwrap().prepare_ingest(gpu, base_pos, count)?;
         }
-        let tap_ids: Vec<usize> = if capture_taps {
+        let tap_ids: Vec<usize> = if let Some(ext) = external_taps {
+            ext.to_vec()
+        } else if dspark_taps {
             self.dspark.as_ref().unwrap().target_layer_ids().to_vec()
         } else {
             Vec::new()
@@ -1394,6 +1743,9 @@ impl Inkling2 {
         }
 
         self.tape.clear();
+        if let Some(acc) = self.pending_tree_accept.take() {
+            self.encode_tree_accept(&acc);
+        }
         // Embed RMSNorm
         self.tape.rms_norm(
             self.scratch.x_cur.as_buf(),
@@ -1465,11 +1817,15 @@ impl Inkling2 {
             // Capture target tap BEFORE visit runs (exact SGLang `_capture(visit, state.partial)`).
             if let Some(taps_buf) = taps_buf_opt {
                 if let Some(ti) = tap_ids.iter().position(|&v| v == visit) {
-                    self.tape.copy_buf(
-                        self.scratch.x_cur.as_buf(),
-                        taps_buf.at(ti * block_bytes),
-                        block_bytes,
-                    );
+                    let skip_b = if external_taps.is_some() { capture_skip.min(count) * h * 4 } else { 0 };
+                    let copy_b = block_bytes.saturating_sub(skip_b);
+                    if copy_b > 0 {
+                        self.tape.copy_buf(
+                            self.scratch.x_cur.at(skip_b),
+                            taps_buf.at(ti * block_bytes + skip_b),
+                            copy_b,
+                        );
+                    }
                 }
             }
 
@@ -1500,7 +1856,7 @@ impl Inkling2 {
             let layer = &self.layers[li];
             let vc = &self.visits[visit];
             let decode1 = count == 1 && (h & 3) == 0;
-            let decode_small = count <= 8 && (h & 3) == 0;
+            let decode_small = count <= 16 && (h & 3) == 0;
 
             // 2) Attention input Block AttentionResidual + 3) MessageControllers + Input RMSNorm(s)
             //    + 4) Q / R / Gate / Sink / K / V projections
@@ -1782,13 +2138,13 @@ impl Inkling2 {
                             false,
                         );
                     }
-                    let mut fused_all = count <= 8;
+                    let mut fused_all = count <= 8 || count >= 32;
                     if fused_all {
                         for p in 0..3 {
                             let ok = matches!(
                                 (ctrls[p].forget.bf16_dense_raw(), ctrls[p].gain.bf16_dense_raw()),
                                 (Some((_, _, fr, fc)), Some((_, _, gr, gc)))
-                                    if fr == h && gr == h && fc == gc && fc <= 128 && fc % 4 == 0
+                                    if fr == h && gr == h && fc == gc && fc <= 128 && fc % 4 == 0 && (count <= 8 || fc % 32 == 0)
                             );
                             if !ok {
                                 fused_all = false;
@@ -1964,7 +2320,7 @@ impl Inkling2 {
                 sliding: layer.sliding as u32,
                 d_rel: self.cfg.d_rel as u32,
                 rel_extent: layer.rel_extent as u32,
-                has_sink: 1,
+                has_sink: 1 | if self.cfg.d_rel > 0 { 4 } else { 0 },
                 has_gate: 1,
                 kv_int8: u32::from(self.kv_int8),
                 scale: (layer.hd as f32).sqrt().recip(),
@@ -1973,19 +2329,28 @@ impl Inkling2 {
                 v_norm_eps: if self.cfg.use_value_norm { eps } else { 0.0 },
             };
 
-            if decode1 && layer.hd <= 256 && self.cfg.d_rel <= 32 {
-                // Fused decode wave: Q+R L2-clip (1 launch) runs CONCURRENTLY with fused K/V conv + clip + norm + KV write!
-                self.tape.qr_clip_scale(
+            let fused_kv_hd_max = if tree_meta.is_some() { 128 } else { 256 };
+            if count <= 16 && layer.hd <= fused_kv_hd_max && self.cfg.d_rel <= 32 {
+                // Fused decode/verify wave (count = 1..=16, linear & tree):
+                // Q+R L2-clip (1 launch) runs CONCURRENTLY with fused K/V conv + hist + clip + norm + KV write!
+                let (kh_opt, vh_opt) = if verify_mode {
+                    let ch = &self.conv_hist[visit];
+                    (Some(ch[0].as_buf()), Some(ch[1].as_buf()))
+                } else {
+                    (None, None)
+                };
+                self.tape.qr_clip_scale_tree(
                     self.scratch.attn_q.as_buf(),
                     layer.q_scale.as_buf(),
                     self.scratch.attn_r.as_buf(),
                     layer.rel_scale.as_buf(),
-                    1, layer.nq, layer.hd, self.cfg.d_rel, base_pos,
+                    tree_meta,
+                    count, layer.nq, layer.hd, self.cfg.d_rel, base_pos,
                     self.cfg.qk_l2_clip, self.cfg.rel_l2_clip, lf, la,
                 );
                 match &layer.kv_conv {
                     KvConvWeights::Static { k_w, v_w } => {
-                        self.tape.kv_conv_write(
+                        self.tape.kv_conv_write_tree(
                             self.scratch.attn_k.as_buf(),
                             self.scratch.attn_v.as_buf(),
                             vc.k_cache.as_buf(),
@@ -1998,11 +2363,14 @@ impl Inkling2 {
                             vc.convs[1].as_buf(),
                             None,
                             None,
+                            kh_opt,
+                            vh_opt,
+                            tree_meta,
                             attn_p,
                         );
                     }
                     KvConvWeights::Dynamic { k_static, v_static, .. } => {
-                        self.tape.kv_conv_write(
+                        self.tape.kv_conv_write_tree(
                             self.scratch.attn_k.as_buf(),
                             self.scratch.attn_v.as_buf(),
                             vc.k_cache.as_buf(),
@@ -2015,6 +2383,9 @@ impl Inkling2 {
                             vc.convs[1].as_buf(),
                             Some(self.scratch.dyn_kw.as_buf()),
                             Some(self.scratch.dyn_vw.as_buf()),
+                            kh_opt,
+                            vh_opt,
+                            tree_meta,
                             attn_p,
                         );
                     }
@@ -2029,49 +2400,53 @@ impl Inkling2 {
                 };
                 match &layer.kv_conv {
                     KvConvWeights::Static { k_w, v_w } => {
-                        self.tape.short_conv_with_hist(
+                        self.tape.short_conv_tree(
                             self.scratch.attn_k.as_buf(),
                             k_w.as_buf(),
                             vc.convs[0].as_buf(),
                             None,
                             self.scratch.attn_k_conv.as_buf(),
                             kh_opt,
+                            tree_meta,
                             count,
                             kv_ch,
                             inv_s5,
                         );
-                        self.tape.short_conv_with_hist(
+                        self.tape.short_conv_tree(
                             self.scratch.attn_v.as_buf(),
                             v_w.as_buf(),
                             vc.convs[1].as_buf(),
                             None,
                             self.scratch.attn_v_conv.as_buf(),
                             vh_opt,
+                            tree_meta,
                             count,
                             kv_ch,
                             inv_s5,
                         );
                     }
                     KvConvWeights::Dynamic { k_static, v_static, .. } => {
-                        self.tape.dyn_short_conv_with_hist(
+                        self.tape.dyn_short_conv_tree(
                             self.scratch.attn_k.as_buf(),
                             k_static.as_buf(),
                             self.scratch.dyn_kw.as_buf(),
                             vc.convs[0].as_buf(),
                             self.scratch.attn_k_conv.as_buf(),
                             kh_opt,
+                            tree_meta,
                             count,
                             kv_ch,
                             layer.nk,
                             inv_s9,
                         );
-                        self.tape.dyn_short_conv_with_hist(
+                        self.tape.dyn_short_conv_tree(
                             self.scratch.attn_v.as_buf(),
                             v_static.as_buf(),
                             self.scratch.dyn_vw.as_buf(),
                             vc.convs[1].as_buf(),
                             self.scratch.attn_v_conv.as_buf(),
                             vh_opt,
+                            tree_meta,
                             count,
                             kv_ch,
                             layer.nk,
@@ -2080,11 +2455,12 @@ impl Inkling2 {
                     }
                 }
                 if layer.hd <= 256 && self.cfg.d_rel <= 32 {
-                    self.tape.qr_clip_scale(
+                    self.tape.qr_clip_scale_tree(
                         self.scratch.attn_q.as_buf(),
                         layer.q_scale.as_buf(),
                         self.scratch.attn_r.as_buf(),
                         layer.rel_scale.as_buf(),
+                        tree_meta,
                         count,
                         layer.nq,
                         layer.hd,
@@ -2096,9 +2472,10 @@ impl Inkling2 {
                         la,
                     );
                 } else {
-                    self.tape.l2_clip_scale(
+                    self.tape.l2_clip_scale_tree(
                         self.scratch.attn_q.as_buf(),
                         Some(layer.q_scale.as_buf()),
+                        tree_meta,
                         count,
                         layer.nq,
                         layer.hd,
@@ -2108,9 +2485,10 @@ impl Inkling2 {
                         lf,
                         la,
                     );
-                    self.tape.l2_clip_scale(
+                    self.tape.l2_clip_scale_tree(
                         self.scratch.attn_r.as_buf(),
                         Some(layer.rel_scale.as_buf()),
+                        tree_meta,
                         count,
                         layer.nq,
                         self.cfg.d_rel,
@@ -2132,7 +2510,8 @@ impl Inkling2 {
                 );
             }
 
-            self.tape.attn_flash(
+            let fused_attn_xh = !use_nax && count <= 16;
+            self.tape.attn_flash_tree_with_xh(
                 self.scratch.attn_q.as_buf(),
                 vc.k_cache.as_buf(),
                 vc.v_cache.as_buf(),
@@ -2143,16 +2522,20 @@ impl Inkling2 {
                 Some(self.scratch.attn_sink.as_buf()),
                 Some(self.scratch.attn_gate.as_buf()),
                 self.scratch.attn_out.as_buf(),
+                if fused_attn_xh { Some(xh) } else { None },
                 Some(self.scratch.part_ml.as_buf()),
                 Some(self.scratch.part_o.as_buf()),
+                tree_meta,
                 attn_p,
             );
 
-            // 7) Output projection + attn_sconv + block boundary append (ALL fused into 1 kernel on decode!)
-            if decode1 && layer.fast_decode_o_proj {
+            // 7) Output projection + attn_sconv + block boundary append (uniform across count=1..16 for bit-exact parity!)
+            if false && decode1 && layer.fast_decode_o_proj {
                 self.tape.project_affine4_conv(
                     layer.o_proj,
                     self.scratch.attn_out.as_buf(),
+                    xh,
+                    xs,
                     self.scratch.resid.as_buf(),
                     layer.attn_sconv_w.as_buf(),
                     vc.convs[2].as_buf(),
@@ -2172,7 +2555,7 @@ impl Inkling2 {
                 if use_nax {
                     self.tape.prep_half_sum(self.scratch.attn_out.as_buf(), xh, xs, count, q_dim);
                 }
-                self.tape.project(
+                self.tape.project_with_prepped_xh(
                     layer.o_proj,
                     self.scratch.attn_out.as_buf(),
                     xh,
@@ -2180,8 +2563,9 @@ impl Inkling2 {
                     self.scratch.attn_proj_out.as_buf(),
                     count,
                     use_nax,
+                    fused_attn_xh,
                 );
-                self.tape.short_conv_with_hist(
+                self.tape.short_conv_tree(
                     self.scratch.attn_proj_out.as_buf(),
                     layer.attn_sconv_w.as_buf(),
                     vc.convs[2].as_buf(),
@@ -2192,6 +2576,7 @@ impl Inkling2 {
                     },
                     self.scratch.resid.as_buf(),
                     if verify_mode { Some(self.conv_hist[visit][2].as_buf()) } else { None },
+                    tree_meta,
                     count,
                     h,
                     inv_s5,
@@ -2227,7 +2612,7 @@ impl Inkling2 {
                     self.scratch.route_logits.as_buf(),
                     count, false,
                 );
-            } else if decode_small && has_messages && layer.fast_decode_ctrl && layer.fast_decode_router && all_resident {
+            } else if decode_small && has_messages && layer.fast_decode_ctrl && layer.fast_decode_router {
                 self.tape.attn_residual(
                     self.scratch.blocks.as_buf(),
                     Some(self.scratch.resid.as_buf()),
@@ -2297,9 +2682,10 @@ impl Inkling2 {
             }
 
             let fuse_route_into_moe = all_resident
-                && count == 1
-                && self.cfg.top_k <= 8
-                && self.cfg.n_experts <= 128;
+                && count <= 16
+                && self.cfg.top_k <= 16
+                && self.cfg.n_experts <= 128
+                && count * self.cfg.top_k <= 256;
 
             if !fuse_route_into_moe {
                 self.tape.moe_route(
@@ -2338,9 +2724,9 @@ impl Inkling2 {
             };
 
             if all_resident {
-                if count > 8 {
+                if count >= 64 {
                     let n_slots = count * self.cfg.top_k;
-                    let max_bkts = (self.cfg.n_experts + n_slots / 8 + 1).min(n_slots);
+                    let max_bkts = (self.cfg.n_experts + n_slots / 64 + 1).min(n_slots);
                     self.tape.moe_run(
                         mlp_x_buf,
                         self.scratch.top_ids.as_buf(),
@@ -2376,7 +2762,8 @@ impl Inkling2 {
                         inv_s5,
                     );
                 } else if count == 1 && self.cfg.top_k <= 8 {
-                    // Single-token resident MoE with fused optional RMSNorm + fused router + fused mlp_sconv + resid add!
+                    // Single-token resident MoE with fused RMSNorm + fused router + 16-lane 128B/256B NVFP4/MXFP8
+                    // + fused mlp_sconv + resid add (0 slot_out traffic, 0.000e0 exact parity with 16-lane s2/s4/s16!).
                     self.tape.moe_run_decode_fused(
                         mlp_x_buf,
                         self.scratch.top_ids.as_buf(),
@@ -2398,15 +2785,28 @@ impl Inkling2 {
                         moe_p,
                     );
                 } else {
-                    // Grouped small-batch (count = 2..=8) resident MoE: reads each UNIQUE routed expert ONCE
-                    // across up to 4 tokens/bucket (tile_m=4), 16-lane NVFP4 coalescing, FP32 butterfly combine,
-                    // AND fused static k=4 mlp_sconv + resid + conv_hist save (0 ShortConv / ConvHist launches)!
+                    // Grouped small-batch (count = 2..=63) resident MoE:
+                    // 3-tier 16-lane 128B/256B coalesced s2/s4/s16 for NVFP4 & MXFP8 with fused 1-TG router+buckets,
+                    // zero duplicate expert reads across count = 2..=16, and 0.000e0 exact parity with count == 1!
                     let n_slots = count * self.cfg.top_k;
-                    let max_bkts = n_slots;
+                    let max_bkts = if count <= 4 {
+                        n_slots.min(self.cfg.n_experts)
+                    } else {
+                        (self.cfg.n_experts + n_slots / 8).min(n_slots)
+                    };
                     self.tape.moe_run_grouped_small(
                         mlp_x_buf,
                         self.scratch.moe_x_h.as_buf(),
                         mlp_fused_norm.map(|(g, _, e)| (g, e)),
+                        if fuse_route_into_moe {
+                            Some((
+                                self.scratch.route_logits.as_buf(),
+                                layer.router_bias.as_ref().map(OpsBuffer::as_buf),
+                                self.cfg.route_scale,
+                            ))
+                        } else {
+                            None
+                        },
                         Some((
                             layer.mlp_sconv_w.as_buf(),
                             vc.convs[3].as_buf(),
@@ -2414,6 +2814,7 @@ impl Inkling2 {
                             if verify_mode { Some(self.conv_hist[visit][3].as_buf()) } else { None },
                             inv_s5,
                         )),
+                        tree_meta,
                         self.scratch.top_ids.as_buf(),
                         self.scratch.top_wts.as_buf(),
                         self.scratch.moe_planes[li].as_buf(),
@@ -2478,75 +2879,43 @@ impl Inkling2 {
                     slabs
                 };
 
-                if count > 1 {
-                    build_moe_buckets(
-                        top_ids_slice,
-                        self.cfg.n_experts,
-                        &mut self.sorted_scratch,
-                        &mut self.buckets_scratch,
+                if count >= 64 {
+                    let max_bkts = (self.cfg.n_experts + n_slots / 64 + 1).min(n_slots);
+                    self.tape.moe_run(
+                        mlp_x_buf,
+                        self.scratch.top_ids.as_buf(),
+                        self.scratch.top_wts.as_buf(),
+                        self.scratch.moe_planes[li].as_buf(),
+                        self.scratch.moe_mid.as_buf(),
+                        Some(self.scratch.moe_slot_out.as_buf()),
+                        self.scratch.mlp_out.as_buf(),
+                        Some(self.scratch.moe_sorted.as_buf()),
+                        Some(self.scratch.moe_buckets.as_buf()),
+                        Some(self.scratch.moe_bucket_meta.as_buf()),
+                        max_bkts,
+                        moe_p,
                     );
-                    self.scratch
-                        .moe_sorted
-                        .as_mut_slice::<u32>(self.sorted_scratch.len())
-                        .copy_from_slice(&self.sorted_scratch);
-                    self.scratch
-                        .moe_buckets
-                        .as_mut_slice::<OpsMoeBucket>(self.buckets_scratch.len())
-                        .copy_from_slice(&self.buckets_scratch);
-                    let mut moe_p_host = moe_p;
-                    moe_p_host.fixed_buckets = self.buckets_scratch.len() as u32;
-                    if count <= 8 {
-                        self.tape.moe_run_grouped_small(
-                            mlp_x_buf,
-                            self.scratch.moe_x_h.as_buf(),
-                            None,
-                            Some((
-                                layer.mlp_sconv_w.as_buf(),
-                                vc.convs[3].as_buf(),
-                                Some(self.scratch.resid.as_buf()),
-                                if verify_mode { Some(self.conv_hist[visit][3].as_buf()) } else { None },
-                                inv_s5,
-                            )),
-                            self.scratch.top_ids.as_buf(),
-                            self.scratch.top_wts.as_buf(),
-                            self.scratch.moe_planes[li].as_buf(),
-                            self.scratch.moe_mid.as_buf(),
-                            self.scratch.moe_slot_out.as_buf(),
-                            self.scratch.x_cur.as_buf(),
-                            self.scratch.moe_sorted.as_buf(),
-                            self.scratch.moe_buckets.as_buf(),
-                            None,
-                            self.buckets_scratch.len(),
-                            moe_p_host,
-                        );
-                    } else {
-                        self.tape.moe_run(
-                            mlp_x_buf,
-                            self.scratch.top_ids.as_buf(),
-                            self.scratch.top_wts.as_buf(),
-                            self.scratch.moe_planes[li].as_buf(),
-                            self.scratch.moe_mid.as_buf(),
-                            Some(self.scratch.moe_slot_out.as_buf()),
-                            self.scratch.mlp_out.as_buf(),
-                            Some(self.scratch.moe_sorted.as_buf()),
-                            Some(self.scratch.moe_buckets.as_buf()),
-                            None,
-                            self.buckets_scratch.len(),
-                            moe_p_host,
-                        );
-                        self.tape.short_conv_with_hist(
-                            self.scratch.mlp_out.as_buf(),
-                            layer.mlp_sconv_w.as_buf(),
+                    if verify_mode {
+                        self.tape.conv_hist(
                             vc.convs[3].as_buf(),
-                            Some(self.scratch.resid.as_buf()),
-                            self.scratch.x_cur.as_buf(),
-                            if verify_mode { Some(self.conv_hist[visit][3].as_buf()) } else { None },
+                            Some(self.scratch.mlp_out.as_buf()),
+                            self.conv_hist[visit][3].as_buf(),
                             count,
                             h,
-                            inv_s5,
+                            false,
                         );
                     }
-                } else if self.cfg.top_k <= 8 {
+                    self.tape.short_conv(
+                        self.scratch.mlp_out.as_buf(),
+                        layer.mlp_sconv_w.as_buf(),
+                        vc.convs[3].as_buf(),
+                        Some(self.scratch.resid.as_buf()),
+                        self.scratch.x_cur.as_buf(),
+                        count,
+                        h,
+                        inv_s5,
+                    );
+                } else if count == 1 && self.cfg.top_k <= 8 {
                     self.tape.moe_run_decode_fused(
                         mlp_x_buf,
                         self.scratch.top_ids.as_buf(),
@@ -2560,29 +2929,35 @@ impl Inkling2 {
                         moe_p,
                     );
                 } else {
-                    self.tape.moe_run(
+                    let max_bkts = if count <= 4 {
+                        n_slots.min(self.cfg.n_experts)
+                    } else {
+                        (self.cfg.n_experts + n_slots / 8).min(n_slots)
+                    };
+                    self.tape.moe_run_grouped_small(
                         mlp_x_buf,
+                        self.scratch.moe_x_h.as_buf(),
+                        mlp_fused_norm.map(|(g, _, e)| (g, e)),
+                        None,
+                        Some((
+                            layer.mlp_sconv_w.as_buf(),
+                            vc.convs[3].as_buf(),
+                            Some(self.scratch.resid.as_buf()),
+                            if verify_mode { Some(self.conv_hist[visit][3].as_buf()) } else { None },
+                            inv_s5,
+                        )),
+                        tree_meta,
                         self.scratch.top_ids.as_buf(),
                         self.scratch.top_wts.as_buf(),
                         self.scratch.moe_planes[li].as_buf(),
                         self.scratch.moe_mid.as_buf(),
-                        None,
-                        self.scratch.mlp_out.as_buf(),
-                        None,
-                        None,
-                        None,
-                        0,
-                        moe_p,
-                    );
-                    self.tape.short_conv(
-                        self.scratch.mlp_out.as_buf(),
-                        layer.mlp_sconv_w.as_buf(),
-                        vc.convs[3].as_buf(),
-                        Some(self.scratch.resid.as_buf()),
+                        self.scratch.moe_slot_out.as_buf(),
                         self.scratch.x_cur.as_buf(),
-                        count,
-                        h,
-                        inv_s5,
+                        self.scratch.moe_sorted.as_buf(),
+                        self.scratch.moe_buckets.as_buf(),
+                        Some(self.scratch.moe_bucket_meta.as_buf()),
+                        max_bkts,
+                        moe_p,
                     );
                 }
                 self.tape.execute(gpu, &slabs)?;
@@ -2599,29 +2974,46 @@ impl Inkling2 {
                 .position(|&v| v == n_visits)
                 .unwrap_or(tap_ids.len() - 1);
             let final_all = taps_buf.at(final_ti * block_bytes);
-            self.tape.attn_residual(
-                self.scratch.blocks.as_buf(),
-                Some(self.scratch.x_cur.as_buf()),
-                self.final_res_q.as_buf(),
-                self.scratch.mlp_in.as_buf(),
-                count,
-                h,
-                n_blocks,
-                1,
-                self.cfg.attn_res_norm_values,
-                false,
-                1e-6,
-            );
-            self.tape.rms_norm(
-                self.scratch.mlp_in.as_buf(),
-                None,
-                Some(self.final_norm.as_buf()),
-                final_all,
-                count,
-                h,
-                eps,
-                0.0,
-            );
+            if count <= 16 && (h & 3) == 0 && n_blocks < 20 {
+                self.tape.attn_residual_norm(
+                    self.scratch.blocks.as_buf(),
+                    Some(self.scratch.x_cur.as_buf()),
+                    self.final_res_q.as_buf(),
+                    &[final_all],
+                    Some(&[self.final_norm.as_buf()]),
+                    count,
+                    h,
+                    n_blocks,
+                    self.cfg.attn_res_norm_values,
+                    false,
+                    1e-6,
+                    eps,
+                );
+            } else {
+                self.tape.attn_residual(
+                    self.scratch.blocks.as_buf(),
+                    Some(self.scratch.x_cur.as_buf()),
+                    self.final_res_q.as_buf(),
+                    self.scratch.mlp_in.as_buf(),
+                    count,
+                    h,
+                    n_blocks,
+                    1,
+                    self.cfg.attn_res_norm_values,
+                    false,
+                    1e-6,
+                );
+                self.tape.rms_norm(
+                    self.scratch.mlp_in.as_buf(),
+                    None,
+                    Some(self.final_norm.as_buf()),
+                    final_all,
+                    count,
+                    h,
+                    eps,
+                    0.0,
+                );
+            }
             match mode {
                 ChunkMode::VerifyAll => {
                     self.tape.lm_head_batch(
@@ -2674,53 +3066,74 @@ impl Inkling2 {
                             self.cfg.final_logit_softcap,
                         );
                     }
-                    self.dspark.as_mut().unwrap().encode_ingest(
-                        &mut self.tape,
-                        taps_buf,
-                        base_pos,
-                        count,
-                        count,
-                        true,
-                    );
+                    if dspark_taps {
+                        self.dspark.as_mut().unwrap().encode_ingest(
+                            &mut self.tape,
+                            taps_buf,
+                            base_pos,
+                            count,
+                            count,
+                            true,
+                        );
+                    }
                 }
                 ChunkMode::Advance => {
-                    self.dspark.as_mut().unwrap().encode_ingest(
-                        &mut self.tape,
-                        taps_buf,
-                        base_pos,
-                        count,
-                        count,
-                        true,
-                    );
+                    if dspark_taps {
+                        self.dspark.as_mut().unwrap().encode_ingest(
+                            &mut self.tape,
+                            taps_buf,
+                            base_pos,
+                            count,
+                            count,
+                            true,
+                        );
+                    }
                 }
             }
         } else {
             match mode {
                 ChunkMode::Advance => {}
                 ChunkMode::VerifyAll => {
-                    self.tape.attn_residual(
-                        self.scratch.blocks.as_buf(),
-                        Some(self.scratch.x_cur.as_buf()),
-                        self.final_res_q.as_buf(),
-                        self.scratch.mlp_in.as_buf(),
-                        count,
-                        h,
-                        n_blocks,
-                        1,
-                        self.cfg.attn_res_norm_values,
-                        false,
-                        1e-6,
-                    );
-                    self.tape.rms_norm(
-                        self.scratch.mlp_in.as_buf(),
-                        None,
-                        Some(self.final_norm.as_buf()),
-                        self.scratch.x_norm[0].as_buf(),
-                        count,
-                        h,
-                        eps,
-                        0.0,
-                    );
+                    if count <= 16 && (h & 3) == 0 && n_blocks < 20 {
+                        self.tape.attn_residual_norm(
+                            self.scratch.blocks.as_buf(),
+                            Some(self.scratch.x_cur.as_buf()),
+                            self.final_res_q.as_buf(),
+                            &[self.scratch.x_norm[0].as_buf()],
+                            Some(&[self.final_norm.as_buf()]),
+                            count,
+                            h,
+                            n_blocks,
+                            self.cfg.attn_res_norm_values,
+                            false,
+                            1e-6,
+                            eps,
+                        );
+                    } else {
+                        self.tape.attn_residual(
+                            self.scratch.blocks.as_buf(),
+                            Some(self.scratch.x_cur.as_buf()),
+                            self.final_res_q.as_buf(),
+                            self.scratch.mlp_in.as_buf(),
+                            count,
+                            h,
+                            n_blocks,
+                            1,
+                            self.cfg.attn_res_norm_values,
+                            false,
+                            1e-6,
+                        );
+                        self.tape.rms_norm(
+                            self.scratch.mlp_in.as_buf(),
+                            None,
+                            Some(self.final_norm.as_buf()),
+                            self.scratch.x_norm[0].as_buf(),
+                            count,
+                            h,
+                            eps,
+                            0.0,
+                        );
+                    }
                     self.tape.lm_head_batch(
                         self.lm_head,
                         self.scratch.x_norm[0].as_buf(),
@@ -2806,8 +3219,61 @@ impl Inkling2 {
         self.tape.execute(gpu, if all_resident { &self.cached_resident_slabs } else { &[] })?;
         self.tape.clear();
 
+        let mut captured = Vec::new();
+        if let Some(ext) = external_taps {
+            if !ext.is_empty() && capture_skip < count {
+                let n_taps = ext.len();
+                let n_rows = count - capture_skip;
+                let taps_sl = self.taps.as_ref().unwrap().as_slice::<f32>(n_taps * count * h);
+                if n_rows >= 256 {
+                    let n_threads = 8usize.min(n_rows / 64).max(1);
+                    let chunk = (n_rows + n_threads - 1) / n_threads;
+                    let mut parts: Vec<Vec<Vec<f32>>> = Vec::with_capacity(n_threads);
+                    std::thread::scope(|sc| {
+                        let mut handles = Vec::with_capacity(n_threads);
+                        for t in 0..n_threads {
+                            let lo = capture_skip + t * chunk;
+                            let hi = (lo + chunk).min(count);
+                            if lo >= hi {
+                                continue;
+                            }
+                            handles.push(sc.spawn(move || {
+                                let mut local = Vec::with_capacity(hi - lo);
+                                for row in lo..hi {
+                                    let mut cat = Vec::with_capacity(n_taps * h);
+                                    for ti in 0..n_taps {
+                                        let off = (ti * count + row) * h;
+                                        cat.extend_from_slice(&taps_sl[off..off + h]);
+                                    }
+                                    local.push(cat);
+                                }
+                                local
+                            }));
+                        }
+                        for jh in handles {
+                            parts.push(jh.join().unwrap());
+                        }
+                    });
+                    captured.reserve(n_rows);
+                    for mut p in parts {
+                        captured.append(&mut p);
+                    }
+                } else {
+                    captured.reserve(n_rows);
+                    for row in capture_skip..count {
+                        let mut cat = Vec::with_capacity(n_taps * h);
+                        for ti in 0..n_taps {
+                            let off = (ti * count + row) * h;
+                            cat.extend_from_slice(&taps_sl[off..off + h]);
+                        }
+                        captured.push(cat);
+                    }
+                }
+            }
+        }
+
         if mode == ChunkMode::Advance {
-            return Ok((Vec::new(), Vec::new()));
+            return Ok((Vec::new(), Vec::new(), captured));
         }
 
         let n_rows = if verify_mode { count } else { 1 };
@@ -2834,7 +3300,7 @@ impl Inkling2 {
         } else {
             Vec::new()
         };
-        Ok((logits, winners))
+        Ok((logits, winners, captured))
     }
 
     pub(crate) fn snapshot_prompt(&mut self, c: &Checkpoint, pos: usize) -> Option<Inkling2PromptSnap> {
@@ -2859,13 +3325,18 @@ impl Inkling2 {
     pub(crate) fn restore_prompt_snapshot(&mut self, c: &Checkpoint, snap: &Inkling2PromptSnap) -> bool {
         let Ok(gpu) = c.gpu() else { return false };
         self.pending_mtp_commit = None;
+        self.pending_tree_accept = None;
         if snap.kv_caps.len() != self.visits.len() {
             return false;
         }
         for (vc, &cap) in self.visits.iter_mut().zip(&snap.kv_caps) {
             if vc.kv_cap != cap {
+                let old_cap = vc.kv_cap;
                 if vc.ensure_cap(gpu, cap, 0).is_err() || vc.kv_cap != cap {
                     return false;
+                }
+                if vc.kv_cap != old_cap {
+                    self.tree_kv_dirty = true;
                 }
             }
         }

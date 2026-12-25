@@ -9,7 +9,7 @@ All numbers below were measured on Apple Silicon hardware using release builds (
 - **inferrax**: **`v0.1.1`** (and `v0.1.0` baseline for version-to-version deltas), Rust + native Metal Shading Language + Objective-C bridge
 - **`mlx-rs`**: [`OminiX-ai/OminiX-MLX`](https://github.com/OminiX-ai/OminiX-MLX) (`qwen4-mlx` / `qwen3-5-35b-mlx`, Rust `mlx-rs` v1.2.0, release build, SSD PLE offload)
 - **Apple MLX**: `mlx 0.32.5`, `mlx-vlm 0.8.3`, `mlx-lm 0.32.3.dev9`, `omlx 0.8.8`
-- **LM Studio**: `0.4.31` (`Splash 1.8.0` for Qwen4-35B-A3B, `oMLX 0.12.0` for Inkling-2-Mini & Mistral 5 95B-A7B)
+- **LM Studio / Inco Splash**: LM Studio `0.4.31` (`Splash 1.8.0` for Qwen4-35B-A3B, `oMLX 0.12.0` for Inkling-2-Mini & Mistral 5 95B-A7B), plus standalone **`Inco Splash 1.8.0`** (`incoai/Inkling-2-Mini-DFlash2`, `--kv-format int8`) for Inkling-2-Mini
 - **llama.cpp**: `2.89.0` (commit `b4db4eb`, Apple Metal + AdvSIMD) - see [llama.cpp comparison](#llamacpp-comparison)
 
 Reproduce short-prompt sweeps with [`benchmarks/compare.py`](benchmarks/compare.py) and KLD sweeps with [`examples/quant_kld.rs`](examples/quant_kld.rs).
@@ -23,7 +23,7 @@ Reproduce short-prompt sweeps with [`benchmarks/compare.py`](benchmarks/compare.
 </p>
 
 <p align="center">
-  <img src="docs/editorial-inkling2.png" alt="Inkling-2-Mini benchmark comparison across Inferrax v0.1.1 + native DSpark (FP16 and INT8 KV), Inferrax ordinary, LM Studio oMLX 0.12.0, Apple MLX mlx_vlm, and 8 GB bounded cap." width="860">
+  <img src="docs/editorial-inkling2.png" alt="Inkling-2-Mini benchmark comparison across Inferrax v0.1.1 + DFlash2 (FP16 and INT8 KV), Inco Splash 1.8.0, Inferrax + native DSpark, LM Studio oMLX 0.12.0, and Apple MLX mlx_vlm." width="860">
 </p>
 
 <p align="center">
@@ -67,23 +67,27 @@ Reproduce short-prompt sweeps with [`benchmarks/compare.py`](benchmarks/compare.
 
 *\*Note: `v0.1.1` FP16 short-prompt runs and `mlx-rs` runs were captured while desktop video encoding used ~30% background GPU; `v0.1.1` coding still reached `288.0 tok/s` peak (`264.0` median) at `12.98 GiB` peak footprint and `0 B` swap. `--kv-cache int8` runs use warm 19 GiB expert cache (`0 B` swap).*
 
-### Model 2: Inkling-2-Mini (Looped 48-Visit MoE, Mixed NVFP4 + MXFP8 + Native DSpark)
+### Model 2: Inkling-2-Mini (Looped 48-Visit MoE, Mixed NVFP4 + MXFP8 + DFlash2 Tree & Native DSpark)
 
 - **Checkpoint**: `lmstudio-community/Inkling-2-Mini-MLX-4bit` (`17.27 GiB` on disk, 24 physical layers unrolled into 48 visits via 3-pass looped core `6..17`, mixed NVFP4 `weight_scale_2` layers `0..19` + MXFP8 layers `20..23`, sliding-window + global banded-relative-bias attention with sinks & sigmoid gates, static/dynamic k=4 short convs, Block AttentionResidual, loop MessageControllers)
-- **Native 8-token DSpark / MTP drafter (`src/dspark.rs`)**: loads standalone `mtp.safetensors` (`606 MiB`, zero base-model duplication, MXFP8 default via `--draft /path/to/mtp.safetensors` or auto-detected when placed in the model directory), pre-folds `lm_head @ hidden_out` to per-row INT8 on GPU, runs the 3-layer bidirectional drafter + 7-step Markov RNN inside one Metal command buffer with zero CPU sync, and verifies against the target with **100% bit-exact greedy parity** on both Metal 4.1 and Metal 3.2 (`0.40–0.46 s` cold boot vs `15.41 s` on LM Studio `oMLX 0.12.0`)
-- **Modular Metal 4.1 ops (`src/ops.rs`, `native/ops.{metal,inc}`)**: native Metal 4.1 `MTL4` concurrent auto-hazard tape, 16-lane exact-coalesced NVFP4 MoE + low-register `tile_m=4` grouped MoE, pre-normed zero-SRAM SIMT multi-projection (`N=2..8`), fused `ops_moe_slot_reduce_conv` & inline `ConvHist` rollback, NAX FlashAttention & NAX grouped MoE prefill, and IEEE-exact SIMT / Metal 4.1 NAX library split
-- **Cross-engine fidelity vs Apple MLX (`mlx_vlm 0.8.3`, 64 full-vocab 200,058-token steps)**: FP16 KV Mean KLD = **`0.00226`** (**`100.0%` Top-1**, `100.0%` Top-5, PPL `9.792` vs `9.850`); INT8 KV Mean KLD = **`0.00404`** (**`98.4%` Top-1**, `100.0%` Top-5, PPL `9.974`)
+- **Branching-tree DFlash2 & native 8-token DSpark (`src/dflash2.rs`, `src/dspark.rs`)**:
+  - **DFlash2** (`incoai/Inkling-2-Mini-DFlash2`, `--draft-format mxfp8`, `9.8–9.9 s` load vs `19.2 s` on Inco Splash 1.8.0): 15-node branching speculative tree verified in a single Metal 4.1 command buffer with deferred GPU conv/KV compaction (`ops_conv_hist_restore_batch` + `ops_tree_accept_kv_batch`) and **100% bit-exact greedy parity** across all 6 short & long prompts (`0.000e0` across 40/40 attention tree/serial cases)
+  - **DSpark / MTP** (`mtp.safetensors`, `606 MiB`, `0.43 s` cold boot): standalone zero-sync GPU Markov RNN drafter with **100% bit-exact greedy parity** on both Metal 4.1 and Metal 3.2
+- **Modular Metal 4.1 ops (`src/ops.rs`, `native/ops.{metal,inc}`)**: native Metal 4.1 `MTL4` concurrent auto-hazard tape, 8 KB SRAM hybrid `16×32` Affine4 NAX multi-projection, 4-tier 16-lane coalesced register-resident small-batch MoE (`s2/s4/s8/s16`, NVFP4 & MXFP8), Metal 4.1 NAX16 FP32 Affine4 MoE, direct-device `ops_attn_split_nax` (FP16 & INT8 KV) + `ops_attn_flash_nax_hd128_{fp16,int8}` prefill, and zero-SRAM-bloat `ops_attn_residual_fast`
+- **Cross-engine fidelity vs Apple MLX (`mlx_vlm 0.8.3`, 64 full-vocab 200,058-token steps)**: FP16 KV Mean KLD = **`0.00235`** (**`100.0%` Top-1**, `100.0%` Top-5, PPL `9.836` vs `9.850`); INT8 KV Mean KLD = **`0.00548`** (**`100.0%` Top-1**, `100.0%` Top-5, PPL `9.944`)
 
 | Engine & Mode | Short Code (128 / 512 tok) | Short Think / Chat (128 tok) | 4K Decode (TTFT) | 16K Decode (TTFT) | Peak Phys (Short / 4K / 16K) | Swap Delta |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | **Apple MLX** (`mlx_vlm 0.8.3`, full load) | 43.5 tok/s / — | — / 43.3 tok/s | 40.6 tok/s (3.39 s) | 39.1 tok/s (11.51 s) | 17.0 / 23.0 / **46.0 GiB** | 0.0 MiB |
 | **LM Studio** (`oMLX 0.12.0`, `15.41 s` load) | 57.8 tok/s / — | 57.8 / 48.0 tok/s | 46.2 tok/s (9.11 s) | 52.1 tok/s (21.16 s) | 17.0 / 18.0 / 19.0 GiB | 0.0 MiB |
-| **inferrax `v0.1.1`** (ordinary, INT8 KV, 16 GiB cap) | **90.2 / 86.9 tok/s** *(2.07× MLX)* | **92.1 / 88.5 tok/s** | **80.1 tok/s** (**2.02–2.11 s**) | **66.0 tok/s** (**9.16–9.26 s**) | **16.0 / 16.0 / 16.0 GiB** | **0.0 MiB** |
-| **inferrax `v0.1.1` + DSpark** (`INT8 KV`, `mtp.safetensors`) | **152.6 / 135.1 tok/s** *(3.51× MLX)* | **142.0 / 87.7 tok/s** | **112.7 tok/s** (**2.04 s**, *4.5× LMS*) | **72.7 tok/s** (**9.21 s**, *2.3× LMS*) | **16.0 / 16.0 / 16.0 GiB** *(2.88× less RAM)* | **0.0 MiB** |
-| **inferrax `v0.1.1` + DSpark** (`FP16 KV`, `mtp.safetensors`) | **153.7 / 150.0 tok/s** *(3.53× MLX / 2.66× LMS)* | **129.3 / 85.7 tok/s** | **116.8 tok/s** (**2.01 s**, *2.88× MLX*) | **82.3 tok/s** (**9.21 s**, *2.10× MLX*) | **16.0 / 16.0 / 17.0 GiB** | **0.0 MiB** |
+| **inferrax `v0.1.1`** (ordinary, FP16 KV, 16 GiB cap) | 75.2 / 73.6 tok/s | 74.2 / 74.3 tok/s | 73.2 tok/s (**1.23 s**) | 67.8 tok/s (**5.12 s**) | **16.0 / 17.0 / 17.0 GiB** | **0.0 MiB** |
+| **inferrax `v0.1.1` + DSpark** (`FP16 KV`, `0.43 s` load) | **144.7 / 148.1 tok/s** *(1.09× Splash 512)* | 124.0 / 85.9 tok/s | 124.2 tok/s (**1.30 s**) | 118.4 tok/s (**5.55 s**) | **16.0 / 17.0 / 18.0 GiB** | **0.0 MiB** |
+| **inferrax `v0.1.1` + DFlash2** (`INT8 KV`, `9.75 s` load) | **186.8 / 116.0 tok/s** *(4.3× MLX)* | **157.1 / 91.3 tok/s** | **136.8 tok/s** (**2.01 s**) | **112.7 tok/s** (**7.50 s**) | **17.0 / 18.0 / 18.0 GiB** *(2.56× less RAM)* | **0.0 MiB** |
+| **inferrax `v0.1.1` + DFlash2** (`FP16 KV`, `9.88 s` load) | **207.0 / 153.1 tok/s** *(4.76× MLX / 1.12× Splash 512)* | **171.9 / 110.3 tok/s** | **168.4 tok/s** (**1.26 s**, *7.2× LMS*) | **150.0 tok/s** (**5.27 s**, *4.0× LMS*) | **17.0 / 18.0 / 19.0 GiB** | **0.0 MiB** |
+| **Inco Splash 1.8.0** (`INT8 KV` + DFlash2, `19.2 s` load) | 221.8 / 136.4 tok/s | 204.0 / 138.0 tok/s | 219.6 tok/s (1.16 s) | 192.8 tok/s (5.13 s) | 18.5 / 19.0 / 19.5 GiB | 0.0 MiB |
 | **inferrax `v0.1.1`** (ordinary, INT8 KV, **8 GiB cap**) | 24.4 tok/s / — | — / 25.5 tok/s | 24.6 tok/s (11.4 s) | — | **9.4 / 10.0 GiB** *(fits 16 GB Mac)* | **0.0 MiB** |
 
-*(100% needle recall `COBALT-8821-DELTA` and 100% bit-exact greedy parity between ordinary and DSpark across short, 4K, and 16K prompts; warm single-process `bench-decode` reaches `93.5–95.2 tok/s` ordinary and `151.5 tok/s` DSpark. Measured on M5 Max 64 GB with background desktop GPU activity.)*
+*(100% needle recall `COBALT-8821-DELTA` and **30/30 100% bit-exact greedy parity** across ordinary, DSpark, and DFlash2 on both FP16 and INT8 KV across all 6 workloads. Measured on Apple M5 Max 64 GB.)*
 
 ### Model 3: Mistral 5 95B-A7B (MoE + MTP, 95B total / 7B active)
 

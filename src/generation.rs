@@ -214,7 +214,7 @@ pub(super) fn run(cmd: &str, dir: &Path, args: &[OsString]) -> Result<(), String
         let _ = model.prewarm_experts();
     }
     if let Some(dpath) = draft_dir {
-        if model.is_inkling2_mtp_target() {
+        if model.is_inkling2_mtp_target() && !Checkpoint::is_dflash2_dir(Path::new(dpath)) {
             let fmt = draft_fmt.unwrap_or(QuantFormat::MxFp8);
             model.set_mtp_path(Path::new(dpath), fmt)?;
             draft_dir = None;
@@ -235,9 +235,10 @@ pub(super) fn run(cmd: &str, dir: &Path, args: &[OsString]) -> Result<(), String
             let fmt = draft_fmt.unwrap_or(QuantFormat::MxFp4);
             // SAFETY: immutable DFlash2 draft checkpoint directory.
             let mut draft = unsafe { DFlash2::open_with_format(Path::new(dpath), &model, fmt) }?;
+            let draft_limit = draft.max_tree_drafts();
             let max_drafts = lookahead
-                .unwrap_or_else(|| draft.max_tree_drafts())
-                .min(draft.max_tree_drafts());
+                .unwrap_or(draft_limit)
+                .min(draft_limit);
             match draft_clip.unwrap_or(None) {
                 None => draft.set_throughput_sizing(true, 0),
                 Some(c) => draft.set_adaptive_clip(c, 0),
@@ -998,7 +999,7 @@ pub(super) fn chat(dir: &Path, raw_args: &[OsString]) -> Result<(), String> {
     let _ = model.prewarm_experts();
     let formatter = ChatFormatter::load(dir, &model_type, model.eos_ids().to_vec())?;
     let draft = if let Some(dpath) = &draft_dir {
-        if model.is_inkling2_mtp_target() {
+        if model.is_inkling2_mtp_target() && !Checkpoint::is_dflash2_dir(dpath) {
             let fmt = if draft_format_explicit { draft_format } else { QuantFormat::MxFp8 };
             model.set_mtp_path(dpath, fmt)?;
             None

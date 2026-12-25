@@ -43,6 +43,7 @@ struct NativeConfig {
     causal: u32,
     weight_bits: u32,
     weight_format: u32,
+    valid_vocab: u32,
     eps: f32,
     theta: f32,
 }
@@ -411,12 +412,17 @@ pub struct DFlash2 {
     cfg: NativeConfig,
     target_layer_ids: Vec<usize>,
     vocab_size: usize,
+    valid_vocab_size: usize,
     mask_token_id: u32,
     embed_base: &'static str,
     head_base: &'static str,
     embed_id: Option<usize>,
     head_id: Option<usize>,
+    embed_norm: Option<(Vec<f32>, f32)>,
     mask_embedding: Vec<f32>,
+    softcap: f32,
+    softcap_after: bool,
+    is_inkling_target: bool,
     _file: File,
     mmap: Mmap,
     prefetched_pages: RefCell<Vec<u64>>,
@@ -443,7 +449,8 @@ pub struct DFlash2 {
 struct DepthModel {
     v0_ms: f32,
     v1_ms: f32,
-    // Damped sufficient statistics for EWLS fit of verify_ms ~ v0 + v1 * j (j <= 5).
+    smooth_curve: bool,
+    // Damped sufficient statistics for EWLS fit of verify_ms ~ v0 + v1 * j.
     s_w: f32,
     s_j: f32,
     s_j2: f32,
@@ -457,16 +464,19 @@ struct DepthModel {
 }
 
 impl DepthModel {
-    fn new(weight_bits: u32) -> Self {
+    fn new(weight_bits: u32, smooth_curve: bool) -> Self {
         let init_draft = match weight_bits {
             4 => 0.85f32,
             8 => 1.10f32,
             _ => 1.65f32,
         };
-        // Weak prior centered on Apple Silicon Metal 4.1 MoE verify curve (v0=6.1, v1=0.98).
+        // Weak prior centered on Apple Silicon Metal 4.1 MoE verify curve.
         // Low prior weight (w=1.0) lets real target measurements dominate within ~3 rounds.
-        let v0 = 6.1f32;
-        let v1 = 0.98f32;
+        let (v0, v1) = if smooth_curve {
+            (12.0f32, 2.0f32)
+        } else {
+            (6.1f32, 0.98f32)
+        };
         let w = 1.0f32;
         let j_mean = 3.0f32;
         let j_var = 4.0f32;
@@ -477,6 +487,7 @@ impl DepthModel {
         Self {
             v0_ms: v0,
             v1_ms: v1,
+            smooth_curve,
             s_w: w,
             s_j,
             s_j2,
@@ -484,36 +495,37 @@ impl DepthModel {
             s_jy,
             ema_v: [0.0; 16],
             seen_v: [0.0; 16],
-            ema_toks: 3.3,
+            ema_toks: if smooth_curve { 4.2 } else { 3.3 },
             ema_ms: init_draft + v0 + v1 * 7.0,
             last_draft_ms: init_draft,
         }
     }
 
     #[inline]
-    fn shape_basis(j: usize) -> f32 {
+    fn shape_basis(&self, j: usize) -> f32 {
         let jf = j as f32;
-        if j <= 7 {
+        if self.smooth_curve || j <= 7 {
             jf
         } else {
             // Reflects the real Apple Silicon 2-wave hardware step at count = 9 (j = 8)
-            // where hc_down/hc_up/MoE/QSA-NAX double from 1 to 2 tile waves (+~4.0 ms).
+            // on Qwen4 where hc_down/hc_up/MoE/QSA-NAX double from 1 to 2 tile waves (+~4.0 ms).
             7.0 + 5.5 + 1.15 * (jf - 8.0)
         }
     }
 
     fn verify_cost_ms(&self, j: usize) -> f32 {
-        let base_prior = self.v0_ms + self.v1_ms * Self::shape_basis(j);
+        let base_prior = self.v0_ms + self.v1_ms * self.shape_basis(j);
         if j < self.ema_v.len() && self.seen_v[j] > 0.0 {
             let alpha = self.seen_v[j] / (self.seen_v[j] + 1.5);
             return alpha * self.ema_v[j] + (1.0 - alpha) * base_prior;
         }
-        // Only anchor unseen sizes within the same hardware wave regime (j >= 8 anchors to k >= 8)
-        // so the real +~4ms 2-wave cliff at count = 9 is never masked by j <= 7 timings.
+        // Only anchor unseen sizes within the same hardware wave regime (for non-smooth targets,
+        // j >= 8 anchors to k >= 8 so the +~4ms 2-wave cliff at count = 9 is never masked).
         if j >= 8 && j < self.ema_v.len() {
+            let start_k = if self.smooth_curve { 1 } else { 8 };
             let mut best_k: Option<usize> = None;
             let mut best_dist = usize::MAX;
-            for k in 8..self.ema_v.len() {
+            for k in start_k..self.ema_v.len() {
                 if self.seen_v[k] > 0.0 {
                     let d = k.abs_diff(j);
                     if d < best_dist {
@@ -523,7 +535,8 @@ impl DepthModel {
                 }
             }
             if let Some(k) = best_k {
-                let delta = 0.78 * (j as f32 - k as f32);
+                let slope = if self.smooth_curve { self.v1_ms.clamp(0.4, 5.0) } else { 0.78 };
+                let delta = slope * (j as f32 - k as f32);
                 let anchored = (self.ema_v[k] + delta).max(self.v0_ms);
                 let alpha = self.seen_v[k] / (self.seen_v[k] + 2.5);
                 return alpha * anchored + (1.0 - alpha) * base_prior;
@@ -533,16 +546,23 @@ impl DepthModel {
     }
 
     fn observe_verify(&mut self, verified: usize, accepted: usize, verify_ms: f32) {
-        if !verify_ms.is_finite() || verify_ms <= 0.1 || verify_ms > 60.0 {
+        if !verify_ms.is_finite() || verify_ms <= 0.1 || verify_ms > 140.0 {
             return;
         }
         let expected = self.verify_cost_ms(verified);
         let warmup = self.s_w < 6.0 || (verified < self.seen_v.len() && self.seen_v[verified] < 2.0);
-        // Reject extreme cold-cache-miss or background-contention spikes (> 1.9x model,
-        // or > 38 ms during warmup) without dropping legitimate high-depth MoE verify latencies.
-        let cap = if warmup { (expected * 2.5).max(38.0) } else { (expected * 1.9).max(20.0) };
+        // Reject extreme cold-cache-miss or background-contention spikes without dropping
+        // legitimate high-context or high-depth MoE verify latencies.
+        let cap = if self.smooth_curve {
+            if warmup { (expected * 3.0).max(95.0) } else { (expected * 2.2).max(40.0) }
+        } else if warmup {
+            (expected * 2.5).max(48.0)
+        } else {
+            (expected * 1.9).max(24.0)
+        };
         if verify_ms <= cap {
-            if verified <= 7 {
+            let fit_max = if self.smooth_curve { 15 } else { 7 };
+            if verified <= fit_max {
                 let j = verified as f32;
                 let decay = 0.92f32;
                 self.s_w = self.s_w * decay + 1.0;
@@ -940,8 +960,17 @@ impl DFlash2 {
             .unwrap_or(1e-6) as f32;
         let theta = cfg
             .get("rope_theta")
+            .or_else(|| cfg.get("rope_parameters").and_then(|r| r.get("rope_theta")))
             .and_then(Value::as_f64)
             .unwrap_or(10_000_000.0) as f32;
+        let softcap = dflash
+            .get("final_logit_softcapping")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0) as f32;
+        let softcap_after = dflash
+            .get("selector_softcap_mode")
+            .and_then(Value::as_str)
+            == Some("after_correction");
 
         let target_layer_ids: Vec<usize> = dflash
             .get("target_layer_ids")
@@ -958,17 +987,25 @@ impl DFlash2 {
             return Err("DFlash2 target_layer_ids cannot be empty".into());
         }
 
-        // Validate against target checkpoint
+        // Validate against target checkpoint (Inkling-2 looped targets expose num_layer_visits
+        // and allow tapping the post-final-norm state at id == num_layer_visits).
         let tcfg = target.text();
         let target_hidden = req_u32(tcfg, "hidden_size")?;
         let target_vocab = req_usize(tcfg, "vocab_size")?;
-        let target_layers = req_usize(tcfg, "num_hidden_layers")?;
+        let target_visits = target.num_layer_visits().max(req_usize(tcfg, "num_hidden_layers")?);
+        let valid_vocab_size = target.unpadded_vocab_size().min(vocab_size);
+        let is_inkling_target = target.is_inkling2_mtp_target()
+            || tcfg
+                .get("model_type")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.starts_with("inkling2"));
         if hidden != target_hidden || vocab_size != target_vocab {
             return Err(format!(
                 "DFlash2 mismatch with target: hidden {hidden} vs {target_hidden}, vocab {vocab_size} vs {target_vocab}"
             ));
         }
-        if target_layer_ids.iter().any(|&id| id >= target_layers) {
+        let max_valid_tap = if is_inkling_target { target_visits } else { target_visits.saturating_sub(1) };
+        if target_layer_ids.iter().any(|&id| id > max_valid_tap) {
             return Err("DFlash2 target_layer_ids exceed target num_hidden_layers".into());
         }
         if cfg.get("use_gemma_norm").and_then(Value::as_bool) == Some(true) {
@@ -990,12 +1027,18 @@ impl DFlash2 {
         };
         let embed_id = target.entry_id(&format!("{embed_base}.weight"));
         let head_id = target.entry_id(&format!("{head_base}.weight"));
-        let mask_embedding = match embed_id {
+        let embed_norm = target.embed_norm_weights()?;
+        let mut mask_embedding = match embed_id {
             Some(id) => target.row_by_id(id, embed_base, mask_token_id as usize)?,
             None => target.row(embed_base, mask_token_id as usize)?,
         };
         if mask_embedding.len() != hidden as usize {
             return Err("target mask embedding width mismatch".into());
+        }
+        if let Some((ref w, en_eps)) = embed_norm {
+            if w.len() == mask_embedding.len() {
+                apply_rms_norm(&mut mask_embedding, w, en_eps);
+            }
         }
 
         // Map model.safetensors
@@ -1114,6 +1157,7 @@ impl DFlash2 {
             causal: u32::from(causal),
             weight_bits,
             weight_format: weight_format as u32,
+            valid_vocab: valid_vocab_size as u32,
             eps,
             theta,
         };
@@ -1147,19 +1191,24 @@ impl DFlash2 {
             cfg: native_cfg,
             target_layer_ids,
             vocab_size,
+            valid_vocab_size,
             mask_token_id,
             embed_base,
             head_base,
             embed_id,
             head_id,
+            embed_norm,
             mask_embedding,
+            softcap,
+            softcap_after,
+            is_inkling_target,
             _file: file,
             prefetched_pages: RefCell::new(vec![0u64; mmap.len().div_ceil(16_384).div_ceil(64)]),
             mmap,
             pred_cb,
             succ_cb,
             use_selector: true,
-            vocab_subset: true,
+            vocab_subset: !is_inkling_target,
             throughput_sizing: false,
             min_cum_prob: 0.0,
             min_drafts: 1,
@@ -1266,16 +1315,16 @@ impl DFlash2 {
             )
         };
         let state = NonNull::new(ptr).ok_or_else(|| metal_error(&error))?;
-        let tail_start = if self.vocab_size >= 163_840 {
-            ((self.vocab_size - 512) & !63) as u32
+        let tail_start = if self.valid_vocab_size >= 163_840 {
+            ((self.valid_vocab_size - 512) & !63) as u32
         } else {
-            self.vocab_size as u32
+            self.valid_vocab_size as u32
         };
         let max_d = self.max_drafts();
         let hidden = self.cfg.hidden as usize;
         let k = self.cfg.selector_top_k as usize;
         let rank = self.cfg.selector_rank as usize;
-        let depth_model = DepthModel::new(self.cfg.weight_bits);
+        let depth_model = DepthModel::new(self.cfg.weight_bits, self.is_inkling_target);
         Ok(Session {
             state,
             fed: 0,
@@ -1456,12 +1505,17 @@ impl DFlash2 {
         }
 
         // Build block embeddings: [embed(anchor), embed(MASK), ..., embed(MASK)].
-        let anchor_emb = match self.embed_id {
+        let mut anchor_emb = match self.embed_id {
             Some(id) => target.row_by_id(id, self.embed_base, anchor as usize)?,
             None => target.row(self.embed_base, anchor as usize)?,
         };
         if anchor_emb.len() != hidden {
             return Err("DFlash2 anchor embedding width mismatch".into());
+        }
+        if let Some((ref w, en_eps)) = self.embed_norm {
+            if w.len() == anchor_emb.len() {
+                apply_rms_norm(&mut anchor_emb, w, en_eps);
+            }
         }
         session.block_embeds.clear();
         session.block_embeds.extend_from_slice(&anchor_emb);
@@ -1496,16 +1550,16 @@ impl DFlash2 {
             ptr::null()
         };
         session.observe_tokens(&[anchor]);
-        let (head_prefix, head_tail_start) = if self.vocab_subset && self.vocab_size >= 163_840 {
+        let (head_prefix, head_tail_start) = if self.vocab_subset && self.valid_vocab_size >= 163_840 {
             // Self-adapting BPE prefix+tail tiers: score only frequent prefix rows
             // + added-token tail while all observed regular tokens stay within the tier.
             // Immediately widens if any prompt or target-verified token exceeds it.
             let max_reg = session.seen_max_regular as usize;
             let tail = session.tail_start as usize;
-            let tail_len = self.vocab_size - tail;
-            if max_reg < 98_304 && 98_304 + tail_len + 256 <= self.vocab_size {
+            let tail_len = self.valid_vocab_size - tail;
+            if max_reg < 98_304 && 98_304 + tail_len + 256 <= self.valid_vocab_size {
                 (98_304u32, session.tail_start)
-            } else if max_reg < 147_456 && 147_456 + tail_len + 256 <= self.vocab_size {
+            } else if max_reg < 147_456 && 147_456 + tail_len + 256 <= self.valid_vocab_size {
                 (147_456u32, session.tail_start)
             } else {
                 (0u32, 0u32)
@@ -1560,7 +1614,7 @@ impl DFlash2 {
                 .collect();
             let logits = target.project_many(&jobs)?;
             for (p, row) in logits.iter().enumerate() {
-                let top = cpu_topk(row, k)?;
+                let top = cpu_topk(&row[..self.valid_vocab_size.min(row.len())], k)?;
                 for (c, (id, val)) in top.into_iter().enumerate() {
                     session.topk_ids[p * k + c] = id;
                     session.topk_vals[p * k + c] = val;
@@ -1688,12 +1742,17 @@ impl DFlash2 {
             self.ingest_tokens.set(self.ingest_tokens.get() + bulk);
         }
 
-        let anchor_emb = match self.embed_id {
+        let mut anchor_emb = match self.embed_id {
             Some(id) => target.row_by_id(id, self.embed_base, anchor as usize)?,
             None => target.row(self.embed_base, anchor as usize)?,
         };
         if anchor_emb.len() != hidden {
             return Err("DFlash2 anchor embedding width mismatch".into());
+        }
+        if let Some((ref w, en_eps)) = self.embed_norm {
+            if w.len() == anchor_emb.len() {
+                apply_rms_norm(&mut anchor_emb, w, en_eps);
+            }
         }
         session.block_embeds.clear();
         session.block_embeds.extend_from_slice(&anchor_emb);
@@ -1729,17 +1788,17 @@ impl DFlash2 {
             ptr::null()
         };
         session.observe_tokens(&[anchor]);
-        let (head_prefix, head_tail_start) = if self.vocab_subset && self.vocab_size >= 163_840 {
+        let (head_prefix, head_tail_start) = if self.vocab_subset && self.valid_vocab_size >= 163_840 {
             let max_reg = session.seen_max_regular as usize;
             let tail = session.tail_start as usize;
-            let tail_len = self.vocab_size - tail;
-            if max_reg < 65_536 && 65_536 + tail_len + 256 <= self.vocab_size {
+            let tail_len = self.valid_vocab_size - tail;
+            if max_reg < 65_536 && 65_536 + tail_len + 256 <= self.valid_vocab_size {
                 (65_536u32, session.tail_start)
-            } else if max_reg < 73_728 && 73_728 + tail_len + 256 <= self.vocab_size {
+            } else if max_reg < 73_728 && 73_728 + tail_len + 256 <= self.valid_vocab_size {
                 (73_728u32, session.tail_start)
-            } else if max_reg < 98_304 && 98_304 + tail_len + 256 <= self.vocab_size {
+            } else if max_reg < 98_304 && 98_304 + tail_len + 256 <= self.valid_vocab_size {
                 (98_304u32, session.tail_start)
-            } else if max_reg < 147_456 && 147_456 + tail_len + 256 <= self.vocab_size {
+            } else if max_reg < 147_456 && 147_456 + tail_len + 256 <= self.valid_vocab_size {
                 (147_456u32, session.tail_start)
             } else {
                 (0u32, 0u32)
@@ -1794,7 +1853,7 @@ impl DFlash2 {
                 .collect();
             let logits = target.project_many(&jobs)?;
             for (p, row) in logits.iter().enumerate() {
-                let top = cpu_topk(row, k)?;
+                let top = cpu_topk(&row[..self.valid_vocab_size.min(row.len())], k)?;
                 for (c, (id, val)) in top.into_iter().enumerate() {
                     session.topk_ids[p * k + c] = id;
                     session.topk_vals[p * k + c] = val;
@@ -1925,31 +1984,34 @@ impl DFlash2 {
         let mut cands: Vec<Cand> = Vec::with_capacity(96);
 
         // Frequency-gated suffix confidence: only genuinely specific matches
-        // (unique 3-grams, rare 4-grams, or 6+ token verbatim spans) bypass
-        // DFlash2 sharpness and can justify crossing the 2-wave count>=9 cliff.
+        // (unique 3-grams, rare 4-7-grams, or rare 8+ token verbatim spans) bypass
+        // DFlash2 sharpness. High-frequency boilerplate (freq >= 3) in repetitive
+        // long contexts is capped low so it never spawns acc=0 suffix trees.
         let suffix_base_prob = |mlen: usize, freq: u8| -> (f32, bool) {
             match mlen {
                 0..=1 => (0.0, false),
-                2 => (if freq == 1 { 0.74 } else { 0.45 }, false),
+                2 => (if freq == 1 { 0.72 } else { 0.35 }, false),
                 3 => {
                     if freq == 1 {
                         (0.85, true)
                     } else if freq == 2 {
-                        (0.70, false)
+                        (0.62, false)
                     } else {
-                        (0.40, false)
+                        (0.28, false)
                     }
                 }
-                4 => {
-                    if freq <= 2 {
-                        (0.90, true)
+                4..=7 => {
+                    if freq == 1 {
+                        (0.91, true)
+                    } else if freq == 2 {
+                        (0.84, true)
                     } else {
-                        (0.55, false)
+                        (0.35, false)
                     }
                 }
                 _ => {
-                    let strong = freq <= 2 || mlen >= 6;
-                    (if strong { 0.92 } else { 0.65 }, strong)
+                    let strong = freq <= 3;
+                    (if strong { 0.92 } else { 0.42 }, strong)
                 }
             }
         };
@@ -1991,10 +2053,21 @@ impl DFlash2 {
                         let s_off = cid * row_bytes;
                         let s_raw = &succ_bytes[s_off..s_off + row_bytes];
                         let edge = bf16_dot_f32(&ph[..rank], s_raw);
-                        // Blend unary LM-head logit with 0.72x low-rank transition residual for
-                        // tree branch probabilities (preserves spine coherence without over-steering
-                        // off-spine branches).
-                        let sc = u_val + 0.72f32 * edge;
+                        let u_eff = if self.softcap > 0.0 && !self.softcap_after {
+                            self.softcap * (u_val / self.softcap).tanh()
+                        } else {
+                            u_val
+                        };
+                        // Blend unary LM-head logit with low-rank transition residual for
+                        // tree branch probabilities. Inkling-2 DFlash2 uses softcap_after
+                        // with exact 1.0 transition weight and unit softmax temperature.
+                        let edge_w = if self.softcap_after { 1.0f32 } else { 0.72f32 };
+                        let raw_sc = u_eff + edge_w * edge;
+                        let sc = if self.softcap > 0.0 && self.softcap_after {
+                            self.softcap * (raw_sc / self.softcap).tanh()
+                        } else {
+                            raw_sc
+                        };
                         if !sc.is_finite() {
                             return Err("non-finite DFlash2 candidate selector score".into());
                         }
@@ -2016,14 +2089,14 @@ impl DFlash2 {
                 }
                 let mut denom = 0.0f32;
                 let mut exps = [0.0f32; 16];
-                let inv_temp = 1.0f32 / 1.20f32;
+                let inv_temp = if self.softcap_after { 1.0f32 / 1.12f32 } else { 1.0f32 / 1.20f32 };
                 for c in 0..k {
                     let e = ((scores[c] - max_s) * inv_temp).exp();
                     exps[c] = e;
                     denom += e;
                 }
                 let inv_denom = 1.0 / denom.max(1e-12);
-                let off_spine_discount = if u_spine { 1.0f32 } else { 0.88f32 };
+                let off_spine_discount = if u_spine { 1.0f32 } else if self.softcap_after { 0.94f32 } else { 0.88f32 };
                 for c in 0..k {
                     let tok = topk_ids[dep * k + c];
                     if is_stop(tok) {
@@ -2280,7 +2353,17 @@ impl DFlash2 {
                 let s_off = cid * row_bytes;
                 let s_raw = &succ_bytes[s_off..s_off + row_bytes];
                 let edge = bf16_dot_f32(&ph[..rank], s_raw);
-                let score = u_val + edge;
+                let u_eff = if self.softcap > 0.0 && !self.softcap_after {
+                    self.softcap * (u_val / self.softcap).tanh()
+                } else {
+                    u_val
+                };
+                let raw_score = u_eff + edge;
+                let score = if self.softcap > 0.0 && self.softcap_after {
+                    self.softcap * (raw_score / self.softcap).tanh()
+                } else {
+                    raw_score
+                };
                 if !score.is_finite() {
                     return Err("non-finite DFlash2 candidate selector score".into());
                 }
@@ -2309,6 +2392,14 @@ impl DFlash2 {
         }
         let n = out.len();
         Ok((out, n))
+    }
+}
+
+fn apply_rms_norm(x: &mut [f32], weight: &[f32], eps: f32) {
+    let mean_sq: f32 = x.iter().map(|&v| v * v).sum::<f32>() / (x.len().max(1) as f32);
+    let inv = (mean_sq + eps).sqrt().recip();
+    for (v, &w) in x.iter_mut().zip(weight) {
+        *v = *v * inv * w;
     }
 }
 
@@ -2354,7 +2445,29 @@ fn choose_optimal_tree_drafts(
     //   E[tokens(j)] = 1 + sum_{i=0..j-1} p_eff[i]
     // Verbatim suffix continuations bypass DFlash2's neural sharpness exponent so long
     // prompt/output quotes stretch naturally without premature clipping.
-    let rate = model.rate_tok_per_ms();
+    // Cap Dinkelbach opportunity-cost rate at the current round's achievable peak tok/ms
+    // so autocorrelated lower-confidence stretches (chat / reasoning transitions) maximize
+    // instantaneous E[tokens(j)] / cost(j) instead of collapsing to ver=1 under a stale high EMA.
+    let mut best_inst_rate = 0.0f32;
+    {
+        let mut exp_i = 1.0f32;
+        let mut cv_i = 0.0f32;
+        for j in 0..=node_probs.len() {
+            let base = model.verify_cost_ms(j);
+            cv_i = if j == 0 { base } else { base.max(cv_i + 0.08 * model.v1_ms) };
+            if j > 0 {
+                let p = node_probs[j - 1].clamp(1e-6, 1.0);
+                exp_i += if is_suffix[j - 1] { p } else { p.powf(sharp) };
+            }
+            if j >= min_drafts {
+                let r = exp_i / (draft_ms + cv_i).max(0.5);
+                if r > best_inst_rate {
+                    best_inst_rate = r;
+                }
+            }
+        }
+    }
+    let rate = model.rate_tok_per_ms().min(best_inst_rate);
     let min_step = 0.08 * model.v1_ms;
     let mut best_j = min_drafts.min(node_probs.len());
     let mut best_val = f32::NEG_INFINITY;
@@ -2438,6 +2551,11 @@ impl Session {
         if m == 0 {
             return;
         }
+        let suf_nodes = self.last_is_suffix[..m].iter().filter(|&&s| s).count();
+        // Do not let a false verbatim-suffix spike distort the neural DFlash2 sharpness exponent.
+        if suf_nodes * 2 >= m && accepted <= 1 {
+            return;
+        }
         let pred: f32 = self.last_probs[..m]
             .iter()
             .zip(&self.last_is_suffix[..m])
@@ -2447,7 +2565,8 @@ impl Session {
             })
             .sum();
         let err = (pred - accepted as f32) / (pred.max(1.0) + 1.0);
-        self.sharp = (self.sharp * (0.28 * err).exp()).clamp(0.55, 2.2);
+        let max_sharp = if self.depth_model.smooth_curve { 1.45 } else { 2.2 };
+        self.sharp = (self.sharp * (0.24 * err).exp()).clamp(0.55, max_sharp);
     }
 
     /// Append prompt or target-committed tokens into the per-request O(1) suffix index.
@@ -2469,6 +2588,14 @@ impl Session {
     /// Accepts `verified == 0` when a low-confidence draft clipped to an ordinary 1-token step.
     pub fn observe_verify_timing(&mut self, verified: usize, accepted: usize, verify_ms: f32) {
         self.depth_model.observe_verify(verified, accepted, verify_ms);
+    }
+
+    pub(crate) fn debug_draft_ms(&self) -> f32 {
+        self.depth_model.last_draft_ms
+    }
+
+    pub(crate) fn debug_sharp(&self) -> f32 {
+        self.sharp
     }
 
     /// Record observed regular token IDs (prompt or target-verified) so draft
@@ -3358,7 +3485,7 @@ mod tests {
 
     #[test]
     fn depth_model_learns_slope_and_clips_by_dinkelbach() {
-        let mut model = DepthModel::new(4);
+        let mut model = DepthModel::new(4, false);
         // Feed a synthetic linear verify curve v(j) = 4.0 + 1.5 * j plus cold-miss outliers.
         for step in 0..40 {
             let j = step % 6;

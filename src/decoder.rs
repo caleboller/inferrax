@@ -276,6 +276,16 @@ impl Decoder<'_> {
             return Err("invalid speculative tree window".into());
         }
         let c = self.checkpoint;
+        if matches!(self.state, State::Inkling2(_)) {
+            let end = self.begin_chunk(tokens)?;
+            let start = end - tokens.len();
+            let submitted = tokens.len() - 1;
+            let State::Inkling2(s) = &mut self.state else { unreachable!() };
+            let (ids, replayed, captured) =
+                s.verify_tree_capturing(c, tokens, parents, start, capture_layers)?;
+            self.finish_advance(start + ids.len());
+            return Ok((ids, submitted, replayed, captured));
+        }
         let vocab = self.vocab;
         let head = self.head().to_owned();
         let end = self.check_chunk(tokens)?;
@@ -380,6 +390,10 @@ impl Decoder<'_> {
         }
     }
 
+    pub(crate) fn supports_tree_verify(&self) -> bool {
+        matches!(self.state, State::Qwen4(_) | State::Inkling2(_))
+    }
+
     pub fn has_builtin_mtp(&self) -> bool {
         match &self.state {
             State::Inkling2(s) => s.has_mtp(),
@@ -436,9 +450,10 @@ impl Decoder<'_> {
                 let State::Inkling2(s) = &mut decoder.state else {
                     return Err("mixed verification model types".into());
                 };
-                let (ids, replayed) = s.verify_greedy_mtp(c, tokens, start)?;
+                let (ids, replayed, captured) =
+                    s.verify_greedy_capturing(c, tokens, start, capture_layers)?;
                 decoder.finish_advance(start + ids.len());
-                Ok((ids, submitted, replayed, Vec::new()))
+                Ok((ids, submitted, replayed, captured))
             }).collect();
         }
         if matches!(first.state, State::Mistral5(_)) {
@@ -632,19 +647,25 @@ impl Decoder<'_> {
             return Self::qwen4_chunks_capturing(self.checkpoint, &mut [(self, tokens)], capture_layers, &[emit_greedy])
                 .pop().ok_or("missing Qwen4 row")?;
         }
+        if matches!(self.state, State::Inkling2(_)) {
+            let end = self.begin_chunk(tokens)?;
+            let start = end - tokens.len();
+            let State::Inkling2(s) = &mut self.state else { unreachable!() };
+            let (_, pre_tok, captured) = s.forward_tokens_capturing(
+                self.checkpoint,
+                tokens,
+                start,
+                false,
+                emit_greedy,
+                capture_layers,
+            )?;
+            return Ok((end, Vec::new(), captured, pre_tok));
+        }
         if capture_layers.is_some() {
-            return Err("DFlash2 target capture requires Qwen4".into());
+            return Err("DFlash2 target capture requires Qwen4 or Inkling2".into());
         }
         let end = self.begin_chunk(tokens)?;
         let start = end - tokens.len();
-        if let State::Inkling2(s) = &mut self.state {
-            if emit_greedy {
-                let (_, tok) = s.forward_tokens(self.checkpoint, tokens, start, false)?;
-                return Ok((end, Vec::new(), Vec::new(), Some(tok)));
-            }
-            s.advance_tokens(self.checkpoint, tokens, start)?;
-            return Ok((end, Vec::new(), Vec::new(), None));
-        }
         if let State::Mistral5(s) = &mut self.state {
             let (hidden, pre_tok) = s.forward_chunk(self.checkpoint, tokens, start, emit_greedy)?;
             return Ok((end, hidden, Vec::new(), pre_tok));

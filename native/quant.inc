@@ -220,13 +220,15 @@ static inline uint32_t quant_choose_splits(uint32_t fmt, uint32_t rows, uint32_t
     uint32_t ka = quant_nax_k_align(fmt);
     size_t one_plane = (size_t)inputs * rows * sizeof(float);
     if (one_plane == 0 || avail_part_bytes < 2u * one_plane) return 1u;
-    // Target >= 256 TGs (6.4 TGs/core on M5 Max) while keeping each K-chunk aligned & >= 512.
+    // Target >= 256 TGs (6.4 TGs/core on M5 Max) while keeping each K-chunk aligned.
+    bool is_fp8 = (fmt == QuantFmtMxFp8 || fmt == QuantFmtNvFp8);
+    uint32_t min_kchunk = (is_fp8 && base_tgs < 40u) ? 256u : 512u;
     uint32_t target = (256u + base_tgs - 1u) / base_tgs;
     if (target > 8u) target = 8u;
     uint32_t best = 1u;
     for (uint32_t sp = 2u; sp <= target; ++sp) {
         if ((size_t)sp * one_plane <= avail_part_bytes &&
-            (cols % sp == 0u) && ((cols / sp) % ka == 0u) && (cols / sp) >= 512u) {
+            (cols % sp == 0u) && ((cols / sp) % ka == 0u) && (cols / sp) >= min_kchunk) {
             best = sp;
         }
     }
@@ -261,8 +263,8 @@ static bool encode_quant_matmul_ex(EmlxLinear *linear, id<MTLComputeCommandEncod
     //  - M >= 4..8: Metal 4.1 NAX (with Split-K on small N, BM=128 hybrid for NVFP4/g64 at M>=128,
     //    120-TOPS INT8xINT8->INT32 and 90-TOPS INT8xINT4->INT32 at M>=64).
     bool is_fp8 = (fmt == QuantFmtMxFp8 || fmt == QuantFmtNvFp8);
-    uint32_t nax_min_m = 8u;
-    uint32_t nax_min_rows = (inputs >= 64u) ? 64u : (is_fp8 ? 512u : 1024u);
+    uint32_t nax_min_m = is_fp8 ? 2u : 8u;
+    uint32_t nax_min_rows = (inputs >= 64u) ? 64u : (is_fp8 ? 256u : 1024u);
     bool simt_wide_k_win = !is_fp8 && cols >= 8192u && rows <= 2048u && inputs <= 6u;
     bool want_nax = (force_mode == 2) ||
                     (force_mode == 0 && !out_f16 && !simt_wide_k_win && rows >= nax_min_rows && inputs >= nax_min_m);
@@ -433,9 +435,10 @@ static bool encode_quant_matmul_ex(EmlxLinear *linear, id<MTLComputeCommandEncod
         size_t part_off = work_off + used_work;
         size_t avail_part = (work_buf && work_bytes > used_work) ? (work_bytes - used_work) : 0;
         uint32_t splits = quant_choose_splits(fmt, rows, cols, inputs, BM, BN, avail_part);
-        // If even with Split-K we have too few TGs (< 32) on auto mode, prefer high-occupancy SIMT.
+        // If even with Split-K we have too few TGs (< 32) on auto mode, prefer high-occupancy SIMT
+        // (unless FP8 with x_f16 where hardware fp8_e4m3_format NAX still beats 2-row SIMT!).
         uint32_t total_tgs = ((rows + BN - 1u) / BN) * ((inputs + BM - 1u) / BM) * splits;
-        if (force_mode == 0 && total_tgs < 32u) {
+        if (force_mode == 0 && total_tgs < (is_fp8 && x_f16 ? 16u : 32u)) {
             goto simt_fallback;
         }
 

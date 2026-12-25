@@ -2106,6 +2106,90 @@ impl Checkpoint {
         self.has_mistral5_mtp() || self.has_qwen4_mtp() || self.has_inkling2_mtp()
     }
 
+    /// Total effective layer visits (equals `num_hidden_layers` for non-looped models,
+    /// or `num_hidden_layers + (num_loops - 1) * (loop_end - loop_start)` for `inkling2_loop`).
+    pub fn num_layer_visits(&self) -> usize {
+        let text = self.text();
+        let n_layers = text
+            .get("num_hidden_layers")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        let is_ink_loop = self
+            .config
+            .get("model_type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.starts_with("inkling2"))
+            || text
+                .get("model_type")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.starts_with("inkling2"));
+        if is_ink_loop {
+            if let Some(lp) = text.get("loop_config").or_else(|| self.config.get("loop_config")) {
+                let start = lp
+                    .get("core_start")
+                    .or_else(|| lp.get("loop_start_layer"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize;
+                let end = lp
+                    .get("core_end")
+                    .or_else(|| lp.get("loop_end_layer"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize;
+                let loops = lp
+                    .get("num_passes")
+                    .or_else(|| lp.get("num_loops"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1) as usize;
+                if end > start && end <= n_layers && loops > 1 {
+                    return n_layers + (loops - 1) * (end - start);
+                }
+            }
+        }
+        n_layers
+    }
+
+    /// Unpadded vocabulary size (`unpadded_vocab_size` when declared, else `vocab_size`).
+    pub fn unpadded_vocab_size(&self) -> usize {
+        let text = self.text();
+        let vocab = text.get("vocab_size").and_then(Value::as_u64).unwrap_or(0) as usize;
+        text.get("unpadded_vocab_size")
+            .and_then(Value::as_u64)
+            .map_or(vocab, |v| (v as usize).min(vocab))
+    }
+
+    /// Optional input embedding RMSNorm weight + eps (used by Inkling-2 checkpoints).
+    pub fn embed_norm_weights(&self) -> Result<Option<(Vec<f32>, f32)>, String> {
+        let name = if self.has("language_model.model.embed_norm.weight") {
+            "language_model.model.embed_norm.weight"
+        } else if self.has("model.embed_norm.weight") {
+            "model.embed_norm.weight"
+        } else {
+            return Ok(None);
+        };
+        let eps = self
+            .text()
+            .get("rms_norm_eps")
+            .and_then(Value::as_f64)
+            .unwrap_or(1e-6) as f32;
+        Ok(Some((self.values(name)?, eps)))
+    }
+
+    /// Returns true if `path` is a DFlash2 draft checkpoint directory (`config.json` with
+    /// `dflash_config` + `model.safetensors`), distinguishing it from standalone `mtp.safetensors`.
+    pub fn is_dflash2_dir(path: &Path) -> bool {
+        if !path.is_dir() || !path.join("model.safetensors").is_file() {
+            return false;
+        }
+        let cfg_path = path.join("config.json");
+        let Ok(file) = File::open(&cfg_path) else {
+            return false;
+        };
+        let Ok(val) = serde_json::from_reader::<_, Value>(std::io::BufReader::new(file)) else {
+            return false;
+        };
+        val.get("dflash_config").is_some_and(Value::is_object)
+    }
+
     pub(crate) fn linears<const N: usize>(
         &self, names: [String; N], x: &[f32],
     ) -> Result<[Vec<f32>; N], String> {
