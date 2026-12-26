@@ -1790,3 +1790,36 @@ fn hf_push_xet_fallback_and_1based_lfs_multipart_upload() {
     assert_eq!(parts_arr[2]["partNumber"], 3);
     assert!(st.commit.as_deref().unwrap().contains("\"key\":\"lfsFile\""));
 }
+
+#[test]
+fn companion_draft_prefers_dflash2_over_mtp_when_both_present() {
+    let tmp = TempDir::new("companion-draft-prio");
+    let root = tmp.path().join("inkling-repo");
+    fs::create_dir_all(root.join("draft")).unwrap();
+    fs::write(
+        root.join("config.json"),
+        json!({"model_type": "inkling2_loop", "mtp_config": {"hidden_size": 64}}).to_string(),
+    )
+    .unwrap();
+    fs::write(root.join("mtp.safetensors"), b"stub").unwrap();
+    fs::write(
+        root.join("draft").join("config.json"),
+        json!({"dflash_config": {"block_size": 8}}).to_string(),
+    )
+    .unwrap();
+
+    let resolved = resolve_model_spec(root.to_str().unwrap(), &HfOptions::default()).unwrap();
+    assert_eq!(
+        resolved.companion_draft.as_deref(),
+        Some(root.join("draft").as_path()),
+        "should prefer bundled DFlash2 draft/ over mtp.safetensors when both exist"
+    );
+
+    // Removing draft/ falls back cleanly to mtp.safetensors for Inkling-2 MTP targets.
+    fs::remove_dir_all(root.join("draft")).unwrap();
+    let fallback = resolve_model_spec(root.to_str().unwrap(), &HfOptions::default()).unwrap();
+    assert_eq!(
+        fallback.companion_draft.as_deref(),
+        Some(root.join("mtp.safetensors").as_path())
+    );
+}

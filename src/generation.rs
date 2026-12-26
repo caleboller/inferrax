@@ -364,7 +364,13 @@ pub(super) fn run(cmd: &str, model_spec: &str, raw_args: &[String]) -> Result<()
         let budget = parse_token_count("TOKEN_BUDGET", budget, i32::MAX as usize)?;
         let t = tokenizer(dir)?;
         if let Some(dpath) = resolved_draft.as_deref() {
-            let fmt = draft_fmt.unwrap_or(QuantFormat::MxFp4);
+            let fmt = draft_fmt.unwrap_or_else(|| {
+                if model.is_inkling2_mtp_target() {
+                    QuantFormat::MxFp8
+                } else {
+                    QuantFormat::MxFp4
+                }
+            });
             // SAFETY: immutable DFlash2 draft checkpoint directory.
             let mut draft = unsafe { DFlash2::open_with_format(dpath, &model, fmt) }?;
             let draft_limit = draft.max_tree_drafts();
@@ -1163,7 +1169,7 @@ pub(super) fn chat(args: ChatArgs) -> Result<(), String> {
     };
     let spinner = ui::Spinner::start(spin_label);
 
-    let init_res: Result<(Checkpoint, ChatFormatter, Option<DFlash2>, Option<usize>), String> = (|| {
+    let init_res: Result<(Checkpoint, ChatFormatter, Option<DFlash2>, QuantFormat, Option<usize>), String> = (|| {
         // SAFETY: local immutable checkpoint directories.
         let mut model = unsafe { Checkpoint::open(dir) }?;
         model.set_target_quant(target_quant);
@@ -1188,22 +1194,29 @@ pub(super) fn chat(args: ChatArgs) -> Result<(), String> {
         }
         let _ = model.prewarm_experts();
         let formatter = ChatFormatter::load(dir, &model_type, model.eos_ids().to_vec())?;
-        let draft = if let Some(dpath) = &draft_dir {
+        let (draft, eff_draft_fmt) = if let Some(dpath) = &draft_dir {
             if model.is_inkling2_mtp_target() && !Checkpoint::is_dflash2_dir(dpath) {
                 let fmt = if draft_format_explicit { draft_format } else { QuantFormat::MxFp8 };
                 model.set_mtp_path(dpath, fmt)?;
-                None
+                (None, fmt)
             } else {
-                let mut d = unsafe { DFlash2::open_with_format(dpath, &model, draft_format) }?;
+                let fmt = if draft_format_explicit {
+                    draft_format
+                } else if model.is_inkling2_mtp_target() {
+                    QuantFormat::MxFp8
+                } else {
+                    draft_format
+                };
+                let mut d = unsafe { DFlash2::open_with_format(dpath, &model, fmt) }?;
                 d.set_use_selector(true);
                 match draft_clip {
                     None => d.set_throughput_sizing(true, 0),
                     Some(c) => d.set_adaptive_clip(c, 0),
                 }
-                Some(d)
+                (Some(d), fmt)
             }
         } else {
-            None
+            (None, draft_format)
         };
 
         let effective_len = match max_model_len {
@@ -1218,10 +1231,10 @@ pub(super) fn chat(args: ChatArgs) -> Result<(), String> {
             }
             None => None,
         };
-        Ok((model, formatter, draft, effective_len))
+        Ok((model, formatter, draft, eff_draft_fmt, effective_len))
     })();
 
-    let (model, formatter, draft, effective_len) = match init_res {
+    let (model, formatter, draft, eff_draft_fmt, effective_len) = match init_res {
         Ok(tuple) => tuple,
         Err(e) => {
             spinner.finish_clear();
@@ -1299,7 +1312,7 @@ pub(super) fn chat(args: ChatArgs) -> Result<(), String> {
     spinner.finish_ok(&format!("Ready — {}", st.white_bold(&model_name)));
 
     let spec_str = if draft.is_some() {
-        st.badge_green(&format!("DFLASH2 {}", draft_format.name().to_uppercase()))
+        st.badge_green(&format!("DFLASH2 {}", eff_draft_fmt.name().to_uppercase()))
     } else if active_lookahead > 0 && model.has_builtin_mtp() {
         if model.has_inkling2_mtp() {
             st.badge_green(&format!(

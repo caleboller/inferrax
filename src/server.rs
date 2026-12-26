@@ -2366,7 +2366,7 @@ impl Server {
         let q_thread = Arc::clone(&shared_queue);
         let stats_thread = Arc::clone(&shared_stats);
         let tokens_thread = Arc::clone(&shared_tokens);
-        let cfg_for_thread = config.clone();
+        let mut cfg_for_thread = config.clone();
 
         let engine_thread = thread::Builder::new()
             .name("inferrax-engine".into())
@@ -2410,8 +2410,16 @@ impl Server {
                             model.set_mtp_path(dpath, fmt)?;
                             None
                         } else {
+                            let fmt = if cfg_for_thread.draft_format_explicit {
+                                cfg_for_thread.draft_format
+                            } else if model.is_inkling2_mtp_target() {
+                                QuantFormat::MxFp8
+                            } else {
+                                cfg_for_thread.draft_format
+                            };
+                            cfg_for_thread.draft_format = fmt;
                             let mut d = unsafe {
-                                DFlash2::open_with_format(dpath, &model, cfg_for_thread.draft_format)
+                                DFlash2::open_with_format(dpath, &model, fmt)
                             }?;
                             d.set_use_selector(true);
                             match cfg_for_thread.draft_clip {

@@ -904,6 +904,13 @@ fn detect_companion_draft(path: &Path) -> Option<PathBuf> {
     if !path.is_dir() {
         return None;
     }
+    // Prefer bundled DFlash2 `draft/` (highest decode throughput, e.g. 207 tok/s on Inkling-2-Mini
+    // and 321 tok/s on Qwen4) when both `draft/` and `mtp.safetensors` are present; users can still
+    // select DSpark explicitly via `--draft <repo>:mtp.safetensors`.
+    let draft_dir = path.join("draft");
+    if draft_dir.is_dir() && draft_dir.join("config.json").is_file() {
+        return Some(draft_dir);
+    }
     let mtp = path.join("mtp.safetensors");
     if mtp.is_file() {
         // Only auto-attach `mtp.safetensors` when config declares an Inkling-2 MTP target.
@@ -924,10 +931,6 @@ fn detect_companion_draft(path: &Path) -> Option<PathBuf> {
         if is_ink_mtp {
             return Some(mtp);
         }
-    }
-    let draft_dir = path.join("draft");
-    if draft_dir.is_dir() && draft_dir.join("config.json").is_file() {
-        return Some(draft_dir);
     }
     None
 }
