@@ -273,6 +273,89 @@ impl Mistral5 {
         true
     }
 
+    /// Deep-clone this live Mistral 5 GPU decoder's recurrent, KV, indexer, and MTP state
+    /// into an independent decoder in a single Metal blit command buffer.
+    pub(crate) fn clone_live(&self, c: &Checkpoint, pos: usize) -> Option<Self> {
+        let Engine::Gpu(src_gpu) = &self.engine else { return None };
+        if pos == 0 || src_gpu.pending_gdp_restore.is_some() {
+            return None;
+        }
+        let gpu_lin = c.gpu().ok()?;
+
+        enum CloneTarget {
+            LayerState(usize),
+            LayerIdxK(usize),
+            MtpKv,
+            MtpIdxK,
+        }
+
+        let mut srcs: Vec<*mut c_void> = Vec::with_capacity(src_gpu.layers.len() + 10);
+        let mut targets: Vec<CloneTarget> = Vec::with_capacity(src_gpu.layers.len() + 10);
+
+        for (l, layer) in src_gpu.layers.iter().enumerate() {
+            if layer.state_buf.is_null() {
+                return None;
+            }
+            srcs.push(layer.state_buf);
+            targets.push(CloneTarget::LayerState(l));
+            if layer.attn_kind != 0 && layer.has_indexer {
+                if layer.idx_k_buf.is_null() {
+                    return None;
+                }
+                srcs.push(layer.idx_k_buf);
+                targets.push(CloneTarget::LayerIdxK(l));
+            }
+        }
+
+        let mtp_state = src_gpu.mtp.as_ref().map(|m| {
+            if !m.kv_buf.is_null() {
+                srcs.push(m.kv_buf);
+                targets.push(CloneTarget::MtpKv);
+            }
+            if !m.idx_k_buf.is_null() {
+                srcs.push(m.idx_k_buf);
+                targets.push(CloneTarget::MtpIdxK);
+            }
+            (
+                m.active,
+                m.committed_pos,
+                m.last_target_h.clone(),
+                m.pending_tokens.clone(),
+                m.pending_hiddens.clone(),
+            )
+        });
+
+        let mut dst = Self::new(c).ok()?;
+        let Engine::Gpu(dst_gpu) = &mut dst.engine else { return None };
+        let cloned_bufs = gpu_lin.clone_buffers_raw(&srcs)?;
+        for (target, buf_ptr) in targets.into_iter().zip(cloned_bufs) {
+            match target {
+                CloneTarget::LayerState(l) => dst_gpu.layers[l].state_buf = buf_ptr,
+                CloneTarget::LayerIdxK(l) => dst_gpu.layers[l].idx_k_buf = buf_ptr,
+                CloneTarget::MtpKv => {
+                    if let Some(m) = &mut dst_gpu.mtp {
+                        m.kv_buf = buf_ptr;
+                    }
+                }
+                CloneTarget::MtpIdxK => {
+                    if let Some(m) = &mut dst_gpu.mtp {
+                        m.idx_k_buf = buf_ptr;
+                    }
+                }
+            }
+        }
+        if let (Some(dst_mtp), Some((active, committed_pos, last_target_h, pending_tokens, pending_hiddens))) =
+            (&mut dst_gpu.mtp, mtp_state)
+        {
+            dst_mtp.active = active;
+            dst_mtp.committed_pos = committed_pos;
+            dst_mtp.last_target_h = last_target_h;
+            dst_mtp.pending_tokens = pending_tokens;
+            dst_mtp.pending_hiddens = pending_hiddens;
+        }
+        Some(dst)
+    }
+
     pub(crate) fn has_mtp(&self) -> bool {
         match &self.engine {
             Engine::Gpu(gpu) => gpu.mtp.is_some(),

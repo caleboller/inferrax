@@ -1675,5 +1675,80 @@ fn mistral5_batched_scheduler_and_mtp_verify_match_serial_oracle() {
             sched_mtp.draft_stats().verified > 0,
             "{label}: expected concurrent Mistral 5 MTP scheduler to verify draft tokens"
         );
+
+        // 4. Concurrent shared-prefix cloning via Mistral5::clone_live (all 4 subagents hit
+        //    the warm prefix non-destructively and match fresh decoders bit-for-bit).
+        let shared_prefix: Vec<u32> = (0..12).map(|i| ((i * 5 + 1) % vocab) as u32).collect();
+        let mut seed_prompt = shared_prefix.clone();
+        seed_prompt.extend_from_slice(&[0, 1, 2]);
+        let clone_prompts: Vec<Vec<u32>> = (0..4)
+            .map(|idx| {
+                let mut p = shared_prefix.clone();
+                p.extend_from_slice(&[
+                    ((idx * 2 + 3) % vocab) as u32,
+                    ((idx * 3 + 1) % vocab) as u32,
+                    ((idx + 5) % vocab) as u32,
+                ]);
+                p
+            })
+            .collect();
+        let clone_expected: Vec<Vec<u32>> = clone_prompts
+            .iter()
+            .map(|prompt| {
+                let mut dec = gpu_ckpt.decoder().unwrap();
+                let (&last, prefix) = prompt.split_last().unwrap();
+                dec.advance(prefix).unwrap();
+                let mut logits = dec.step(last).unwrap();
+                let mut toks = Vec::with_capacity(6);
+                for _ in 0..6 {
+                    let t = inferrax::greedy_token(&logits).unwrap();
+                    toks.push(t);
+                    if toks.len() < 6 {
+                        logits = dec.step(t).unwrap();
+                    }
+                }
+                toks
+            })
+            .collect();
+
+        let mut sched_pc = Scheduler::with_lookahead(&gpu_ckpt, 4, 256, 3).unwrap();
+        sched_pc.set_prefix_cache_capacity(4);
+        let l_seed = sched_pc.submit_with_checkpoints("seed", seed_prompt, 2, &[12]).unwrap();
+        assert_eq!(l_seed.cached_tokens, 0);
+        while !sched_pc.is_empty() {
+            for ev in sched_pc.tick().unwrap() {
+                assert!(ev.error.is_none(), "{label} prefix seed error: {:?}", ev.error);
+            }
+        }
+        assert_eq!(sched_pc.prefix_cache_stats().entries, 1);
+
+        for (idx, p) in clone_prompts.iter().enumerate() {
+            let lk = sched_pc
+                .submit_with_checkpoints(&format!("sub{idx}"), p.clone(), 6, &[12])
+                .unwrap();
+            assert_eq!(
+                lk.cached_tokens, 12,
+                "{label}: subagent {idx} must hit shared prefix via Mistral5::clone_live"
+            );
+        }
+        assert_eq!(sched_pc.prefix_cache_stats().hits, 4);
+        let mut got_pc: HashMap<String, Vec<u32>> = HashMap::new();
+        while !sched_pc.is_empty() {
+            for ev in sched_pc.tick().unwrap() {
+                if let Some(err) = ev.error {
+                    panic!("{label} cloned prefix scheduler error for {}: {err}", ev.id);
+                }
+                if let Some(tok) = ev.token {
+                    got_pc.entry(ev.id).or_default().push(tok);
+                }
+            }
+        }
+        for (idx, exp) in clone_expected.iter().enumerate() {
+            assert_eq!(
+                got_pc.get(&format!("sub{idx}")).map(Vec::as_slice),
+                Some(exp.as_slice()),
+                "{label}: Mistral5::clone_live output diverged for sub{idx}"
+            );
+        }
     }
 }

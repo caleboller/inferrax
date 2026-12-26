@@ -199,7 +199,8 @@ impl Decoder<'_> {
         let cloned_state = match &mut self.state {
             State::Inkling2(s) => State::Inkling2(s.clone_live(self.checkpoint, pos)?),
             State::Qwen4(s) => State::Qwen4(s.clone_live(self.checkpoint, pos)?),
-            State::Mistral5(_) | State::Qwen35(_) => return None,
+            State::Mistral5(s) => State::Mistral5(s.clone_live(self.checkpoint, pos)?),
+            State::Qwen35(_) => return None,
         };
         Some(Self {
             checkpoint: self.checkpoint,
